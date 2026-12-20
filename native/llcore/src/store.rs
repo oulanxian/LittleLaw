@@ -286,6 +286,17 @@ impl Store {
             .sql()
     }
 
+    /// 原子快照到新文件(VACUUM INTO):备份导出用,快照是
+    /// 一致单文件,不受并发写入/WAL 残留影响。目标文件须
+    /// 不存在(VACUUM INTO 拒绝覆盖),调用方先清临时路径。
+    pub fn vacuum_into(&self, path: &std::path::Path) -> Result<()> {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        self.lock()
+            .conn
+            .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+            .sql()
+    }
+
     /// 1:1 会话 ID:两个设备 ID 排序拼接,两端计算结果一致。
     pub fn conv_id_for(device_a: &str, device_b: &str) -> String {
         let mut parts = [device_a, device_b];

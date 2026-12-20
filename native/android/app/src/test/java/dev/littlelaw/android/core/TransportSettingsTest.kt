@@ -17,7 +17,7 @@ class TransportSettingsTest {
         val settings = TransportSettings()
         assertTrue(settings.enabled)
         assertTrue(settings.discoveryEnabled)
-        assertEquals("", settings.normalizedRendezvousUrl)
+        assertEquals(TransportSettings.DEFAULT_RENDEZVOUS_URL, settings.normalizedRendezvousUrl)
         assertNull(settings.validationError())
     }
 

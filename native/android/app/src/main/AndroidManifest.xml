@@ -14,14 +14,20 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- 相机仅扫码配对;骨架未接扫码实现,先声明用途,接入时运行时申请 -->
+    <!-- 相机仅扫码配对(Camera2 取帧 + ZXing 解码),运行时申请;
+         拒绝时仍可粘贴引导码/导入图片配对。 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- 麦克风仅语音/视频通话(call.* facade),接听/拨打时运行时申请;
+         通话前台服务类型随通话媒体接入时再声明,不提前占位。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:name=".LittleLawApp"
         android:allowBackup="false"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.LittleLaw"
@@ -37,6 +43,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 已收文件用系统应用打开:FileProvider 临时授权,不暴露 file://。
+             authority 与 applicationId 对齐(dev.littlelaw.littlelaw)。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="dev.littlelaw.littlelaw.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- 同步/发现保活:组播锁 + 常驻通知。只在用户开启后启动,
              不开机自启(远控与保活都不做静默自启)。 -->

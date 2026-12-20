@@ -147,6 +147,176 @@ QJsonObject Engine::call(const QString &method, const QJsonObject &fields,
   return QJsonObject{{"result", QJsonValue::fromVariant(doc.toVariant())}};
 }
 
+void Engine::close() {
+  if (handle_) {
+    llcore_engine_close(handle_);
+    handle_ = nullptr;
+  }
+  info_ = {};
+}
+
+bool Engine::reopen(QString *error) {
+  if (dataDir_.isEmpty()) {
+    if (error)
+      *error = QStringLiteral("引擎从未成功打开,无法重启");
+    return false;
+  }
+  close();
+  return open(dataDir_, deviceName_, deviceModel_, error, transport_);
+}
+
+namespace {
+// 变长输出 C ABI 通用调用:缓冲不足按 out_len 扩容重试(上限 256MiB)。
+using VarFn = int (*)(const uint8_t *, size_t, uint8_t *, size_t, size_t *);
+QByteArray callVariable(VarFn fn, const QByteArray &input, const char *name,
+                        QString *error, int *rcOut = nullptr) {
+  QByteArray out(64 * 1024, Qt::Uninitialized);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    size_t outLen = 0;
+    const int rc = fn(reinterpret_cast<const uint8_t *>(input.constData()),
+                      static_cast<size_t>(input.size()),
+                      reinterpret_cast<uint8_t *>(out.data()),
+                      static_cast<size_t>(out.size()), &outLen);
+    if (rcOut)
+      *rcOut = rc;
+    if (rc == LLCORE_OK) {
+      out.resize(static_cast<qsizetype>(outLen));
+      return out;
+    }
+    if (rc == LLCORE_ERR_BUFFER && outLen > static_cast<size_t>(out.size()) &&
+        outLen <= 256u * 1024 * 1024) {
+      out.resize(static_cast<qsizetype>(outLen));
+      continue;
+    }
+    if (error)
+      *error = QStringLiteral("%1 失败(%2:%3)")
+                   .arg(QString::fromLatin1(name))
+                   .arg(rc)
+                   .arg(errText(rc));
+    return {};
+  }
+  if (error)
+    *error = QStringLiteral("%1 输出持续增长,已放弃").arg(name);
+  return {};
+}
+} // namespace
+
+QString Engine::oobEncode(const QJsonObject &payload, QString *error) {
+  const QByteArray json = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+  return QString::fromUtf8(
+      callVariable(llcore_oob_encode, json, "llcore_oob_encode", error));
+}
+
+QJsonObject Engine::oobDecode(const QString &blob, QString *error) {
+  const QByteArray json = callVariable(llcore_oob_decode, blob.toUtf8(),
+                                       "llcore_oob_decode", error);
+  if (json.isEmpty())
+    return {};
+  return QJsonDocument::fromJson(json).object();
+}
+
+QStringList Engine::qrSplit(const QString &blob, QString *error) {
+  QByteArray out(64 * 1024, Qt::Uninitialized);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    size_t outLen = 0;
+    const QByteArray input = blob.toUtf8();
+    const int rc = llcore_qr_split(
+        reinterpret_cast<const uint8_t *>(input.constData()),
+        static_cast<size_t>(input.size()), 0,
+        reinterpret_cast<uint8_t *>(out.data()),
+        static_cast<size_t>(out.size()), &outLen);
+    if (rc == LLCORE_OK) {
+      out.resize(static_cast<qsizetype>(outLen));
+      QStringList frames;
+      for (const QJsonValue &v : QJsonDocument::fromJson(out).array())
+        frames.push_back(v.toString());
+      return frames;
+    }
+    if (rc == LLCORE_ERR_BUFFER && outLen > static_cast<size_t>(out.size())) {
+      out.resize(static_cast<qsizetype>(outLen));
+      continue;
+    }
+    if (error)
+      *error = QStringLiteral("llcore_qr_split 失败(%1:%2)")
+                   .arg(rc)
+                   .arg(errText(rc));
+    return {};
+  }
+  return {};
+}
+
+QJsonObject Engine::qrParseFrame(const QString &text, QString *error) {
+  int rc = LLCORE_OK;
+  const QByteArray json = callVariable(llcore_qr_parse_frame, text.toUtf8(),
+                                       "llcore_qr_parse_frame", error, &rc);
+  if (rc == LLCORE_ERR_FORMAT) {
+    if (error)
+      error->clear(); // 非分片帧 = 整码,不是错误
+    return {};
+  }
+  if (json.isEmpty())
+    return {};
+  return QJsonDocument::fromJson(json).object();
+}
+
+QString Engine::qrReassemble(const QStringList &frames, QString *error) {
+  QJsonArray array;
+  for (const QString &f : frames)
+    array.append(f);
+  const QByteArray json =
+      QJsonDocument(array).toJson(QJsonDocument::Compact);
+  return QString::fromUtf8(
+      callVariable(llcore_qr_reassemble, json, "llcore_qr_reassemble", error));
+}
+
+namespace {
+using BackupFn = int (*)(const uint8_t *, size_t, const uint8_t *, size_t,
+                         uint8_t *, size_t, size_t *);
+QByteArray callBackup(BackupFn fn, const QString &passphrase,
+                      const QByteArray &input, const char *name,
+                      QString *error) {
+  const QByteArray pass = passphrase.toUtf8();
+  QByteArray out(input.size() + 64 * 1024, Qt::Uninitialized);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    size_t outLen = 0;
+    const int rc = fn(reinterpret_cast<const uint8_t *>(pass.constData()),
+                      static_cast<size_t>(pass.size()),
+                      reinterpret_cast<const uint8_t *>(input.constData()),
+                      static_cast<size_t>(input.size()),
+                      reinterpret_cast<uint8_t *>(out.data()),
+                      static_cast<size_t>(out.size()), &outLen);
+    if (rc == LLCORE_OK) {
+      out.resize(static_cast<qsizetype>(outLen));
+      return out;
+    }
+    if (rc == LLCORE_ERR_BUFFER && outLen > static_cast<size_t>(out.size()) &&
+        outLen <= 256u * 1024 * 1024) {
+      out.resize(static_cast<qsizetype>(outLen));
+      continue;
+    }
+    if (error)
+      *error = QStringLiteral("%1 失败(%2:%3,口令错误也会报格式/认证错误)")
+                   .arg(QString::fromLatin1(name))
+                   .arg(rc)
+                   .arg(errText(rc));
+    return {};
+  }
+  return {};
+}
+} // namespace
+
+QByteArray Engine::backupEncrypt(const QString &passphrase,
+                                 const QByteArray &plaintext, QString *error) {
+  return callBackup(llcore_backup_encrypt, passphrase, plaintext,
+                    "llcore_backup_encrypt", error);
+}
+
+QByteArray Engine::backupDecrypt(const QString &passphrase,
+                                 const QByteArray &packed, QString *error) {
+  return callBackup(llcore_backup_decrypt, passphrase, packed,
+                    "llcore_backup_decrypt", error);
+}
+
 QJsonObject Engine::refreshInfo() {
   QString err;
   const QJsonObject fresh = call(QStringLiteral("engine.info"), {}, &err);

@@ -8,6 +8,9 @@
 #include "widgets.h"
 
 class QLabel;
+class QDialog;
+class QScrollArea;
+class QSystemTrayIcon;
 class QLineEdit;
 class QPushButton;
 class QStackedWidget;
@@ -70,6 +73,16 @@ private:
   void remoteEnd();
   void remoteLog(const QString &text);
   void remoteSendInput(const QJsonObject &event);
+  // 扫码配对对话框(粘贴/图片导入/摄像头可选/手动 IP/我的二维码)。
+  void showScanPair(bool myCodeFirst);
+  // 通话对话框(约定 call.*;内核未提供时如实报错)。
+  void showCallDialog(const QString &peerId, const QString &peerName);
+  // 定位并打开某设备的私聊会话;不存在返回 false。
+  bool openConversationForPeer(const QString &peerId);
+  void syncClipboardToPeer(const Device &d);
+  void notifyDesktop(const QString &title, const QString &text,
+                     const QString &prefKey);
+  bool notifEnabled(const QString &key, bool fallback) const;
   bool eventFilter(QObject *watched, QEvent *event) override;
   void pollEvents(); // 1s 轮询 engine.pollEvents,有相关事件才刷新
   QString peerName(const QString &deviceId) const;
@@ -119,6 +132,13 @@ private:
   RemoteState remoteState_ = RemoteState::Idle;
   QString remotePeerId_, remotePeerName_;
   QStringList remoteLog_;
+  // 公网临时协助(remote.publicInfo 的 public 对象;空=未开启)
+  QJsonObject publicRemote_;
+  QString publicCode_; // 本次签发的一次性验证码(仅内存展示)
+  QSystemTrayIcon *tray_ = nullptr;
+  QString assistTargetId_; // 协助页预选目标(设备详情/聊天跳转)
+  QScrollArea *settingsScroll_ = nullptr;
+  QVector<QWidget *> settingsCards_;
   bool permInput_ = false, permClipboard_ = true, permFile_ = true;
   bool remoteInputErrorLogged_ = false;
   QWidget *remoteCanvas_ = nullptr;

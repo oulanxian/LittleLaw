@@ -1,10 +1,12 @@
 import Foundation
 import LittleLawCore
 import SwiftUI
+import UserNotifications
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
+import ApplicationServices
 #endif
 
 /// 一级导航（原创信息架构，方案 §3.1，不照搬 Telegram）：
@@ -74,6 +76,64 @@ public struct NoticeItem: Identifiable, Equatable, Sendable {
     public var text: String
 }
 
+/// 本机设备名/型号（传给内核身份；内核自动名是
+/// 「苹果-Unknown」这类占位，真机个人卡与对方发现列表
+/// 都顶着它，必须传真名）。
+/// iOS 16+ 无 entitlement 时 UIDevice.name 返回通用名
+/// （如 "iPhone"），仍优于 Unknown；型号用 utsname
+/// machine（如 iPhone17,1）。macOS 用 Host localizedName。
+public enum DeviceIdentity {
+    public static var name: String {
+        #if os(iOS)
+        let name = UIDevice.current.name
+        return name.isEmpty ? "iPhone" : name
+        #elseif os(macOS)
+        let name = Host.current().localizedName ?? ""
+        return name.isEmpty ? "Mac" : name
+        #else
+        return "LittleLaw"
+        #endif
+    }
+
+    public static var model: String {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machine = withUnsafeBytes(of: &systemInfo.machine) { raw in
+            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        return machine
+    }
+}
+
+/// 扫码/粘贴引导码的处理结果。answerBlob 非空表示已入账
+/// 对方 offer、但应答未能自动回传（或直连回传进行中），
+/// 界面应展示应答码让对方扫/粘贴兜底。
+public struct ScanPairOutcome: Equatable, Sendable {
+    public var message: String
+    public var answerBlob: String?
+}
+
+/// 本地收藏项（与 Flutter FeatureStore 同口径：本地偏好，
+/// 不跨设备同步；存 UserDefaults JSON）。
+public struct FavoriteItem: Codable, Equatable, Identifiable, Sendable {
+    public var msgId: String
+    public var convKey: String
+    public var title: String
+    public var preview: String
+    public var atMs: Int64
+    public var kind: Int
+    public var id: String { msgId }
+}
+
+/// 本地剪贴板历史项（发送/接收时记录，本地偏好）。
+public struct ClipboardHistoryItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var text: String
+    public var peerName: String
+    public var outgoing: Bool
+    public var atMs: Int64
+}
+
 /// 全局状态：持有引擎与六页真数据。
 /// 数据口径与 Qt 壳 loadRealData 一致：store.allPeers + sync.linkKind +
 /// pairing.pinFor、store.allGroups、store.conversationSummaries、
@@ -92,7 +152,13 @@ public struct NoticeItem: Identifiable, Equatable, Sendable {
 ///   配对弹窗不丢）。后台靠中转离线邮箱补投（配了中转时）。
 @MainActor
 public final class AppState: ObservableObject {
-    @Published public var skin: Skin = .plain
+    /// 氛围皮肤（持久化到 UserDefaults，重启不丢）。
+    @Published public var skin: Skin = Skin(
+        rawValue: UserDefaults.standard.string(forKey: "ui.skin") ?? "") ?? .plain {
+        didSet {
+            UserDefaults.standard.set(skin.rawValue, forKey: "ui.skin")
+        }
+    }
     @Published public private(set) var info: EngineInfo?
     @Published public private(set) var peers: [Peer] = []
     @Published public private(set) var groups: [GroupInfo] = []
@@ -119,9 +185,35 @@ public final class AppState: ObservableObject {
     @Published public private(set) var transportSettings = TransportSettings.load()
     /// 协助权限开关（随 remote.request/respond 的 permissions 发出，
     /// 与 Qt 壳默认一致：操作关、剪贴板/文件开）。
+    /// 本地收藏/置顶会话/置顶消息/剪贴板历史（本地偏好，
+    /// UserDefaults 持久化；不跨设备同步，与现版一致）。
+    @Published public private(set) var favorites: [FavoriteItem] = []
+    @Published public private(set) var pinnedConversations: Set<String> = []
+    @Published public private(set) var pinnedMessages: [String: String] = [:]
+    @Published public private(set) var clipboardHistory: [ClipboardHistoryItem] = []
     @Published public var permInput = false
     @Published public var permClipboard = true
     @Published public var permFile = true
+    /// 公网远控（remote.public* 真 facade）：状态/验证码/
+    /// 审计。验证码只存内存展示，不落盘。
+    @Published public private(set) var publicRemote: PublicRemoteState = .idle
+    @Published public private(set) var publicCode: String?
+    @Published public private(set) var publicAudit: [String] = []
+    /// 公网远控待确认弹窗（publicRequested 事件）。
+    @Published public var publicAlert: RemoteIncoming?
+    /// 远控画面最新帧（约定 remote.frameLatest 轮询；
+    /// 内核帧管线未上线时为 nil，界面如实标注等待帧）。
+    @Published public private(set) var remoteFrameData: Data?
+    @Published public private(set) var remoteFrameAtMs: Int64?
+    @Published public private(set) var remoteFrameNote: String?
+    /// 通话 UI 状态（约定 call.*；内核未上线时发起会
+    /// 如实失败，不假装接通）。
+    @Published public private(set) var callState: CallStateInfo = .idle
+    @Published public var callMuted = false
+    @Published public var callSpeaker = false
+    @Published public var callCameraOn = true
+    /// 进行中的主动配对（deviceId 集合，取消入口用）。
+    @Published public private(set) var pairingInFlight: Set<String> = []
 
     private var engine: LittleLawEngine?
     private var tickTask: Task<Void, Never>?
@@ -135,8 +227,108 @@ public final class AppState: ObservableObject {
     /// 请求消失后从集合移除（对方取消后同 id 不会复用）。
     private var shownPairIds: Set<String> = []
     private var remoteInputLogged = false
+    private var noticeTask: Task<Void, Never>?
+    /// 已处理过的 answerDelivered 引导包，防事件重放重复入账
+    /// （重复入账会被内核以令牌已消费拒绝，误报配对失败）。
+    private var handledAnswerBlobs: Set<String> = []
+    private var frameTask: Task<Void, Never>?
+    private var framePeerId: String?
 
-    public init() {}
+    public init() {
+        loadLocalFeatures()
+    }
+
+    private func loadLocalFeatures() {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: "features.favorites"),
+           let items = try? JSONDecoder().decode([FavoriteItem].self, from: data) {
+            favorites = items
+        }
+        pinnedConversations = Set(
+            defaults.stringArray(forKey: "features.pinnedConvs") ?? [])
+        if let data = defaults.data(forKey: "features.pinnedMessages"),
+           let map = try? JSONDecoder().decode([String: String].self, from: data) {
+            pinnedMessages = map
+        }
+        if let data = defaults.data(forKey: "features.clipboardHistory"),
+           let items = try? JSONDecoder().decode(
+               [ClipboardHistoryItem].self, from: data) {
+            clipboardHistory = items
+        }
+    }
+
+    private func saveLocalFeatures() {
+        let defaults = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(favorites) {
+            defaults.set(data, forKey: "features.favorites")
+        }
+        defaults.set(Array(pinnedConversations), forKey: "features.pinnedConvs")
+        if let data = try? JSONEncoder().encode(pinnedMessages) {
+            defaults.set(data, forKey: "features.pinnedMessages")
+        }
+        if let data = try? JSONEncoder().encode(clipboardHistory) {
+            defaults.set(data, forKey: "features.clipboardHistory")
+        }
+    }
+
+    public func isFavorite(msgId: String) -> Bool {
+        favorites.contains { $0.msgId == msgId }
+    }
+
+    public func toggleFavorite(_ item: FavoriteItem) {
+        if isFavorite(msgId: item.msgId) {
+            favorites.removeAll { $0.msgId == item.msgId }
+            showNotice("已取消收藏")
+        } else {
+            favorites.insert(item, at: 0)
+            showNotice("已收藏")
+        }
+        saveLocalFeatures()
+    }
+
+    public func removeFavorite(msgId: String) {
+        favorites.removeAll { $0.msgId == msgId }
+        saveLocalFeatures()
+    }
+
+    /// 置顶会话 key：群 groupId、私聊 peerId（与现版同口径）。
+    public func togglePinnedConversation(key: String) {
+        if pinnedConversations.contains(key) {
+            pinnedConversations.remove(key)
+        } else {
+            pinnedConversations.insert(key)
+        }
+        saveLocalFeatures()
+    }
+
+    public func setPinnedMessage(convKey: String, msgId: String?) {
+        if let msgId {
+            pinnedMessages[convKey] = msgId
+        } else {
+            pinnedMessages.removeValue(forKey: convKey)
+        }
+        saveLocalFeatures()
+    }
+
+    private func recordClipboard(text: String, peerName: String, outgoing: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        clipboardHistory.insert(
+            ClipboardHistoryItem(
+                id: UUID().uuidString, text: text, peerName: peerName,
+                outgoing: outgoing,
+                atMs: Int64(Date().timeIntervalSince1970 * 1000)),
+            at: 0)
+        if clipboardHistory.count > 50 {
+            clipboardHistory.removeLast(clipboardHistory.count - 50)
+        }
+        saveLocalFeatures()
+    }
+
+    public func clearClipboardHistory() {
+        clipboardHistory = []
+        saveLocalFeatures()
+    }
 
     public var myDevices: [Peer] { peers.filter(\.isMine) }
     public var friendDevices: [Peer] { peers.filter { !$0.isMine } }
@@ -186,9 +378,22 @@ public final class AppState: ObservableObject {
 
     public func start(dataDirectory: URL, deviceName: String? = nil) async {
         self.dataDirectory = dataDirectory
-        self.deviceName = deviceName
+        // 壳没传名时兜底取真设备名，绝不让内核落到
+        // 「苹果-Unknown」自动名（老安装的自动名由内核
+        // 在传真名后自动补正落盘）。
+        let trimmed = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.deviceName = (trimmed?.isEmpty == false) ? trimmed : DeviceIdentity.name
         transportSettings = TransportSettings.load()
         await restartEngine()
+        // 本地通知授权：未决定时启动即请求，否则后台新消息/
+        // 配对请求通知被系统静默丢弃（此前只有设置页按钮，
+        // 多数用户永远收不到）。拒绝后设置页仍可改。
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        if settings.authorizationStatus == .notDetermined {
+            _ = try? await center.requestAuthorization(
+                options: [.alert, .sound, .badge])
+        }
     }
 
     /// 设置页保存 transport 配置：校验 -> 持久化 -> 重建引擎。
@@ -213,10 +418,12 @@ public final class AppState: ObservableObject {
         do {
             let engine = try LittleLawEngine(
                 dataDirectory: dataDirectory, deviceName: deviceName,
+                deviceModel: DeviceIdentity.model,
                 transport: transportSettings)
             self.engine = engine
             lastError = nil
             await refresh()
+            await configureRemote(engine: engine)
             startEventLoop(engine: engine)
             if isForeground {
                 startTickLoop(engine: engine)
@@ -233,8 +440,59 @@ public final class AppState: ObservableObject {
         tickTask = nil
         eventTask?.cancel()
         eventTask = nil
+        stopFramePolling()
         engine?.close()
         engine = nil
+    }
+
+    /// 上报本机远控能力/显示器/权限上限（remote.configure）。
+    /// 此前从未调用：内核 displays 恒空、能力只靠 platform
+    /// 缺省推断。权限开关变化后由协助页再次调用收紧上限。
+    public func configureRemote() async {
+        guard let engine else { return }
+        await configureRemote(engine: engine)
+    }
+
+    private func configureRemote(engine: LittleLawEngine) async {
+        #if os(iOS)
+        let capability = "viewOnly"
+        #else
+        let capability = "fullControl"
+        #endif
+        do {
+            try await engine.remoteConfigure(
+                capability: capability,
+                displays: Self.localDisplays(),
+                allowedPermissions: permissions)
+        } catch {
+            appendRemoteLog(failureText("上报本机远控能力", error))
+        }
+    }
+
+    /// 本机显示器像素尺寸（configure 的 displays）。
+    public static func localDisplays() -> [RemoteDisplay] {
+        #if os(iOS)
+        let screen = UIScreen.main
+        let scale = screen.scale
+        return [RemoteDisplay(
+            id: 0,
+            width: Int(screen.bounds.width * scale),
+            height: Int(screen.bounds.height * scale),
+            scaleMilli: Int(scale * 1000),
+            primary: true)]
+        #elseif os(macOS)
+        return NSScreen.screens.enumerated().map { index, screen in
+            let scale = screen.backingScaleFactor
+            return RemoteDisplay(
+                id: index,
+                width: Int(screen.frame.width * scale),
+                height: Int(screen.frame.height * scale),
+                scaleMilli: Int(scale * 1000),
+                primary: index == 0)
+        }
+        #else
+        return []
+        #endif
     }
 
     public func handleScenePhase(isActive: Bool) async {
@@ -327,7 +585,20 @@ public final class AppState: ObservableObject {
         do {
             remoteState = try await engine.remoteState()
             surfaceRemoteAlertIfNeeded()
+            syncFramePolling()
         } catch { note("remote.state", error) }
+        do {
+            publicRemote = try await engine.remotePublicState()
+            if !publicRemote.codeIssued {
+                publicCode = nil
+            }
+            surfacePublicAlertIfNeeded()
+        } catch { note("remote.publicState", error) }
+        // 未读角标跟随会话未读总数（清未读后自动归零）。
+        #if os(iOS)
+        try? await UNUserNotificationCenter.current()
+            .setBadgeCount(totalUnread)
+        #endif
         lastError = errors.isEmpty ? nil : errors.joined(separator: "；")
     }
 
@@ -362,6 +633,14 @@ public final class AppState: ObservableObject {
             items.append(item)
         }
         items.sort { $0.atMs > $1.atMs }
+        // 置顶会话排前（本地偏好），组内保持时间序。
+        let pinned = pinnedConversations
+        items.sort {
+            let left = pinned.contains($0.convKey)
+            let right = pinned.contains($1.convKey)
+            if left != right { return left }
+            return $0.atMs > $1.atMs
+        }
         // 无消息的已配对设备/群补入口（convIdFor=排序后 "a:b"）。
         for peer in peers {
             let convId = myId < peer.deviceId
@@ -420,8 +699,25 @@ public final class AppState: ObservableObject {
 
     // MARK: - 动作（发送/配对/附件/协助）
 
+    /// 顶部 toast：约 4 秒自动消失；新 notice 重置计时，
+    /// 不会被上一条的计时器提前关掉（按 id 核对）。
     public func showNotice(_ text: String) {
-        notice = NoticeItem(text: text)
+        let item = NoticeItem(text: text)
+        notice = item
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.notice?.id == item.id {
+                self.notice = nil
+            }
+        }
+    }
+
+    public func dismissNotice() {
+        noticeTask?.cancel()
+        noticeTask = nil
+        notice = nil
     }
 
     private func failureText(_ label: String, _ error: Error) -> String {
@@ -437,19 +733,22 @@ public final class AppState: ObservableObject {
         conversation: ConversationItem, text: String
     ) async -> (ok: Bool, message: String) {
         guard let engine else { return (false, "内核未连接，无法发送") }
+        let (plain, entities) = RichText.parseMarkdown(text)
         do {
             if conversation.isGroup {
                 guard let groupId = conversation.groupId, !groupId.isEmpty else {
                     return (false, "群会话缺少 groupId，无法发送")
                 }
-                _ = try await engine.sendGroupText(groupId: groupId, text: text)
+                _ = try await engine.sendGroupText(
+                    groupId: groupId, text: plain, entities: entities)
                 await refresh()
                 return (true, "已发送给群成员（离线成员上线后补投）")
             }
             guard let peerId = conversation.peerId, !peerId.isEmpty else {
                 return (false, "会话缺少对端 deviceId，无法发送")
             }
-            let outcome = try await engine.sendText(peerId: peerId, text: text)
+            let outcome = try await engine.sendText(
+                peerId: peerId, text: plain, entities: entities)
             await refresh()
             switch outcome["linkKind"]?.stringValue {
             case "direct": return (true, "已直连发送")
@@ -498,7 +797,8 @@ public final class AppState: ObservableObject {
     /// （security-scoped 资源在选择器回调外可能失效，内核按路径读，
     /// 必须给它一个本机稳定路径），再 transfer.sendFile 真落库。
     public func sendFile(
-        conversation: ConversationItem, pickedUrl: URL, caption: String
+        conversation: ConversationItem, pickedUrl: URL, caption: String,
+        kind: Int? = nil, durationMs: Int64 = 0
     ) async -> (ok: Bool, message: String) {
         guard let engine else { return (false, "内核未连接，无法发送文件") }
         let staged: URL
@@ -510,7 +810,8 @@ public final class AppState: ObservableObject {
         do {
             let outcome = try await engine.sendFile(
                 peerId: conversation.peerId, groupId: conversation.groupId,
-                path: staged.path, caption: caption)
+                path: staged.path, caption: caption,
+                kind: kind, durationMs: durationMs)
             guard outcome["message"] != nil else {
                 return (false, "发送 \(staged.lastPathComponent) 失败：内核未返回消息")
             }
@@ -520,6 +821,30 @@ public final class AppState: ObservableObject {
                 : "已发送文件（对方离线时上线后自动拉取）")
         } catch {
             return (false, failureText("发送 \(staged.lastPathComponent)", error))
+        }
+    }
+
+    /// 发内存数据附件（相册/拍照/语音录制）：落 staging
+    /// 文件后走同一条 transfer.sendFile。fileName 带扩展名
+    /// 供内核识别 kind；语音传 kind=4 + durationMs。
+    public func sendData(
+        conversation: ConversationItem, data: Data, fileName: String,
+        caption: String = "", kind: Int? = nil, durationMs: Int64 = 0
+    ) async -> (ok: Bool, message: String) {
+        guard engine != nil else { return (false, "内核未连接，无法发送") }
+        let base = dataDirectory ?? FileManager.default.temporaryDirectory
+        let staging = base.appendingPathComponent("outgoing", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: staging, withIntermediateDirectories: true)
+            let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+            let target = staging.appendingPathComponent("\(stamp)-\(fileName)")
+            try data.write(to: target)
+            return await sendFile(
+                conversation: conversation, pickedUrl: target,
+                caption: caption, kind: kind, durationMs: durationMs)
+        } catch {
+            return (false, "保存附件失败：\(error.localizedDescription)")
         }
     }
 
@@ -547,9 +872,55 @@ public final class AppState: ObservableObject {
         }
         do {
             _ = try await engine.requestPair(deviceId: device.deviceId)
+            pairingInFlight.insert(device.deviceId)
             showNotice("已向「\(device.displayName)」发起配对，等对方确认安全码")
         } catch {
             showNotice(failureText("发起配对", error))
+        }
+    }
+
+    /// 取消进行中的主动配对（pairing.cancelOutgoingRequest）。
+    public func cancelPairRequest(device: DiscoveredDevice) async {
+        guard let engine else { return }
+        do {
+            try await engine.cancelPairRequest(
+                targetDeviceId: device.deviceId)
+            pairingInFlight.remove(device.deviceId)
+            showNotice("已取消向「\(device.displayName)」的配对请求")
+        } catch {
+            showNotice(failureText("取消配对请求", error))
+        }
+    }
+
+    /// 立即建连/主动断开（engine.ensureSession/forceDisconnect）。
+    public func ensureSession(peer: Peer) async {
+        guard let engine else {
+            showNotice("内核未连接")
+            return
+        }
+        do {
+            try await engine.ensureSession(peerId: peer.deviceId)
+            showNotice("正在连接「\(peer.displayName)」，排队消息将补投")
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await self.refresh()
+            }
+        } catch {
+            showNotice(failureText("立即连接", error))
+        }
+    }
+
+    public func forceDisconnect(peer: Peer) async {
+        guard let engine else {
+            showNotice("内核未连接")
+            return
+        }
+        do {
+            try await engine.forceDisconnect(peerId: peer.deviceId)
+            await refresh()
+            showNotice("已断开与「\(peer.displayName)」的直连（未解绑）")
+        } catch {
+            showNotice(failureText("断开连接", error))
         }
     }
 
@@ -586,6 +957,188 @@ public final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 扫码/引导码配对（OOB）
+
+    /// 本机局域网 IPv4 地址（getifaddrs 枚举，非回环/非链路
+    /// 本地）。组装引导包 addresses 供对方直连回传应答；
+    /// 取不到返回空，靠中转回传兜底，不编地址。
+    public static func localIPv4Addresses() -> [String] {
+        var addresses: [String] = []
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else {
+            return addresses
+        }
+        defer { freeifaddrs(interfaces) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let entry = current.pointee
+            cursor = entry.ifa_next
+            guard let addr = entry.ifa_addr,
+                  addr.pointee.sa_family == sa_family_t(AF_INET) else {
+                continue
+            }
+            let flags = Int32(entry.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0 else {
+                continue
+            }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                addr, socklen_t(addr.pointee.sa_len),
+                &host, socklen_t(host.count),
+                nil, 0, NI_NUMERICHOST)
+            guard result == 0 else { continue }
+            let ip = String(cString: host)
+            if !ip.isEmpty, !ip.hasPrefix("169.254."),
+               !addresses.contains(ip) {
+                addresses.append(ip)
+            }
+        }
+        return addresses
+    }
+
+    /// 组装本机 OOB 引导包（offer 或 answer）。
+    /// 无 WebRTC SDP：addresses（局域网直连回传）+
+    /// rendezvousUrl（中转回传）即完整回传路径，与 Dart
+    /// 纯局域网引导包口径一致。
+    private func makeOobBlob(
+        engine: LittleLawEngine, type: String, token: String
+    ) async throws -> String {
+        let info = try await engine.myInfo()
+        let port = info["port"]?.intValue ?? TransportSettings.defaultGrpcPort
+        let addresses = Self.localIPv4Addresses().map { "\($0):\(port)" }
+        let relay = transportSettings.normalizedRendezvousUrl
+        let apiJson: [String: JSONValue] = [
+            "type": .string(type),
+            "deviceId": .string(info["deviceId"]?.stringValue ?? ""),
+            "deviceName": .string(info["deviceName"]?.stringValue ?? ""),
+            "platform": .string(info["platform"]?.stringValue ?? ""),
+            "fingerprint": .string(info["certFingerprint"]?.stringValue ?? ""),
+            "deviceModel": .string(info["deviceModel"]?.stringValue ?? ""),
+            "certDer": .string(info["certDerBase64"]?.stringValue ?? ""),
+            "token": .string(token),
+            "sdp": .null,
+            "candidates": .array([]),
+            "rendezvousUrl": relay.isEmpty ? .null : .string(relay),
+            "addresses": .array(addresses.map { .string($0) }),
+            "createdAtMs": .number(Double(Int64(Date().timeIntervalSince1970 * 1000))),
+        ]
+        return try LittleLawEngine.oobEncode(apiJson: apiJson)
+    }
+
+    /// 生成本机配对二维码引导码（beginRemoteOffer + myInfo
+    /// 组装 offer）。10 分钟有效；重复生成会使上一份失效
+    /// （内核只保留进行中的一份邀请）。
+    public func makeOfferBlob() async throws -> String {
+        guard let engine else {
+            throw LlcoreError.engineClosed
+        }
+        let token = try await engine.beginRemoteOffer()
+        return try await makeOobBlob(engine: engine, type: "offer", token: token)
+    }
+
+    /// 处理扫到/粘贴的引导码：按 type 分发入账。
+    /// - offer：acceptRemoteOffer 入账 -> 组 answer ->
+    ///   优先经中转推回（对方声明的中转与本机配置一致且
+    ///   已连接时），否则直连回传其 addresses；自动回传
+    ///   未确认成功时返回 answerBlob 供界面展示应答码兜底。
+    /// - answer：acceptRemoteAnswer 入账（令牌回显校验）。
+    /// 失败抛错带详细原因，界面内联展示，不关弹层。
+    public func acceptScannedBlob(_ text: String) async throws -> ScanPairOutcome {
+        guard let engine else {
+            throw LlcoreError.engineClosed
+        }
+        // base45 字母表含空格，只剥换行类空白，不 trim 空格。
+        let blob = text
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\t", with: "")
+        guard !blob.isEmpty else {
+            throw LlcoreError.invalidFormat
+        }
+        let decoded = try LittleLawEngine.oobDecode(blob: blob)
+        let type = decoded["type"]?.stringValue ?? ""
+        let peerName = decoded["deviceName"]?.stringValue ?? "对方设备"
+        switch type {
+        case "answer":
+            _ = try await engine.acceptRemoteAnswer(blob: blob)
+            await refresh()
+            let message = "已与「\(peerName)」配对成功"
+            showNotice(message)
+            return ScanPairOutcome(message: message, answerBlob: nil)
+        case "offer":
+            _ = try await engine.acceptRemoteOffer(blob: blob)
+            await refresh()
+            let token = decoded["token"]?.stringValue ?? ""
+            let answer = try await makeOobBlob(
+                engine: engine, type: "answer", token: token)
+            // 1) 中转回传：对方声明的中转与本机一致且已连接。
+            let offerRelay = decoded["rendezvousUrl"]?.stringValue ?? ""
+            let myRelay = transportSettings.normalizedRendezvousUrl
+            if !offerRelay.isEmpty, offerRelay == myRelay,
+               transportStatus.rendezvousConnected,
+               let peerId = decoded["deviceId"]?.stringValue {
+                do {
+                    try await engine.sendPairAnswer(to: peerId, blob: answer)
+                    let message = "已与「\(peerName)」配对，应答已通过中转回传"
+                    showNotice(message)
+                    return ScanPairOutcome(message: message, answerBlob: nil)
+                } catch {
+                    // 中转回传失败继续直连/人工，不吞原因：
+                    // 最终文案会说明需对方扫应答码。
+                }
+            }
+            // 2) 直连回传对方 addresses（异步，结果经
+            // answerDeliveryResult 事件回报）；同时返回
+            // 应答码兜底展示，不等拨号结果堵界面。
+            let fingerprint = decoded["fingerprint"]?.stringValue ?? ""
+            var directAttempts = 0
+            for address in decoded["addresses"]?.arrayValue ?? [] {
+                guard let text = address.stringValue,
+                      let split = text.lastIndex(of: ":"),
+                      let port = Int(text[text.index(after: split)...]) else {
+                    continue
+                }
+                let host = String(text[..<split])
+                if (try? await engine.deliverAnswerAt(
+                    host: host, port: port,
+                    answerBlob: answer, fingerprint: fingerprint)) != nil {
+                    directAttempts += 1
+                }
+            }
+            let message = directAttempts > 0
+                ? "已与「\(peerName)」配对，正在自动回传应答；若对方未收到，让对方扫下面的应答码"
+                : "已与「\(peerName)」配对，请让对方扫下面的应答码完成双向配对"
+            showNotice(message)
+            return ScanPairOutcome(message: message, answerBlob: answer)
+        default:
+            throw LlcoreError.malformedResult(
+                "引导码类型未知（type=\(type.isEmpty ? "空" : type)），请确认扫的是 LittleLaw 配对码")
+        }
+    }
+
+    /// 手动 IP 配对（发现不到时的兜底）：先单播探测触发
+    /// 对方回执，再按 host:port 直连发起配对，对方弹窗
+    /// 核对安全码后完成。结果经 pairCompleted 事件回报。
+    public func requestPairAt(host: String, port: Int) async {
+        guard let engine else {
+            showNotice("内核未连接，无法发起配对")
+            return
+        }
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, (1...65535).contains(port) else {
+            showNotice("请输入对方的局域网 IP 和端口（默认 47520）")
+            return
+        }
+        _ = try? await engine.probeDevice(host: trimmed)
+        do {
+            _ = try await engine.requestPairAt(host: trimmed, port: port)
+            showNotice("已向 \(trimmed):\(port) 发起配对，等对方确认安全码")
+        } catch {
+            showNotice(failureText("手动 IP 配对", error)
+                + "。请确认对方 LittleLaw 已打开、IP/端口正确、同一网络")
+        }
+    }
+
     /// 重新扫描局域网发现（engine.rescanDiscovery）。
     public func rescanDiscovery() async {
         guard let engine else {
@@ -594,7 +1147,7 @@ public final class AppState: ObservableObject {
         }
         do {
             _ = try await engine.rescanDiscovery()
-            showNotice("正在局域网发现设备，出现后点「配对」")
+            showNotice("正在局域网发现设备（约需数秒），出现后点「配对」；扫不到可用扫码或手动 IP")
             // 发现结果经 deviceDiscovered 事件驱动刷新；稍后兜底拉一次。
             Task {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -624,9 +1177,170 @@ public final class AppState: ObservableObject {
         }
         do {
             _ = try await engine.sendClipboard(peerId: peer.deviceId, text: text)
+            recordClipboard(text: text, peerName: peer.displayName, outgoing: true)
             showNotice("剪贴板已同步到「\(peer.displayName)」")
         } catch {
             showNotice(failureText("同步剪贴板", error))
+        }
+    }
+
+    // MARK: - 消息动作 / 群 / 文件 / 搜索
+
+    public func react(
+        conversation: ConversationItem, message: ChatMessage, emoji: String
+    ) async {
+        guard let engine else {
+            showNotice("内核未连接，无法发送反应")
+            return
+        }
+        do {
+            try await engine.setReaction(
+                convKey: conversation.convKey, msgId: message.msgId, emoji: emoji)
+            await refresh()
+        } catch {
+            showNotice(failureText("发送反应", error))
+        }
+    }
+
+    public func editMessage(message: ChatMessage, newText: String) async -> Bool {
+        guard let engine else {
+            showNotice("内核未连接，无法编辑")
+            return false
+        }
+        let (plain, entities) = RichText.parseMarkdown(newText)
+        do {
+            try await engine.editMessage(
+                msgId: message.msgId, text: plain, entities: entities)
+            await refresh()
+            showNotice("已编辑")
+            return true
+        } catch {
+            showNotice(failureText("编辑消息", error))
+            return false
+        }
+    }
+
+    public func deleteMessage(
+        conversation: ConversationItem, message: ChatMessage
+    ) async {
+        guard let engine else {
+            showNotice("内核未连接，无法删除")
+            return
+        }
+        do {
+            try await engine.deleteMessages(
+                peerId: conversation.peerId, groupId: conversation.groupId,
+                msgIds: [message.msgId])
+            await refresh()
+            showNotice("已删除（同步给对方）")
+        } catch {
+            showNotice(failureText("删除消息", error))
+        }
+    }
+
+    public func resend(message: ChatMessage) async {
+        guard let engine else {
+            showNotice("内核未连接，无法重发")
+            return
+        }
+        do {
+            try await engine.resendMessage(msgId: message.msgId)
+            await refresh()
+            showNotice("已重新排队投递")
+        } catch {
+            showNotice(failureText("重发", error))
+        }
+    }
+
+    public func searchMessages(query: String) async -> [ChatMessage] {
+        guard let engine else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        do {
+            return try await engine.searchMessages(query: trimmed)
+        } catch {
+            showNotice(failureText("搜索", error))
+            return []
+        }
+    }
+
+    /// 会话定位：由消息 convId 找会话项（搜索/收藏跳转用）。
+    public func conversation(forConvId convId: String) -> ConversationItem? {
+        conversations.first { $0.convId == convId }
+    }
+
+    public func createGroup(name: String, memberIds: [String]) async -> Bool {
+        guard let engine else {
+            showNotice("内核未连接，无法建群")
+            return false
+        }
+        do {
+            _ = try await engine.createGroup(name: name, memberIds: memberIds)
+            await refresh()
+            showNotice("群「\(name)」已创建")
+            return true
+        } catch {
+            showNotice(failureText("建群", error))
+            return false
+        }
+    }
+
+    public func renameGroup(group: GroupInfo, name: String) async {
+        guard let engine else { return }
+        do {
+            try await engine.renameGroup(groupId: group.id, name: name)
+            await refresh()
+            showNotice("群名已改为「\(name)」")
+        } catch {
+            showNotice(failureText("改群名", error))
+        }
+    }
+
+    public func leaveGroup(group: GroupInfo) async {
+        guard let engine else { return }
+        do {
+            try await engine.leaveGroup(groupId: group.id)
+            await refresh()
+            showNotice("已退出群「\(group.name)」")
+        } catch {
+            showNotice(failureText("退群", error))
+        }
+    }
+
+    public func dissolveGroup(group: GroupInfo) async {
+        guard let engine else { return }
+        do {
+            try await engine.dissolveGroup(groupId: group.id)
+            await refresh()
+            showNotice("群「\(group.name)」已解散")
+        } catch {
+            showNotice(failureText("解散群", error))
+        }
+    }
+
+    /// 手动接收/重试文件（transfer.receiveFile）。
+    public func receiveFile(message: ChatMessage) async {
+        guard let engine else {
+            showNotice("内核未连接，无法接收文件")
+            return
+        }
+        do {
+            try await engine.receiveFile(
+                peerId: message.senderId, msgId: message.msgId)
+            showNotice("正在接收 \(message.fileName ?? "文件")")
+        } catch {
+            showNotice(failureText("接收文件", error))
+        }
+    }
+
+    public func cancelReceive(message: ChatMessage) async {
+        guard let engine, let fileId = message.fileId else { return }
+        do {
+            try await engine.cancelReceive(fileId: fileId)
+            await refresh()
+            showNotice("已取消接收")
+        } catch {
+            showNotice(failureText("取消接收", error))
         }
     }
 
@@ -643,7 +1357,7 @@ public final class AppState: ObservableObject {
 
     /// 申请协助。transportRouted=false 表示中转未连、信令排队，
     /// 如实标注，不假装已发出。
-    public func remoteRequest(peer: Peer) async {
+    public func remoteRequest(peer: Peer, unattendedPassword: String = "") async {
         guard let engine else {
             showNotice("内核未连接，无法申请协助")
             return
@@ -656,7 +1370,8 @@ public final class AppState: ObservableObject {
         appendRemoteLog("向 \(peer.displayName) 发起协助申请（\(linkText(peerId: peer.deviceId))）")
         do {
             let outcome = try await engine.remoteRequest(
-                peerId: peer.deviceId, permissions: permissions)
+                peerId: peer.deviceId, permissions: permissions,
+                unattendedPassword: unattendedPassword)
             let routed = outcome["transportRouted"]?.boolValue ?? true
             let queued = outcome["queuedSignals"]?.intValue ?? 0
             appendRemoteLog(routed
@@ -708,6 +1423,414 @@ public final class AppState: ObservableObject {
         showNotice("协助会话已结束")
     }
 
+    // MARK: - 公网远控（remote.public*）
+
+    private func surfacePublicAlertIfNeeded() {
+        guard publicAlert == nil, publicRemote.hostState == "incoming" else {
+            return
+        }
+        publicAlert = RemoteIncoming(
+            peerId: "",
+            peerName: publicRemote.pendingPeerName ?? "未配对设备",
+            safetyCode: publicRemote.pendingSafetyCode ?? "",
+            reason: "")
+    }
+
+    /// 开启公网远控被控（发码 + 别名注册）。验证码只在
+    /// 本机展示，关闭/过期后清掉，不落盘。
+    public func publicEnable() async {
+        guard let engine else {
+            showNotice("内核未连接，无法开启公网远控")
+            return
+        }
+        do {
+            let outcome = try await engine.remotePublicEnable(
+                requireClickConfirm: publicRemote.requireClickConfirm,
+                permissions: permissions)
+            publicCode = outcome["code"]?.stringValue
+            appendRemoteLog("公网远控已开启，等待对方拨入")
+            await refresh()
+            showNotice("公网远控已开启，把设备 ID 与验证码告诉对方")
+        } catch {
+            showNotice(failureText("开启公网远控", error))
+        }
+    }
+
+    public func publicDisable() async {
+        guard let engine else { return }
+        do {
+            _ = try await engine.remotePublicDisable()
+            publicCode = nil
+            publicAlert = nil
+            appendRemoteLog("公网远控已关闭，验证码已撤销")
+            await refresh()
+            showNotice("公网远控已关闭")
+        } catch {
+            showNotice(failureText("关闭公网远控", error))
+        }
+    }
+
+    public func publicIssueCode() async {
+        guard let engine else { return }
+        do {
+            let outcome = try await engine.remotePublicIssueCode()
+            publicCode = outcome["code"]?.stringValue
+            await refresh()
+            showNotice("验证码已刷新，旧码立即失效")
+        } catch {
+            showNotice(failureText("刷新验证码", error))
+        }
+    }
+
+    public func publicSetClickConfirm(_ require: Bool) async {
+        guard let engine else { return }
+        do {
+            try await engine.remotePublicSetClickConfirm(require)
+            await refresh()
+            if !require {
+                showNotice("已关闭点按确认：仅凭验证码即可连入，请保管好验证码")
+            }
+        } catch {
+            showNotice(failureText("切换点按确认", error))
+        }
+    }
+
+    /// 拨号公网远控（9 位 ID + 验证码）。
+    public func publicRequest(deviceId: String, code: String) async {
+        guard let engine else {
+            showNotice("内核未连接，无法拨号")
+            return
+        }
+        let target = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !trimmedCode.isEmpty else {
+            showNotice("请输入对方 9 位设备 ID 与验证码")
+            return
+        }
+        do {
+            _ = try await engine.remotePublicRequest(
+                deviceId: target, code: trimmedCode,
+                permissions: permissions)
+            appendRemoteLog("已拨号公网远控 \(target)，等待对方确认")
+            await refresh()
+            showNotice("已发出拨号，等待对方确认")
+        } catch {
+            appendRemoteLog(failureText("公网远控拨号", error))
+            showNotice(failureText("拨号未发出", error))
+        }
+    }
+
+    public func publicRespond(accept: Bool) async {
+        guard let engine else { return }
+        do {
+            _ = try await engine.remotePublicRespond(
+                accept: accept, permissions: permissions)
+            publicAlert = nil
+            appendRemoteLog(accept ? "已接受公网远控请求" : "已拒绝公网远控请求")
+            await refresh()
+        } catch {
+            showNotice(failureText("公网远控授权回应未发出", error))
+        }
+    }
+
+    public func publicEnd() async {
+        guard let engine else { return }
+        do {
+            _ = try await engine.remotePublicEnd()
+            appendRemoteLog("公网远控会话已断开")
+        } catch {
+            appendRemoteLog(failureText("断开公网远控", error))
+        }
+        await refresh()
+        showNotice("公网远控会话已结束")
+    }
+
+    /// 拉公网远控审计记录（协助记录区展示）。
+    public func loadPublicAudit() async {
+        guard let engine else { return }
+        do {
+            let entries = try await engine.remotePublicAudit()
+            publicAudit = entries.map { entry in
+                let type = entry["type"]?.stringValue ?? "事件"
+                let at = entry["atMs"]?.intValue.map { Int64($0) }
+                let verdict = entry["verdict"]?.stringValue ?? ""
+                return "\(Format.timeMs(at))  \(Self.auditText(type))"
+                    + (verdict.isEmpty ? "" : "（\(verdict)）")
+            }
+        } catch {
+            // 审计拉取失败不打断协助页，日志里留痕。
+            appendRemoteLog(failureText("拉取协助审计", error))
+        }
+    }
+
+    private static func auditText(_ type: String) -> String {
+        switch type {
+        case "codeIssued": return "发放验证码"
+        case "attemptRejected": return "拨入尝试被拒绝"
+        case "rateLimited": return "拨入限速"
+        case "sessionAccepted": return "会话建立"
+        case "sessionEnded": return "会话结束"
+        default: return type
+        }
+    }
+
+    // MARK: - 远控画面帧（约定 remote.frameLatest）+ 主控输入
+
+    /// 会话 active 时轮询画面帧；非 active 停轮询清帧。
+    /// 内核帧管线未上线时调用报错：标注原因并降频重试
+    /// （5 秒），不刷屏、不放假画面。
+    private func syncFramePolling() {
+        let activePeer: String?
+        if remoteState.state == "active", remoteState.role == "controller" {
+            activePeer = remoteState.peerId
+        } else if publicRemote.controllerState == "active" {
+            activePeer = publicRemote.controllerTarget
+        } else {
+            activePeer = nil
+        }
+        guard let peerId = activePeer, !peerId.isEmpty else {
+            stopFramePolling()
+            return
+        }
+        guard framePeerId != peerId else { return }
+        stopFramePolling()
+        framePeerId = peerId
+        frameTask = Task { [weak self] in
+            var failures = 0
+            while !Task.isCancelled {
+                guard let self, let engine = self.engine else { return }
+                do {
+                    if let frame = try await engine.remoteFrameLatest(
+                        peerId: peerId),
+                       let data = Data(base64Encoded: frame.dataBase64) {
+                        if frame.format == "jpeg" || frame.format == "png" {
+                            self.remoteFrameData = data
+                            self.remoteFrameAtMs = frame.atMs
+                            self.remoteFrameNote = nil
+                        } else {
+                            // vp8/raw 等编码帧需解码器，壳暂不能
+                            // 直显；如实标注格式，不放假画面。
+                            self.remoteFrameNote =
+                                "已收到画面帧（\(frame.format) \(frame.width)×\(frame.height)），本机解码未接"
+                        }
+                    }
+                    failures = 0
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                } catch {
+                    failures += 1
+                    if failures == 1 {
+                        self.remoteFrameNote =
+                            "画面帧未接通：内核帧管线（remote.frameLatest）尚未上线，信令与输入已通"
+                    }
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+            }
+        }
+    }
+
+    private func stopFramePolling() {
+        frameTask?.cancel()
+        frameTask = nil
+        if framePeerId != nil, let engine {
+            let peerId = framePeerId ?? ""
+            Task { _ = try? await engine.remoteFrameStop(peerId: peerId) }
+        }
+        framePeerId = nil
+        remoteFrameData = nil
+        remoteFrameAtMs = nil
+        remoteFrameNote = nil
+    }
+
+    /// 主控输入（已配对走 remote.sendInput，公网走
+    /// remote.publicSendInput）。ViewOnly/未授权时内核报错，
+    /// 如实提示一次，不逐事件刷 toast。
+    public func sendRemoteInput(event: [String: JSONValue]) async {
+        guard let engine else { return }
+        do {
+            if publicRemote.controllerState == "active" {
+                _ = try await engine.remotePublicSendInput(event: event)
+            } else if let peerId = remoteState.peerId {
+                _ = try await engine.remoteSendInput(
+                    peerId: peerId, event: event)
+            }
+        } catch {
+            if !remoteInputLogged {
+                remoteInputLogged = true
+                appendRemoteLog(failureText("发送操作事件", error)
+                    + "；对方可能只授予了查看权限")
+                showNotice("操作未发出：对方可能只授予了查看权限")
+            }
+        }
+    }
+
+    public func flushRemoteInput() async {
+        guard let engine else { return }
+        _ = try? await engine.remoteFlushInput()
+    }
+
+    // MARK: - 通话（约定 call.*；内核未上线如实失败）
+
+    /// 发起语音/视频通话（call.request 真 facade）。
+    /// 调用报错时界面自动回到 idle 并报原因，不假装拨通。
+    public func startCall(peer: Peer, video: Bool) async {
+        guard let engine else {
+            showNotice("内核未连接，无法通话")
+            return
+        }
+        guard callState.state == "idle" else {
+            showNotice("已有通话进行中")
+            return
+        }
+        callMuted = false
+        callSpeaker = video
+        callCameraOn = video
+        callState = CallStateInfo(
+            state: "outgoing", peerId: peer.deviceId,
+            video: video, startedAtMs: nil)
+        do {
+            _ = try await engine.callRequest(
+                peerId: peer.deviceId, video: video)
+            showNotice("正在呼叫 \(peer.displayName)…")
+        } catch {
+            callState = .idle
+            showNotice(failureText("呼叫未发出", error)
+                + "。请确认对方在线且已配对；现版 Flutter 可通话")
+        }
+    }
+
+    public func respondCall(accept: Bool) async {
+        guard let engine, let peerId = callState.peerId else { return }
+        do {
+            _ = try await engine.callRespond(peerId: peerId, accept: accept)
+            if accept {
+                callState = CallStateInfo(
+                    state: "active", peerId: peerId, video: callState.video,
+                    startedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+            } else {
+                callState = .idle
+            }
+        } catch {
+            callState = .idle
+            showNotice(failureText(accept ? "接听失败" : "拒绝失败", error)
+                + "。请确认对方在线")
+        }
+    }
+
+    /// 静音/摄像头开关：本地状态 + 同步内核 call.setMuted/
+    /// setCameraOff（内核据此丢弃上行帧）。
+    public func setCallMuted(_ muted: Bool) async {
+        callMuted = muted
+        if let engine {
+            _ = try? await engine.callSetMuted(muted)
+        }
+    }
+
+    public func setCallCameraOn(_ on: Bool) async {
+        callCameraOn = on
+        if let engine {
+            _ = try? await engine.callSetCameraOff(!on)
+        }
+    }
+
+    public func endCall() async {
+        guard let peerId = callState.peerId else {
+            callState = .idle
+            return
+        }
+        if let engine {
+            _ = try? await engine.callEnd(peerId: peerId)
+        }
+        callState = .idle
+        showNotice("通话已结束")
+    }
+
+    // MARK: - 备份 / 恢复（壳侧数据目录，含身份私钥）
+
+    /// 导出备份：停引擎 -> 拷贝数据目录（不含 outgoing
+    /// staging）到临时备份文件夹 -> 重启引擎，返回文件夹
+    /// URL 供分享/保存。停引擎是为了 SQLite 落盘一致，
+    /// 拷贝期间 App 短暂离线，完成后自动恢复。
+    public func exportBackup() async -> URL? {
+        guard let dataDirectory else {
+            showNotice("数据目录未就绪，无法备份")
+            return nil
+        }
+        stop()
+        defer {
+            Task { await self.restartEngine() }
+        }
+        let stamp = Int64(Date().timeIntervalSince1970)
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "LittleLaw-backup-\(stamp)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: target, withIntermediateDirectories: true)
+            for name in try FileManager.default.contentsOfDirectory(
+                atPath: dataDirectory.path) where name != "outgoing" {
+                try FileManager.default.copyItem(
+                    at: dataDirectory.appendingPathComponent(name),
+                    to: target.appendingPathComponent(name))
+            }
+            showNotice("备份已生成，引擎已重启")
+            return target
+        } catch {
+            showNotice("备份失败：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// 从备份文件夹恢复：校验身份文件 -> 停引擎 ->
+    /// 现数据目录改名留底（.bak-时间戳）-> 拷入备份 ->
+    /// 重启引擎。失败时尽量把留底改回，不丢现数据。
+    public func restoreBackup(from folder: URL) async -> Bool {
+        guard let dataDirectory else {
+            showNotice("数据目录未就绪，无法恢复")
+            return false
+        }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        let hasIdentity = FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent("identity.json").path)
+        let hasDb = FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent("littlelaw.db").path)
+        guard hasIdentity || hasDb else {
+            showNotice("所选文件夹不是 LittleLaw 备份（缺 identity.json / littlelaw.db）")
+            return false
+        }
+        stop()
+        let stamp = Int64(Date().timeIntervalSince1970)
+        let stash = dataDirectory.deletingLastPathComponent()
+            .appendingPathComponent("LittleLaw.bak-\(stamp)", isDirectory: true)
+        do {
+            if FileManager.default.fileExists(atPath: dataDirectory.path) {
+                try FileManager.default.moveItem(
+                    at: dataDirectory, to: stash)
+            }
+            try FileManager.default.createDirectory(
+                at: dataDirectory, withIntermediateDirectories: true)
+            for name in try FileManager.default.contentsOfDirectory(
+                atPath: folder.path) where name != "outgoing" {
+                try FileManager.default.copyItem(
+                    at: folder.appendingPathComponent(name),
+                    to: dataDirectory.appendingPathComponent(name))
+            }
+            await restartEngine()
+            showNotice("已从备份恢复，旧数据留底在 \(stash.lastPathComponent)")
+            return true
+        } catch {
+            // 回滚：删半成品，把留底改回。
+            try? FileManager.default.removeItem(at: dataDirectory)
+            if FileManager.default.fileExists(atPath: stash.path) {
+                try? FileManager.default.moveItem(
+                    at: stash, to: dataDirectory)
+            }
+            await restartEngine()
+            showNotice("恢复失败已回滚：\(error.localizedDescription)")
+            return false
+        }
+    }
+
     // MARK: - 事件循环
 
     /// 事件订阅：配对/协助弹窗、完成回报、数据刷新都从这里进。
@@ -721,13 +1844,38 @@ public final class AppState: ObservableObject {
         }
     }
 
+    /// 本地通知（App 非前台时）：无远程推送服务，
+    /// 运行期间靠本地通知提醒；被杀后靠中转离线邮箱补投。
+    private func postLocalNotification(title: String, body: String) {
+        guard !isForeground else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
     private func handleEvent(_ event: EngineEvent) async {
         switch event.type {
         case "pairRequested":
+            postLocalNotification(
+                title: "配对请求",
+                body: "有设备请求与你配对，打开 LittleLaw 核对安全码")
+            await refresh()
+        case "messageAdded":
+            postLocalNotification(
+                title: "新消息", body: "打开 LittleLaw 查看")
             await refresh()
         case "pairCompleted":
             let accepted = event.payload["accepted"]?.boolValue ?? false
             let message = event.payload["message"]?.stringValue ?? ""
+            if let peerId = event.payload["peerId"]?.stringValue {
+                pairingInFlight.remove(peerId)
+            } else {
+                pairingInFlight.removeAll()
+            }
             showNotice(accepted ? "配对成功，设备已在线" : "配对失败：\(message)")
             await refresh()
         case "unpairCompleted":
@@ -735,6 +1883,27 @@ public final class AppState: ObservableObject {
             let message = event.payload["message"]?.stringValue ?? ""
             showNotice(ok ? "已解除配对" : "解除配对失败：\(message)")
             await refresh()
+        case "answerDelivered":
+            // 对方应答经中转/直连回传到达：入账完成双向配对。
+            let blob = event.payload["answerBlob"]?.stringValue ?? ""
+            guard !blob.isEmpty, !handledAnswerBlobs.contains(blob) else { break }
+            handledAnswerBlobs.insert(blob)
+            guard let engine else { break }
+            do {
+                let outcome = try await engine.acceptRemoteAnswer(blob: blob)
+                let name = outcome["peer"]?["deviceName"]?.stringValue ?? "对方设备"
+                showNotice("已与「\(name)」配对成功")
+            } catch {
+                showNotice(failureText("应答入账", error)
+                    + "。可让对方重新生成二维码再扫")
+            }
+            await refresh()
+        case "answerDeliveryResult":
+            if event.payload["ok"]?.boolValue == true {
+                showNotice("应答已直连回传对方，双向配对完成")
+                await refresh()
+            }
+            // 失败不弹 toast 打断：应答码已在界面展示兜底。
         case "remoteRequested":
             let peerId = event.payload["peerId"]?.stringValue ?? ""
             let name = event.payload["peerName"]?.stringValue ?? peerName(peerId)
@@ -745,7 +1914,7 @@ public final class AppState: ObservableObject {
                 reason: event.payload["reason"]?.stringValue ?? "")
             await refresh()
         case "remoteAccepted":
-            appendRemoteLog("对方已接受协助，会话进行中（画面媒体未接）")
+            appendRemoteLog("对方已接受协助，会话进行中")
             showNotice("协助会话已建立")
             await refresh()
         case "remoteRejected":
@@ -758,12 +1927,103 @@ public final class AppState: ObservableObject {
             remoteAlert = nil
             await refresh()
         case "remoteInput":
-            // 门控通过的键鼠事件交平台注入层；本壳注入未接，
-            // 只记一次日志如实标注，不假装已操作。
-            if !remoteInputLogged {
-                remoteInputLogged = true
-                appendRemoteLog("收到对方操作事件（本机注入未接，未执行）")
+            // 门控通过的键鼠事件交平台注入层：macOS 走
+            // CGEvent 真注入（需辅助功能权限，未授权如实
+            // 标注）；iOS 系统禁止注入，只记日志不假装。
+            injectRemoteInput(event.payload["event"] ?? .null)
+        case "remoteClipboard":
+            // 远控会话内对方同步的剪贴板（format=text 时
+            // dataBase64 为 UTF-8 文本）：真写入本机剪贴板。
+            let format = event.payload["format"]?.stringValue ?? ""
+            if format == "text" || format == "plain",
+               let encoded = event.payload["dataBase64"]?.stringValue,
+               let data = Data(base64Encoded: encoded),
+               let text = String(data: data, encoding: .utf8),
+               !text.isEmpty {
+                #if os(iOS)
+                UIPasteboard.general.string = text
+                #elseif os(macOS)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                #endif
+                appendRemoteLog("已收到对方同步的剪贴板")
             }
+        case "publicRequested":
+            let name = event.payload["peerName"]?.stringValue ?? "未配对设备"
+            appendRemoteLog("收到 \(name) 的公网远控请求，等待你确认")
+            publicAlert = RemoteIncoming(
+                peerId: event.payload["peerId"]?.stringValue ?? "",
+                peerName: name,
+                safetyCode: event.payload["safetyCode"]?.stringValue ?? "",
+                reason: "")
+            postLocalNotification(
+                title: "公网远控请求",
+                body: "有设备凭验证码请求协助，打开 LittleLaw 确认")
+            await refresh()
+        case "publicCodeRejected":
+            let verdict = event.payload["verdict"]?.stringValue ?? ""
+            appendRemoteLog("验证码被拒绝（\(verdict)），请核对后重试")
+            showNotice("验证码被拒绝（\(verdict)）")
+            await refresh()
+        case "publicRejected", "publicRateLimited",
+             "publicMessageDropped", "publicHostVerified",
+             "publicRendezvous":
+            appendRemoteLog("公网远控事件：\(event.type)")
+            await refresh()
+        case "callRequested", "callOfferReceived":
+            // 约定 call 事件 + sync 层既有 callOfferReceived。
+            let peerId = event.payload["peerId"]?.stringValue ?? ""
+            let video = event.payload["video"]?.boolValue ?? false
+            callState = CallStateInfo(
+                state: "incoming", peerId: peerId,
+                video: video, startedAtMs: nil)
+            postLocalNotification(
+                title: video ? "视频通话" : "语音通话",
+                body: "\(peerName(peerId)) 正在呼叫你")
+        case "callAccepted", "callAnswerReceived":
+            if callState.state == "outgoing" || callState.state == "incoming" {
+                callState = CallStateInfo(
+                    state: "active", peerId: callState.peerId,
+                    video: callState.video,
+                    startedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+            }
+        case "callStateChanged":
+            // 内核 call 状态机事件（module=call）。
+            let stateText = event.payload["state"]?.stringValue ?? "idle"
+            let peerId = event.payload["peerId"]?.stringValue
+                ?? callState.peerId
+            let video = event.payload["video"]?.boolValue ?? callState.video
+            switch stateText {
+            case "incoming":
+                callState = CallStateInfo(
+                    state: "incoming", peerId: peerId,
+                    video: video, startedAtMs: nil)
+                postLocalNotification(
+                    title: video ? "视频通话" : "语音通话",
+                    body: "\(peerName(peerId ?? "")) 正在呼叫你")
+            case "outgoing", "connecting":
+                callState = CallStateInfo(
+                    state: "outgoing", peerId: peerId,
+                    video: video, startedAtMs: nil)
+            case "active":
+                callState = CallStateInfo(
+                    state: "active", peerId: peerId, video: video,
+                    startedAtMs: callState.startedAtMs
+                        ?? Int64(Date().timeIntervalSince1970 * 1000))
+            default:
+                if callState.state != "idle",
+                   let reason = event.payload["reason"]?.stringValue,
+                   !reason.isEmpty {
+                    showNotice("通话结束：\(reason)")
+                }
+                callState = .idle
+            }
+        case "callRejected", "callEnded", "callEndReceived":
+            let message = event.payload["message"]?.stringValue ?? ""
+            if callState.state != "idle" {
+                showNotice(message.isEmpty ? "通话已结束" : "通话结束：\(message)")
+            }
+            callState = .idle
         case "progress":
             if let fileId = event.payload["fileId"]?.stringValue {
                 let done = event.payload["doneBytes"]?.intValue ?? 0
@@ -776,17 +2036,106 @@ public final class AppState: ObservableObject {
                 await refresh()
             }
         case "peersChanged", "peerPaired", "peerRemoved",
-             "messageAdded", "messagesDeleted", "receiptsUpdated",
+             "messagesDeleted", "receiptsUpdated",
              "reactionsChanged", "messageStateChanged", "profileReceived",
              "groupSynced", "groupAvatarReceived", "unpairNoticeReceived",
              "fileMessageArrived", "fileCancelled", "fileStateChanged",
              "receiveFinished", "receiveFailed", "deviceExpired",
              "connected", "disconnected", "peerOnline", "peerOffline",
-             "peerStatusChanged", "clipboardReceived":
+             "peerStatusChanged":
+            await refresh()
+        case "clipboardReceived":
+            // 对方同步来的剪贴板：真写入本机剪贴板 + 历史 +
+            // 提示（此前只 refresh，等于没收到）。
+            let text = event.payload["text"]?.stringValue ?? ""
+            let fromId = event.payload["peerId"]?.stringValue ?? ""
+            if !text.isEmpty {
+                #if os(iOS)
+                UIPasteboard.general.string = text
+                #elseif os(macOS)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                #endif
+                recordClipboard(
+                    text: text, peerName: peerName(fromId), outgoing: false)
+                showNotice("已收到「\(peerName(fromId))」同步的剪贴板")
+            }
             await refresh()
         default:
             break
         }
+    }
+
+    /// 被控注入层：macOS 用 CGEvent 真注入指针/滚轮/文本
+    /// （需辅助功能权限，未授权时事件被系统丢弃——先查
+    /// AXIsProcessTrusted 并如实标注）；iOS 系统禁止向
+    /// 其他 App 注入，只记一次日志。坐标 x/y 为 0..1
+    /// 归一化（主屏）。按键 HID 码到 CGKeyCode 的完整
+    /// 映射未做：textInput 走 Unicode 上屏，特殊键标注未执行。
+    private func injectRemoteInput(_ event: JSONValue) {
+        #if os(macOS)
+        guard AXIsProcessTrusted() else {
+            if !remoteInputLogged {
+                remoteInputLogged = true
+                appendRemoteLog(
+                    "收到对方操作事件，但本机未授予辅助功能权限，未执行（系统设置 > 隐私与安全性 > 辅助功能）")
+            }
+            return
+        }
+        let kind = event["kind"]?.stringValue ?? ""
+        let screen = NSScreen.main?.frame ?? .zero
+        let point = CGPoint(
+            x: screen.minX + (event["x"]?.doubleValue ?? 0) * screen.width,
+            y: screen.minY + (event["y"]?.doubleValue ?? 0) * screen.height)
+        func post(_ type: CGEventType, _ button: CGMouseButton = .left) {
+            CGEvent(
+                mouseEventSource: nil, mouseType: type,
+                mouseCursorPosition: point, mouseButton: button)?
+                .post(tap: .cghidEventTap)
+        }
+        switch kind {
+        case "pointerMove", "mouseMove", "move":
+            post(.mouseMoved)
+        case "pointerDown", "mouseDown", "buttonDown",
+             "pointerUp", "mouseUp", "buttonUp":
+            let pressed = kind.hasSuffix("Down")
+            // button: Qt::MouseButton（1 左 2 右 4 中）。
+            switch event["button"]?.intValue ?? 1 {
+            case 2: post(pressed ? .rightMouseDown : .rightMouseUp, .right)
+            case 4: post(pressed ? .otherMouseDown : .otherMouseUp, .center)
+            default: post(pressed ? .leftMouseDown : .leftMouseUp)
+            }
+        case "wheel", "scroll":
+            let deltaY = Int32(event["deltaYMilli"]?.intValue ?? 0) / 1000
+            let deltaX = Int32(event["deltaXMilli"]?.intValue ?? 0) / 1000
+            CGEvent(
+                scrollWheelEvent2Source: nil, units: .line,
+                wheelCount: 2, wheel1: -deltaY, wheel2: -deltaX,
+                wheel3: 0)?.post(tap: .cghidEventTap)
+        case "textInput", "text":
+            if let text = event["text"]?.stringValue, !text.isEmpty {
+                let utf16 = Array(text.utf16)
+                if let keyEvent = CGEvent(
+                    keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
+                    keyEvent.keyboardSetUnicodeString(
+                        stringLength: utf16.count, unicodeString: utf16)
+                    keyEvent.post(tap: .cghidEventTap)
+                }
+            }
+        case "annotation":
+            appendRemoteLog("对方在画面上做了标注指引")
+        default:
+            if !remoteInputLogged {
+                remoteInputLogged = true
+                appendRemoteLog("收到对方按键事件（特殊键映射未接，未执行）")
+            }
+        }
+        #else
+        if !remoteInputLogged {
+            remoteInputLogged = true
+            appendRemoteLog("收到对方操作事件（iOS 系统禁止注入，未执行）")
+        }
+        #endif
     }
 
     /// 定时 drain 内核事件。transport 模式推进在内核维护线程，

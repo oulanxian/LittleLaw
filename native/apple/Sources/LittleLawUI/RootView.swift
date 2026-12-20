@@ -16,7 +16,11 @@ public struct RootView: View {
 
     public var body: some View {
         rootContent
+            // toast 置顶且只覆盖 banner 本体：overlay 内容
+            // 之外的区域不拦截触摸（此前 glassEffect 的
+            // 命中区异常导致点穿/关不掉，真机反馈）。
             .overlay(alignment: .top) { noticeBanner }
+            .zIndex(1)
             .alert(
                 "配对请求",
                 isPresented: Binding(
@@ -61,6 +65,39 @@ public struct RootView: View {
                     Text(assistAlertText(incoming))
                 }
             }
+            .alert(
+                "公网远控请求",
+                isPresented: Binding(
+                    get: { state.publicAlert != nil },
+                    set: { if !$0 { state.publicAlert = nil } })
+            ) {
+                if state.publicAlert != nil {
+                    Button("允许") {
+                        Task { await state.publicRespond(accept: true) }
+                    }
+                    Button("拒绝", role: .cancel) {
+                        Task { await state.publicRespond(accept: false) }
+                    }
+                }
+            } message: {
+                if let incoming = state.publicAlert {
+                    Text("「\(incoming.peerName)」凭验证码请求协助你的屏幕。\n安全码 \(incoming.safetyCode)，请与对方核对一致后再允许。允许后可随时在协助页断开。")
+                }
+            }
+            // 通话界面：来电/呼叫/通话中全屏呈现，挂断后自动关。
+            .sheet(isPresented: Binding(
+                get: { state.callState.state != "idle" },
+                set: { if !$0 { Task { await state.endCall() } } })
+            ) {
+                CallView()
+                    .environmentObject(state)
+                    #if os(iOS)
+                    .presentationDetents([.large])
+                    .interactiveDismissDisabled()
+                    #else
+                    .frame(minWidth: 420, minHeight: 560)
+                    #endif
+            }
     }
 
     private func assistAlertText(_ incoming: RemoteIncoming) -> String {
@@ -75,27 +112,48 @@ public struct RootView: View {
         return text
     }
 
+    /// 顶部 toast：系统材质背景 + 描边（不用 glassEffect，
+    /// 其命中区在真机上出现点穿下层、X 关不掉）。
+    /// X 给 44pt 命中区，点 banner 本体也关闭；
+    /// 约 4 秒自动消失（AppState.showNotice 计时）。
     @ViewBuilder
     private var noticeBanner: some View {
         if let notice = state.notice {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 Text(notice.text)
                     .font(.footnote)
                     .lineLimit(3)
-                Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
-                    state.notice = nil
+                    state.dismissNotice()
                 } label: {
                     Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("关闭提示")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .liquidGlass(cornerRadius: 14)
+            .padding(.leading, 14)
+            .padding(.trailing, 2)
+            .padding(.vertical, 2)
+            .background(
+                .regularMaterial,
+                in: RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+            }
+            .shadow(color: Color.black.opacity(0.12), radius: 8, y: 2)
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+            .onTapGesture { state.dismissNotice() }
+            .allowsHitTesting(true)
             .padding(.horizontal, 16)
             .padding(.top, 8)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .animation(.easeInOut(duration: 0.2), value: notice.id)
         }
     }
 
@@ -140,6 +198,9 @@ public struct RootView: View {
 
     #if os(macOS)
     private var macRoot: some View {
+        // 两栏：左六项导航 / 右分区内容（内含 NavigationStack，
+        // 设备详情/聊天在右栏内 push）。此前三栏的右栏恒为
+        // 空状态占位、点什么都不进详情，已去掉假栏。
         NavigationSplitView {
             List(AppSection.allCases, selection: Binding(
                 get: { selectedSection },
@@ -150,13 +211,12 @@ public struct RootView: View {
                     .tag(section)
             }
             .navigationTitle("LittleLaw")
-        } content: {
-            sectionContent(selectedSection)
-                .ambientBackground(skin: state.skin)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 220)
         } detail: {
-            EmptyStateView(
-                title: selectedSection.rawValue,
-                message: "在中栏选择设备或会话后，详情显示在这里")
+            NavigationStack {
+                sectionContent(selectedSection)
+                    .ambientBackground(skin: state.skin)
+            }
         }
         .environment(\.skin, state.skin)
     }

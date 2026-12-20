@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QByteArray>
 
 struct llcore_engine;
 
@@ -35,6 +36,23 @@ public:
   // 同 dataDir/端口重开。失败返回 false 且句柄为空(壳显示
   // 未连接 + 原因),已持久化的新 URL 下次启动仍生效。
   bool reopenWithRendezvous(const QString &url, QString *error);
+  QString dataDir() const { return dataDir_; }
+  // 备份/恢复用:停引擎(释放 DB/identity 文件)后以原参数重开。
+  void close();
+  bool reopen(QString *error);
+
+  // ---- OOB 配对引导码 / QR 分片 / 备份加解密(C ABI 直绑) ----
+  // 失败返回空并填 error(带错误码);qrParseFrame 非分片帧返回
+  // 空对象且 error 为空(表示整码,非错误)。
+  QString oobEncode(const QJsonObject &payload, QString *error);
+  QJsonObject oobDecode(const QString &blob, QString *error);
+  QStringList qrSplit(const QString &blob, QString *error);
+  QJsonObject qrParseFrame(const QString &text, QString *error);
+  QString qrReassemble(const QStringList &frames, QString *error);
+  QByteArray backupEncrypt(const QString &passphrase,
+                           const QByteArray &plaintext, QString *error);
+  QByteArray backupDecrypt(const QString &passphrase,
+                           const QByteArray &packed, QString *error);
 
   // 通用 JSON 分发:{"method": method, ...fields} -> outcome 对象。
   // 失败返回空对象并填 error。探长重试约定(逐字节相同 request)在此封装。

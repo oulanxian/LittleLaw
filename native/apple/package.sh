@@ -44,6 +44,9 @@ ensure_core() {
 }
 
 generate_project() {
+  # 图标 PNG 是生成物(base64 源解码),打包前先解码,
+  # 否则 Assets.xcassets 只有 Contents.json、图标丢失。
+  bash "$APPLE_DIR/decode_icons.sh"
   require xcodegen "请先 brew install xcodegen。"
   require xcodebuild "请先装 Xcode 并同意许可。"
   echo "==> xcodegen generate(App/project.yml -> App/LittleLaw.xcodeproj)"

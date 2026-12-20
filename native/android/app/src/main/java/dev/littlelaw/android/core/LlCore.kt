@@ -110,6 +110,78 @@ object LlCore {
         }
     }
 
+    // ---- OOB / QR / 备份纯函数(不依赖引擎句柄;扫码配对与备份迁移用)
+
+    /** OOB 结构化 JSON -> LLB3. 引导码文本(llcore_oob_encode)。 */
+    fun oobEncode(apiJson: JSONObject): String {
+        load()
+        val bytes = nativeOobEncode(apiJson.toString().toByteArray(Charsets.UTF_8))
+            ?: throw LlCoreException(nativeLastErrorCode(), "oobEncode", nativeLastError())
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    /** LLB1/2/3 引导码文本 -> OOB 结构化 JSON(llcore_oob_decode)。 */
+    fun oobDecode(blob: String): JSONObject {
+        load()
+        val bytes = nativeOobDecode(blob.toByteArray(Charsets.UTF_8))
+            ?: throw LlCoreException(nativeLastErrorCode(), "oobDecode", nativeLastError())
+        return JSONObject(String(bytes, Charsets.UTF_8))
+    }
+
+    /**
+     * 引导码分片为 LLQ3 帧序列(llcore_qr_split)。
+     * [chunkSize]=0 取内核默认 200,与 Dart/Apple 同口径。
+     */
+    fun qrSplit(payload: String, chunkSize: Int = 0): List<String> {
+        load()
+        val bytes = nativeQrSplit(payload.toByteArray(Charsets.UTF_8), chunkSize)
+            ?: throw LlCoreException(nativeLastErrorCode(), "qrSplit", nativeLastError())
+        val array = JSONArray(String(bytes, Charsets.UTF_8))
+        return List(array.length()) { array.optString(it) }
+    }
+
+    /**
+     * 解析单帧(llcore_qr_parse_frame,兼容 LLQ3/LLQ2):
+     * 返回 {total,seq,payload,batch,digest};非分片帧返回 null
+     * (调用方把原文当完整引导码处理),真错误抛异常带原因。
+     */
+    fun qrParseFrame(frame: String): JSONObject? {
+        load()
+        val bytes = nativeQrParseFrame(frame.toByteArray(Charsets.UTF_8))
+        if (bytes == null) {
+            // LLCORE_ERR_FORMAT(-5)= 非分片帧,不是故障。
+            if (nativeLastErrorCode() == -5) return null
+            throw LlCoreException(nativeLastErrorCode(), "qrParseFrame", nativeLastError())
+        }
+        return JSONObject(String(bytes, Charsets.UTF_8))
+    }
+
+    /** 分片帧批量重组(llcore_qr_reassemble;不齐套/digest 不符抛错)。 */
+    fun qrReassemble(frames: List<String>): String {
+        load()
+        val json = JSONArray(frames).toString()
+        val bytes = nativeQrReassemble(json.toByteArray(Charsets.UTF_8))
+            ?: throw LlCoreException(nativeLastErrorCode(), "qrReassemble", nativeLastError())
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    /** 备份加密 LLBK v2(llcore_backup_encrypt)。 */
+    fun backupEncrypt(passphrase: String, plaintext: ByteArray): ByteArray {
+        load()
+        return nativeBackupEncrypt(passphrase.toByteArray(Charsets.UTF_8), plaintext)
+            ?: throw LlCoreException(nativeLastErrorCode(), "backupEncrypt", nativeLastError())
+    }
+
+    /** 备份解密(llcore_backup_decrypt;口令错抛 AUTH 带原因)。 */
+    fun backupDecrypt(passphrase: String, packed: ByteArray): ByteArray {
+        load()
+        return nativeBackupDecrypt(passphrase.toByteArray(Charsets.UTF_8), packed)
+            ?: throw LlCoreException(
+                nativeLastErrorCode(), "backupDecrypt",
+                nativeLastError() + "(口令错误或备份文件损坏)",
+            )
+    }
+
     // ---- JNI 入口(实现:cpp/llcore_jni.cpp,proguard 保留规则见 app/proguard-rules.pro)
     private external fun nativeAbiVersion(): Int
     private external fun nativeLastError(): String
@@ -117,4 +189,15 @@ object LlCore {
     private external fun nativeEngineCreate(configJson: ByteArray): Long
     private external fun nativeEngineClose(handle: Long)
     private external fun nativeEngineCall(handle: Long, requestJson: ByteArray): ByteArray?
+    private external fun nativeOobEncode(apiJson: ByteArray): ByteArray?
+    private external fun nativeOobDecode(encoded: ByteArray): ByteArray?
+    private external fun nativeQrSplit(payload: ByteArray, chunkSize: Int): ByteArray?
+    private external fun nativeQrParseFrame(frame: ByteArray): ByteArray?
+    private external fun nativeQrReassemble(framesJson: ByteArray): ByteArray?
+    private external fun nativeBackupEncrypt(
+        passphrase: ByteArray, plaintext: ByteArray,
+    ): ByteArray?
+    private external fun nativeBackupDecrypt(
+        passphrase: ByteArray, packed: ByteArray,
+    ): ByteArray?
 }

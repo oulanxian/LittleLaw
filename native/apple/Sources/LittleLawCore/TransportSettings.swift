@@ -22,9 +22,17 @@ public struct TransportSettings: Equatable, Sendable {
     /// 与组播 entitlement（见 Support/LittleLaw.entitlements）。
     public var discoveryEnabled: Bool
     /// 中转（rendezvous）WebSocket URL，如 wss://relay.example.com/ws。
+    /// 默认预填官方中转（defaultRendezvousUrl）：局域网发现
+    /// 在 iOS 上受本地网络权限/子网限制，扫码配对与跨网
+    /// 送达都靠中转兜底，开箱未配置等于多数功能用不了。
     /// 空 = 不连中转，只走局域网直连；config 里省略该字段，
     /// 不传空字符串（内核对空串的语义未在头文件定义）。
+    /// 用户在设置里主动清空后尊重已存空值，不再填回
+    /// （见 load 的初始化标记）。
     public var rendezvousUrl: String
+
+    /// 官方默认中转（圣克拉拉节点，带 9443 端口）。
+    public static let defaultRendezvousUrl = "wss://littlelaw.joywiki.cc:9443/ws"
 
     // 以下为头文件缺省值，壳不暴露给用户改。
     public static let defaultGrpcPort = 47520
@@ -34,7 +42,7 @@ public struct TransportSettings: Equatable, Sendable {
     public init(
         enabled: Bool = true,
         discoveryEnabled: Bool = true,
-        rendezvousUrl: String = ""
+        rendezvousUrl: String = TransportSettings.defaultRendezvousUrl
     ) {
         self.enabled = enabled
         self.discoveryEnabled = discoveryEnabled
@@ -90,22 +98,35 @@ public struct TransportSettings: Equatable, Sendable {
         static let enabled = "transport.enabled"
         static let discoveryEnabled = "transport.discoveryEnabled"
         static let rendezvousUrl = "transport.rendezvousUrl"
+        /// 是否已初始化过中转配置（save 时置位）。区分
+        /// 「从未配置、应预填默认中转」与「用户主动清空、
+        /// 尊重空值」，避免把清空又填回。
+        static let rendezvousInitialized = "transport.rendezvousInitialized"
     }
 
     /// 从 UserDefaults 读；从未写过时取默认值（enabled/discovery 开、
-    /// 无中转）。用 object(forKey:) 区分「未写过」与「写了 false」，
-    /// 不能用 bool(forKey:)——它把两者都读成 false，会把默认开读没。
+    /// 中转预填官方默认）。用 object(forKey:) 区分「未写过」与
+    /// 「写了 false」，不能用 bool(forKey:)——它把两者都读成
+    /// false，会把默认开读没。
+    /// 中转口径：已初始化（save 过）或旧版已写过 URL（含主动
+    /// 清空的空串）→ 尊重已存值；两者皆无（全新/旧版从未
+    /// 保存过设置）→ 预填默认中转。
     public static func load(from defaults: UserDefaults = .standard) -> TransportSettings {
-        TransportSettings(
+        let storedUrl = defaults.string(forKey: Keys.rendezvousUrl)
+        let initialized = defaults.bool(forKey: Keys.rendezvousInitialized)
+        return TransportSettings(
             enabled: defaults.object(forKey: Keys.enabled) as? Bool ?? true,
             discoveryEnabled: defaults.object(forKey: Keys.discoveryEnabled) as? Bool ?? true,
-            rendezvousUrl: defaults.string(forKey: Keys.rendezvousUrl) ?? "")
+            rendezvousUrl: (initialized || storedUrl != nil)
+                ? (storedUrl ?? "")
+                : defaultRendezvousUrl)
     }
 
     public func save(to defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: Keys.enabled)
         defaults.set(discoveryEnabled, forKey: Keys.discoveryEnabled)
         defaults.set(normalizedRendezvousUrl, forKey: Keys.rendezvousUrl)
+        defaults.set(true, forKey: Keys.rendezvousInitialized)
     }
 }
 

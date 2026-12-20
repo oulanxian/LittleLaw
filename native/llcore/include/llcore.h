@@ -484,6 +484,17 @@ void llcore_engine_close(llcore_engine_t *handle);
  *   transport 模式路由(真节点为数据源,未列方法明确报错):
  *     discovery.current/get/config/rescan/probe 真发现表;
  *     pairing.pendingRequests/respond/pinFor/myInfo 真状态;
+ *     pairing.beginRemoteOffer/cancelRemoteOffer/
+ *       pendingRemoteOfferToken/pendingDeliveryToken/
+ *       acceptRemoteOffer/acceptRemoteAnswer{blob|blobJson}
+ *       扫码引导码配对真状态(->{offerToken}|{peer});
+ *       受邀方 acceptRemoteOffer 入账后组 answer 引导包,
+ *       经 rendezvous.sendPairAnswer{to,blob}(中转推回)或
+ *       pairing.deliverAnswerAt{host,port,answerBlob,
+ *       expectedFingerprint}(直连回传,异步,完成事件
+ *       answerDeliveryResult{host,ok,message})回传;
+ *       邀请方收 answerDelivered{answerBlob} 事件后
+ *       acceptRemoteAnswer 入账;
  *     pairing.requestPair{deviceId}|{host,port,expectedFingerprint?}
  *       异步->{status:"started"},完成事件 pairCompleted
  *       {accepted,message,peerId,peerInfo};
@@ -642,8 +653,9 @@ void llcore_engine_close(llcore_engine_t *handle);
  *       signal{from,payload}/pairAnswer{from,blob}/
  *       mail{id,from,envelopeBase64}/serverError{message}/
  *       error{message}/frameDropped{reason}
- *   remote:(远控信令/授权,remote.rs 双状态机;媒体帧管线不在
- *     facade 内,见 remote_pipeline/remote-desktop。信令载荷
+ *   remote:(远控信令/授权,remote.rs 双状态机;画面媒体帧
+ *     经 remote.sendMediaFrame/receiveMediaFrame 等帧进出
+ *     facade,见下。信令载荷
  *     {kind:"remote",v:1,messageBase64} 经 rendezvous signal
  *     加密通道,两模式均真路由:sans-IO 帧进 outcome.frames
  *     由壳写 WS;transport 经真节点 Engine::send_signal 直写
@@ -755,6 +767,114 @@ void llcore_engine_close(llcore_engine_t *handle);
  *       publicRendezvous{event}/publicMessageDropped,
  *       会话终态复用 remoteAccepted/remoteEnded/
  *       remoteInput 并带 public=true
+ *     remote 媒体帧(被控帧注入/主控帧取出,授权会话与
+ *     信令状态机同步,未授权零字节上线;传输为壳的
+ *     DataChannel littlelaw-remote-media 或 RTP 轨):
+ *     remote.mediaConfigure{codec:"vp8|vp9|av1|h264|h265|raw",
+ *       allowRawFallback?,encodeHw?,decodeHw?,width?,height?,
+ *       maxFps?}->{media}(缺省 vp8 不放原始帧;改配置重建
+ *       收发端,下一帧须关键帧)
+ *     remote.sendMediaFrame{payloadBase64,codec?,keyframe?,
+ *       sequence(>=1 单调),width?,height?,displayId?,
+ *       timestampMs?,bufferedAmount?,nowMs?}->{sent,
+ *       droppedReason?,fragments,bytes,mediaFrames[
+ *       {frameBase64}],media{policy{bitrateBps,fps,
+ *       scaleDivisor,forceKeyframe},senderStats,...}}
+ *       (被控已编码帧注入,分片逐片写 DataChannel)
+ *     remote.sendCapturedFrame{dataBase64,format:"bgra|rgba|nv12",
+ *       width,height,stride?,sequence,timestampMs?,nowMs?}
+ *       同上(原始帧直通封装,须 allowRawFallback)
+ *     remote.receiveMediaFrame{frameBase64,nowMs?}->{accepted,
+ *       droppedReason?,media} + remoteMediaFrame 事件
+ *       {frame{sessionId,codec,raw,keyframe,displayId,width,
+ *       height,timestampMs,sequence,payloadBase64/dataBase64,
+ *       format,atMs}}(主控喂分片,完整帧事件+入队)
+ *     remote.pollMediaFrames{max?}->{mediaFrames[frame...]}
+ *     remote.frameLatest{peerId?}->{frame|null}
+ *     remote.frameStop{peerId?}->{stopped}
+ *     remote.requestKeyframe{} / remote.sendQosFeedback{
+ *       rttMs,lossPermille,encodeMs,queuedFrames,
+ *       changedPermille}->{frameBase64}(反向控制字节)
+ *     remote.handleMediaControl{frameBase64,nowMs?}->{applied,
+ *       media}(被控应用 QoS/关键帧请求)
+ *     remote.mediaState->{media{codec,allowRawFallback,width,
+ *       height,maxFps,hostSessionId,controllerSessionId,
+ *       waitingKeyframe,queuedFrames,policy,senderStats,
+ *       receiverStats}};remote.state 亦含 media 子对象
+ *   call:(通话信令,webrtc_bridge 状态机与 Dart CallManager
+ *     同语义;信令走已认证 sync 信封不进离线邮箱,transport
+ *     模式真节点活链路直投+入站 pollEvents 拦截转
+ *     module=call 事件,sans-IO outgoing[] 交壳投递且
+ *     transportRouted=false。媒体 PC 在壳侧(llwebrtc/
+ *     平台 WebRTC),内核产 actions[] 壳执行后回报)
+ *     call.start{peerId,video?,callId?,peerOnline?,muted?,
+ *       cameraOff?,nowMs?} / call.request 同义
+ *       ->{call,state,actions[],outgoing[],transportRouted}
+ *     call.accept{nowMs?} / call.answer / call.respond{
+ *       peerId?,accept,nowMs?} / call.reject{nowMs?}
+ *     call.hangup{nowMs?} / call.end{peerId?,nowMs?}->{ended,...}
+ *     call.state->{call{state:"idle|outgoing|incoming|
+ *       connecting|active",peerId,callId,video,muted,
+ *       cameraOff,generation,activeSinceMs/startedAtMs,
+ *       lastReason}}
+ *     call.setMuted{muted} / call.toggleMute{} /
+ *       call.setCameraOff{cameraOff} / call.setVideoEnabled{
+ *       enabled} + callMediaChanged{muted,cameraOff} 事件
+ *       (壳据此开关本地音视频轨)
+ *     call.localOffer{generation,sdp,nowMs?} /
+ *       call.localAnswer{generation,sdp} /
+ *       call.localCandidate{generation,candidate,sdpMid?,
+ *       sdpMLineIndex?} / call.iceState{generation,state:
+ *       "new|checking|connected|completed|disconnected|
+ *       failed|closed",nowMs?} / call.fail{generation,reason?}
+ *     call.handleEnvelope{from,envelopeBase64,nowMs?} 或
+ *       {from,kind:"offer|answer|candidate|end",callId,sdp?,
+ *       video?,accepted?,candidate?,sdpMid?,sdpMLineIndex?,
+ *       reason?}(sans-IO 入站信令)
+ *     call.tick{nowMs?} / call.pollEvents{nowMs?}(响铃/
+ *       connecting/ICE 重启超时推进;engine.tick/pollEvents
+ *       亦自动推进)
+ *     call.sendMediaFrame{kind:"audio|video",codec?,
+ *       payloadBase64,keyframe?,width?,height?,timestampMs?,
+ *       nowMs?}->{accepted,droppedReason?:"muted|cameraOff|
+ *       notInCall",sequence,frameBase64}(无 RTP 轨时编码帧
+ *       LLCM 信封兜底,壳经 DataChannel 搬运)
+ *     call.receiveMediaFrame{frameBase64,nowMs?}->{accepted,
+ *       droppedReason?} + callMediaFrame{kind,codec,keyframe,
+ *       sequence,timestampMs,width,height,payloadBase64,
+ *       peerId,callId} 事件
+ *     actions[]:{type:"createPeerConnection|closePeerConnection|
+ *       createOffer|createAnswer|setRemoteDescription|
+ *       addIceCandidate|createDataChannel|closeDataChannel",
+ *       peerId,purpose,generation,sdp?,kind?,iceRestart?,
+ *       candidate?,sdpMid?,sdpMLineIndex?,label?,ordered?}
+ *     events(module="call"):callStateChanged{state,peerId,
+ *       video,reason} 及别名 callRequested(来电)/callAccepted/
+ *       callEnded{peerId,callId,video,reason}/callGlare{
+ *       peerId,keptOutgoing}/callIceRestarting{peerId,attempt}/
+ *       callMediaChanged/callMediaFrame/callActions{actions[]}
+ *       (pollEvents 事件流内)/callSignalDropped/
+ *       callSignalUndelivered
+ *   backup:(与 Dart BackupManager 同格式 LLBK+zip 四文件;
+ *     校验失败回 outcome{ok:false,error,restartRequired:
+ *     false} 带详细原因,不动现有数据)
+ *     backup.export{passphrase(>=6),path?}->{ok,bytes,
+ *       files[{name,bytes}],path|dataBase64}(DB 走 VACUUM
+ *       INTO 原子快照;backup.create 同义)
+ *     backup.inspect{passphrase,path|dataBase64}->{ok,
+ *       deviceId,deviceName,fingerprint,files}
+ *     backup.restore{passphrase,path|dataBase64,mode?:
+ *       "onRestart"(缺省)|"immediate"}->onRestart:{ok,
+ *       pendingRestore:true,restartRequired:true,deviceId,
+ *       message}(校验解包暂存,下次 engine_create 加载
+ *       身份/DB 前原子应用+失败回滚,结果 engine.info.
+ *       restore/backup.state.lastRestore);immediate 仅
+ *       sans-IO:{ok,restored,rolledBack,restartRequired:
+ *       true}(立即换文件并毒化引擎,壳须退出重启;
+ *       transport 模式拒绝)
+ *     backup.cancelPendingRestore{}->{cancelled}
+ *     backup.state->{pendingRestore,restartRequired,
+ *       lastRestore{applied,rolledBack,deviceId,message,atMs}|null}
  *   sync.<sync 方法表> / store.<store 方法表>:见上两节。 */
 int llcore_engine_call(llcore_engine_t *handle, const uint8_t *request,
                        size_t request_len, uint8_t *out, size_t out_cap,

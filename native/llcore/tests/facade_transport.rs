@@ -674,3 +674,175 @@ fn facade_transport_remote_signal_queued_without_rendezvous() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+/// 扫码配对全链路(transport 真节点):A beginRemoteOffer +
+/// myInfo 组 offer blobJson,B acceptRemoteOffer 入账后组
+/// answer 并 deliverAnswerAt 直连回传,A 收 answerDelivered
+/// 后 acceptRemoteAnswer 入账,双方互见已配对。
+/// 回归:此前 transport 模式未路由 begin/acceptRemote*,
+/// 原生壳扫码配对一律 method not available。
+#[test]
+fn facade_transport_oob_scan_pair_via_direct_answer() {
+    let dir_a = temp_dir("oob-a");
+    let dir_b = temp_dir("oob-b");
+    let port_a = free_udp_port();
+    let port_b = free_udp_port();
+    let a = create(&config(&dir_a, "oob-a", port_a, port_b));
+    let b = create(&config(&dir_b, "oob-b", port_b, port_a));
+
+    let info_a = call(a, r#"{"method":"engine.info"}"#);
+    let id_a = s(&info_a, "deviceId").to_string();
+    let grpc_a = info_a.get("grpcPort").and_then(|x| x.as_i64()).unwrap();
+    assert!(grpc_a > 0, "grpcPort 应为实际监听端口: {}", info_a.to_json());
+    let info_b = call(b, r#"{"method":"engine.info"}"#);
+    let id_b = s(&info_b, "deviceId").to_string();
+
+    // A 生成 offer(壳侧组装口径:myInfo + offerToken)。
+    let offer = call(a, r#"{"method":"pairing.beginRemoteOffer"}"#);
+    let token = s(&offer, "offerToken").to_string();
+    assert!(!token.is_empty());
+    let my_a = call(a, r#"{"method":"pairing.myInfo"}"#);
+    let ia = my_a.get("info").unwrap().clone();
+    let blob_json = |ty: &str, info: &Value, token: &str| {
+        format!(
+            r#"{{"type":"{ty}","deviceId":"{}","deviceName":"{}","platform":"{}","fingerprint":"{}","deviceModel":"{}","certDer":"{}","token":"{token}","sdp":null,"candidates":[],"rendezvousUrl":null,"addresses":["127.0.0.1:{grpc_a}"],"createdAtMs":{}}}"#,
+            s(info, "deviceId"),
+            s(info, "deviceName"),
+            s(info, "platform"),
+            s(info, "certFingerprint"),
+            s(info, "deviceModel"),
+            s(info, "certDerBase64"),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        )
+    };
+    let offer_blob = blob_json("offer", &ia, &token);
+
+    // B 扫到 offer 入账。
+    let accepted = call(
+        b,
+        &format!(r#"{{"method":"pairing.acceptRemoteOffer","blobJson":{offer_blob}}}"#),
+    );
+    let peer = accepted.get("peer").unwrap();
+    assert_eq!(s(peer, "deviceId"), id_a, "{}", accepted.to_json());
+
+    // B 组 answer(令牌原样回显)并直连回传 A。
+    let my_b = call(b, r#"{"method":"pairing.myInfo"}"#);
+    let ib = my_b.get("info").unwrap().clone();
+    let answer_blob = blob_json("answer", &ib, &token);
+    // answer 须编码为 LLB 文本再回传(onDeliverAnswer 校验
+    // 引导包格式);此处经 oob C ABI 同口径的 blobJson 直传
+    // 不行,改用 facade 无法编码——用 llcore_oob_encode。
+    let encoded = {
+        let mut out_len = 0usize;
+        let code = unsafe {
+            llcore::ffi::llcore_oob_encode(
+                answer_blob.as_ptr(),
+                answer_blob.len(),
+                ptr::null_mut(),
+                0,
+                &mut out_len,
+            )
+        };
+        assert_eq!(code, -6);
+        let mut buf = vec![0u8; out_len];
+        let mut len2 = 0usize;
+        let code = unsafe {
+            llcore::ffi::llcore_oob_encode(
+                answer_blob.as_ptr(),
+                answer_blob.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len2,
+            )
+        };
+        assert_eq!(code, 0);
+        String::from_utf8(buf[..len2].to_vec()).unwrap()
+    };
+    let fp_a = s(&ia, "certFingerprint").to_string();
+    let started = call(
+        b,
+        &format!(
+            r#"{{"method":"pairing.deliverAnswerAt","host":"127.0.0.1","port":{grpc_a},"answerBlob":{},"expectedFingerprint":"{fp_a}"}}"#,
+            Value::str(encoded.clone()).to_json()
+        ),
+    );
+    assert_eq!(s(&started, "status"), "started");
+
+    // A 收到 answerDelivered 后入账。
+    let mut delivered: Option<String> = None;
+    wait_for("answerDelivered", Duration::from_secs(10), || {
+        let out = call(a, r#"{"method":"engine.pollEvents"}"#);
+        for e in arr(&out, "events") {
+            if e.get("type").and_then(|x| x.as_str()) == Some("answerDelivered") {
+                delivered = e
+                    .get("answerBlob")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.to_string());
+            }
+        }
+        delivered.is_some()
+    });
+    let delivered = delivered.unwrap();
+    assert_eq!(delivered, encoded);
+    let done = call(
+        a,
+        &format!(
+            r#"{{"method":"pairing.acceptRemoteAnswer","blob":{}}}"#,
+            Value::str(delivered).to_json()
+        ),
+    );
+    assert_eq!(s(done.get("peer").unwrap(), "deviceId"), id_b);
+
+    // 双方互见已配对。
+    for (handle, other) in [(a, &id_b), (b, &id_a)] {
+        let peers = call(handle, r#"{"method":"store.allPeers"}"#);
+        let Value::Array(items) = &peers else {
+            panic!("allPeers 应为裸数组: {}", peers.to_json())
+        };
+        assert!(
+            items.iter().any(|p| s(p, "deviceId") == other),
+            "未互见配对: {}",
+            peers.to_json()
+        );
+    }
+
+    unsafe {
+        llcore_engine_close(a);
+        llcore_engine_close(b);
+    }
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+/// 老安装设备名修复:自动生成的「苹果-Unknown」在壳传真名
+/// 后被补上并落盘;真名不被覆盖。
+#[test]
+fn identity_auto_name_adopted_from_shell() {
+    let dir = temp_dir("name-adopt");
+    let cfg = |name: &str, model: &str| {
+        format!(
+            r#"{{"dataDir":"{}","deviceName":"{name}","deviceModel":"{model}","useVault":false}}"#,
+            dir.display()
+        )
+    };
+    let h = create(&cfg("苹果-Unknown", "Unknown"));
+    let info = call(h, r#"{"method":"engine.info"}"#);
+    assert_eq!(s(&info, "deviceName"), "苹果-Unknown");
+    unsafe { llcore_engine_close(h) };
+
+    let h = create(&cfg("iPhone", "iPhone17,1"));
+    let info = call(h, r#"{"method":"engine.info"}"#);
+    assert_eq!(s(&info, "deviceName"), "iPhone", "{}", info.to_json());
+    assert_eq!(s(&info, "deviceModel"), "iPhone17,1");
+    unsafe { llcore_engine_close(h) };
+
+    // 真名不被后续传名覆盖。
+    let h = create(&cfg("别的名", "iPhone17,1"));
+    let info = call(h, r#"{"method":"engine.info"}"#);
+    assert_eq!(s(&info, "deviceName"), "iPhone");
+    unsafe { llcore_engine_close(h) };
+    let _ = std::fs::remove_dir_all(&dir);
+}

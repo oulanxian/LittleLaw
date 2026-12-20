@@ -81,6 +81,8 @@ build_apk() {
     [ -f "$JNILIBS_DIR/$abi/libllcore.so" ] \
       || fail "缺 $JNILIBS_DIR/$abi/libllcore.so。先跑 ./build.sh --core-only。"
   done
+  # 图标 PNG 是生成物(base64 源解码),打 APK 前先解码。
+  bash "$ANDROID_DIR/decode_icons.sh"
   echo "== gradlew assembleDebug =="
   ./gradlew assembleDebug
   echo "APK: app/build/outputs/apk/debug/app-debug.apk"

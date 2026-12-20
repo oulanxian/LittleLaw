@@ -35,6 +35,13 @@ public enum JSONValue: Equatable, Sendable {
         return Int(value)
     }
 
+    /// 浮点值（remoteInput 事件 x/y 是 0..1 归一化小数，
+    /// intValue 会截成 0，必须走这里）。
+    public var doubleValue: Double? {
+        guard case .number(let value) = self else { return nil }
+        return value
+    }
+
     public var arrayValue: [JSONValue] {
         guard case .array(let value) = self else { return [] }
         return value

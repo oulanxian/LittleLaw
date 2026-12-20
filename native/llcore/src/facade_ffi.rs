@@ -1,13 +1,16 @@
 //! C ABI 增补(阶段 5):门面引擎句柄 + JSON 方法分发。
 //!
 //! 单一 `llcore_engine` 句柄聚合 store + sync + discovery + pairing +
-//! transfer + rendezvous + remote(远控信令/授权状态机),供各平台
+//! transfer + rendezvous + remote(远控信令/授权状态机 +
+//! 画面媒体帧进出)+ call(通话信令/媒体开关/帧信封)+
+//! backup(备份导出/校验/恢复),供各平台
 //! 壳只绑一对 create/close/call:
 //! - 构造入参为 JSON(见 [`llcore_engine_create`]):`dataDir` /
 //!   `deviceId` / `identity` 材料按各模块需要取用,身份缺省从
 //!   `dataDir` 加载或创建,store 缺省 `<dataDir>/littlelaw.db`;
 //! - 方法名以模块前缀区分:`discovery.` / `pairing.` / `transfer.` /
-//!   `rendezvous.` / `remote.` / `sync.` / `store.` / `engine.`。
+//!   `rendezvous.` / `remote.` / `call.` / `backup.` /
+//!   `sync.` / `store.` / `engine.`。
 //!   `remote.` 接 remote.rs 双状态机(主控+被控):信令载荷
 //!   `{kind:"remote",messageBase64}` 经 rendezvous signal 加密
 //!   通道收发,两模式均真路由(sans-IO 帧进 outcome.frames 由
@@ -49,7 +52,7 @@
 //!
 //! 方法表见 llcore.h 的 llcore_engine_call 注释。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -57,14 +60,20 @@ use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::{mpsc, Arc, Mutex};
 
-use crate::crypto::FileVault;
+use crate::crypto::{BackupCodec, FileVault};
 use crate::discovery::{self, DatagramOutcome, DiscoveryTracker, RejectReason};
 use crate::error::{Error, Result, LLCORE_ERR_ARG, LLCORE_ERR_BUFFER, LLCORE_OK};
-use crate::identity::{fingerprint_of_cert_pem, Identity};
+use crate::identity::{
+    der_of_cert_pem, fingerprint_of_cert_pem, key_pem_parse, public_point65_of_cert_der,
+    Identity,
+};
 use crate::json::{self, Value};
 use crate::oob::OobBlob;
 use crate::pairing::{self, PairingManager};
-use crate::proto::{Envelope, FileData, FileDataAck, FileFetchRequest, Payload};
+use crate::proto::{
+    CallAnswer, CallCandidate, CallEnd, CallOffer, Envelope, FileData, FileDataAck,
+    FileFetchRequest, Payload,
+};
 use crate::remote::{
     self, Capability, ControllerConfig, ControllerEvent, DisplayInfo, HostConfig, HostEvent,
     InputEvent, Modifiers, MouseButton, Permissions, RemoteController, RemoteHost, RemoteMessage,
@@ -82,7 +91,17 @@ use crate::transfer::{
     TransferConfig, TransferEvent, TransferFailReason, TransferManager, TransferOutcome,
     TransferProgress,
 };
+use crate::remote_media::{NegotiatedCodec, QosSample, VideoCodec};
+use crate::remote_pipeline::{
+    BackpressureConfig, CapturedFrame, DataChannel, DataChannelConfig, EncodedFrame,
+    FrameSendOutcome, MediaReceiver, MediaSender, PassthroughEncoder, PayloadKind,
+    PixelFormat, ReceiveOutcome, ReceivedFrame, VideoEncoder,
+};
 use crate::util::{base64_decode, base64_encode};
+use crate::webrtc_bridge::{
+    self, Action as BridgeAction, CallState, Event as BridgeEvent, IceState,
+    Outgoing as BridgeOutgoing, Purpose, SdpKind, WebRtcBridge,
+};
 
 fn guard<F: FnOnce() -> c_int>(f: F) -> c_int {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -139,6 +158,14 @@ struct Engine {
     transfer: Mutex<TransferManager>,
     rendezvous: Mutex<RendezvousClient>,
     remote: Mutex<RemoteFacade>,
+    call: Mutex<CallFacade>,
+    /// store 实际路径(备份导出/恢复要求默认路径)。
+    store_path: String,
+    /// 启动期应用待恢复备份的结果(engine.info/backup.state)。
+    restore_status: Mutex<Option<RestoreStatus>>,
+    /// 立即恢复后毒化:身份/DB 连接与磁盘已不一致,除
+    /// engine.info/backup.state 外拒绝一切调用,壳须重启。
+    restart_required: Mutex<bool>,
     /// transfer 内存接收汇的回读句柄(fileId → 状态),供
     /// transfer.memoryData 取回字节;purge/forget 时移除。
     memory_sinks: Mutex<HashMap<String, Arc<Mutex<MemorySinkState>>>>,
@@ -297,6 +324,10 @@ fn build_engine(config: &str) -> Result<Engine> {
     if let Some(dir) = &data_dir {
         std::fs::create_dir_all(dir)?;
     }
+    // 待恢复备份在加载身份/打开 DB 之前原子应用
+    // (backup.restore onRestart 语义);失败已回滚旧数据,
+    // 结果留 restore_status 供 engine.info 上报。
+    let restore_status = data_dir.as_deref().and_then(apply_pending_restore);
 
     let identity = match cfg.get("identity") {
         Some(id) if id.is_object() => {
@@ -462,6 +493,7 @@ fn build_engine(config: &str) -> Result<Engine> {
 
     Ok(Engine {
         sync: SyncEngine::new(Arc::clone(&store), identity.device_id.clone()),
+        call: Mutex::new(CallFacade::new(&identity.device_id)),
         identity,
         data_dir,
         grpc_port: Mutex::new(grpc_port),
@@ -471,6 +503,9 @@ fn build_engine(config: &str) -> Result<Engine> {
         transfer: Mutex::new(transfer),
         rendezvous: Mutex::new(rendezvous),
         remote: Mutex::new(remote),
+        store_path,
+        restore_status: Mutex::new(restore_status),
+        restart_required: Mutex::new(false),
         memory_sinks: Mutex::new(HashMap::new()),
         vault_enabled: Mutex::new(use_vault),
         live,
@@ -606,6 +641,13 @@ fn dispatch(engine: &Engine, request: &str) -> Result<Value> {
     let Some((module, name)) = method.split_once('.') else {
         return Err(Error::Arg("engine method needs module prefix"));
     };
+    if *lock(&engine.restart_required)
+        && !matches!(method.as_str(), "engine.info" | "backup.state")
+    {
+        return Err(Error::Arg(
+            "restart required after backup restore; engine state no longer matches disk",
+        ));
+    }
     // transport 模式:真节点路由优先;未覆盖的方法由
     // dispatch_live 明确拒绝(不落回 sans-IO 陈旧状态),
     // 纯函数类方法在其中放行既有分发。
@@ -619,6 +661,8 @@ fn dispatch(engine: &Engine, request: &str) -> Result<Value> {
         "transfer" => dispatch_transfer(engine, name, &v),
         "rendezvous" => dispatch_rendezvous(engine, name, &v),
         "remote" => dispatch_remote(engine, name, &v),
+        "call" => dispatch_call(engine, name, &v),
+        "backup" => dispatch_backup(engine, name, &v),
         // 转发既有分发:剥前缀后方法名/字段/结果与独立句柄一致。
         "sync" => crate::sync_ffi::dispatch(&engine.sync, &rewritten(&v, name)),
         "store" => crate::store_ffi::dispatch(&engine.store, &rewritten(&v, name)),
@@ -828,6 +872,63 @@ fn drain_live_events(engine: &Engine, live: &LiveNode) -> Vec<Value> {
             }) => Some((from, payload)),
             _ => None,
         };
+        // 入站通话信令(sync 信封 Call*)拦截喂通话桥,
+        // 转 module=call 事件,不再以 sync.call*Received
+        // 重复上报(与 remote signal 拦截同口径)。
+        let call_envelope = match event {
+            crate::engine::EngineEvent::Sync(crate::sync::Event::CallOfferReceived {
+                peer_id,
+                offer,
+            }) => Some((
+                peer_id.clone(),
+                Envelope {
+                    id: String::new(),
+                    payload: Some(Payload::CallOffer(offer.clone())),
+                    present: 0,
+                    unknown: Vec::new(),
+                },
+            )),
+            crate::engine::EngineEvent::Sync(crate::sync::Event::CallAnswerReceived {
+                peer_id,
+                answer,
+            }) => Some((
+                peer_id.clone(),
+                Envelope {
+                    id: String::new(),
+                    payload: Some(Payload::CallAnswer(answer.clone())),
+                    present: 0,
+                    unknown: Vec::new(),
+                },
+            )),
+            crate::engine::EngineEvent::Sync(
+                crate::sync::Event::CallCandidateReceived { peer_id, candidate },
+            ) => Some((
+                peer_id.clone(),
+                Envelope {
+                    id: String::new(),
+                    payload: Some(Payload::CallCandidate(candidate.clone())),
+                    present: 0,
+                    unknown: Vec::new(),
+                },
+            )),
+            crate::engine::EngineEvent::Sync(crate::sync::Event::CallEndReceived {
+                peer_id,
+                end,
+            }) => Some((
+                peer_id.clone(),
+                Envelope {
+                    id: String::new(),
+                    payload: Some(Payload::CallEnd(end.clone())),
+                    present: 0,
+                    unknown: Vec::new(),
+                },
+            )),
+            _ => None,
+        };
+        if let Some((from, envelope)) = call_envelope {
+            out.extend(handle_call_envelope(engine, &from, &envelope, now_ms()));
+            continue;
+        }
         if let Some((from, payload)) = signal {
             if is_remote_signal(payload) {
                 out.extend(handle_remote_signal(engine, from, payload, now_ms()));
@@ -870,6 +971,13 @@ fn live_info_json(engine: &Engine, live: &LiveNode) -> Value {
             ),
         ),
         ("vaultEnabled", bv(*lock(&engine.vault_enabled))),
+        (
+            "restore",
+            lock(&engine.restore_status)
+                .as_ref()
+                .map(restore_status_json)
+                .unwrap_or(Value::Null),
+        ),
         ("transportRunning", bv(true)),
         ("discoveryPort", iv(live.discovery_port as i64)),
         ("discoveryEnabled", bv(live.discovery_enabled)),
@@ -895,6 +1003,7 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
             // KeepAlive 与移动冲刷;入站回应与周期信号一并经
             // 真节点 send_signal 冲刷(中转未连则排队如实标注)。
             events.extend(remote_tick(engine, now_of(v)));
+            events.extend(call_tick(engine, now_of(v)));
             let _ = flush_remote_outbox(engine);
             let signals = take_remote_report_signals(engine);
             let queued = lock(&engine.remote).outbox.len();
@@ -914,6 +1023,12 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
         // send_signal 真路由(未连中转排队,transportRouted
         // 如实标注,见 remote_outcome)。
         ("remote", _) => dispatch_remote(engine, name, v),
+        // 通话:本地桥状态机 + 信令经真节点活链路直投;
+        // 入站 Call* 在 drain_live_events 拦截喂桥。
+        ("call", _) => dispatch_call(engine, name, v),
+        // 备份:export/inspect/onRestart 恢复可用;
+        // immediate 在 dispatch_backup 内拒绝(live)。
+        ("backup", _) => dispatch_backup(engine, name, v),
         ("engine", "rescanDiscovery") | ("discovery", "rescan") => {
             node.rescan_discovery();
             Ok(empty_outcome(vec![]))
@@ -1113,6 +1228,75 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
                 ),
             ]))
         }
+        // 扫码/引导码配对(OOB):与 sans-IO 同名同形,但走
+        // 真节点 pairing 状态——此前 transport 模式未路由,
+        // 壳在真节点下调用一律 "method not available",
+        // 扫码配对在原生壳里根本走不通(本批补齐)。
+        // beginRemoteOffer 发令牌,壳组装 offer 引导包展示;
+        // acceptRemoteOffer 入账后壳组装 answer,经
+        // rendezvous.sendPairAnswer / pairing.deliverAnswerAt
+        // 回传;邀请方收到 answerDelivered 事件后再
+        // acceptRemoteAnswer 入账(令牌回显校验在内核)。
+        ("pairing", "beginRemoteOffer") => Ok(empty_outcome(vec![(
+            "offerToken",
+            sv(&node.begin_remote_offer()?),
+        )])),
+        ("pairing", "cancelRemoteOffer") => {
+            node.cancel_remote_offer();
+            Ok(empty_outcome(vec![]))
+        }
+        ("pairing", "pendingRemoteOfferToken") => Ok(empty_outcome(vec![(
+            "offerToken",
+            opt_sv(&node.pairing().pending_remote_offer_token()),
+        )])),
+        ("pairing", "pendingDeliveryToken") => Ok(empty_outcome(vec![(
+            "offerToken",
+            opt_sv(&node.pairing().pending_delivery_token()),
+        )])),
+        ("pairing", "acceptRemoteOffer") | ("pairing", "acceptRemoteAnswer") => {
+            let blob = oob_blob_of(v, now_of(v))?;
+            let peer = if name == "acceptRemoteOffer" {
+                node.accept_remote_offer(&blob)?
+            } else {
+                node.accept_remote_answer(&blob)?
+            };
+            Ok(empty_outcome(vec![("peer", peer_to_json(&peer))]))
+        }
+        // 应答经中转推回邀请方(同步:只写 WS 帧,快)。
+        ("rendezvous", "sendPairAnswer") => {
+            node.send_pair_answer(req_str(v, "to")?, req_str(v, "blob")?)?;
+            Ok(empty_outcome(vec![("ok", bv(true))]))
+        }
+        // 应答直连回传邀请方 gRPC(连接 pin 其指纹)。
+        // 拨号最长 10s,异步线程执行,完成经
+        // answerDeliveryResult 事件回报,壳不被堵。
+        ("pairing", "deliverAnswerAt") => {
+            let host = req_str(v, "host")?.to_string();
+            let port = v
+                .get("port")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(crate::engine::DEFAULT_GRPC_PORT as i64) as i32;
+            let answer_blob = req_str(v, "answerBlob")?.to_string();
+            let fingerprint = req_str(v, "expectedFingerprint")?.to_string();
+            let live2 = live.clone();
+            std::thread::spawn(move || {
+                let result =
+                    live2.node.deliver_answer_to(&host, port, &answer_blob, &fingerprint);
+                lock(&live2.synthetic).push(obj(vec![
+                    ("module", sv("pairing")),
+                    ("type", sv("answerDeliveryResult")),
+                    ("host", sv(&host)),
+                    ("ok", bv(result.is_ok())),
+                    (
+                        "message",
+                        sv(&result
+                            .map(|_| String::new())
+                            .unwrap_or_else(|e| format!("{e:?}"))),
+                    ),
+                ]));
+            });
+            Ok(empty_outcome(vec![("status", sv("started"))]))
+        }
         ("sync", "sendText") => {
             let peer_id = req_str(v, "peerId")?;
             let message = node.send_text_with(
@@ -1270,6 +1454,13 @@ fn dispatch_engine(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 ),
             ),
             ("vaultEnabled", bv(*lock(&engine.vault_enabled))),
+            (
+                "restore",
+                lock(&engine.restore_status)
+                    .as_ref()
+                    .map(restore_status_json)
+                    .unwrap_or(Value::Null),
+            ),
         ])),
         "setGrpcPort" => {
             let port = req_i64(v, "port")?.clamp(0, 65535) as i32;
@@ -1324,6 +1515,7 @@ fn dispatch_engine(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 events.push(tagged("rendezvous", rendezvous_event_json(e)));
             }
             events.extend(remote_tick(engine, now));
+            events.extend(call_tick(engine, now));
             // rendezvous 刚连上/周期推进时冲刷远控出站队列。
             frames.extend(flush_remote_outbox(engine));
             let signals = take_remote_report_signals(engine);
@@ -2650,7 +2842,9 @@ fn dispatch_transfer(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
 // + queuedSignals 如实标注,不假装已发出;transportRouted
 // =true 表示出站队列已全部交给中转传输(signals[] 只报本次
 // 新生成,壳不得再手动投递)。
-// 媒体帧管线不在 facade 内(见 remote_pipeline / remote-desktop)。
+// 媒体帧管线经 remote.sendMediaFrame/receiveMediaFrame
+// 等帧进出 facade(见 remote 媒体帧节);真 DataChannel/
+// RTP 轨在壳侧(llwebrtc/平台 WebRTC)。
 
 /// 出站信令通道:已配对令牌密封 / 公网主控方向(主连接
 /// raw)/ 公网被控方向(别名连接 raw)。
@@ -2685,6 +2879,20 @@ struct RemoteFacade {
     /// 本次调用新入队信号(outcome.signals 只报新增,避免壳
     /// 手动路由时把历史队列重复投递)。
     report_signals: Vec<(String, Value)>,
+    /// 远控画面媒体收发端(remote_pipeline;授权会话与
+    /// 信令状态机同步,见 sync_media_sessions)。
+    media_sender: Option<MediaSender>,
+    media_receiver: Option<MediaReceiver>,
+    media_codec: Option<VideoCodec>,
+    media_allow_raw: bool,
+    media_encode_hw: bool,
+    media_decode_hw: bool,
+    media_width: u32,
+    media_height: u32,
+    media_max_fps: u32,
+    media_host_session_id: Option<u64>,
+    media_ctrl_session_id: Option<u64>,
+    media_in_queue: VecDeque<ReceivedFrame>,
 }
 
 impl RemoteFacade {
@@ -2738,6 +2946,18 @@ impl RemoteFacade {
             public_alias: None,
             outbox: Vec::new(),
             report_signals: Vec::new(),
+            media_sender: None,
+            media_receiver: None,
+            media_codec: Some(VideoCodec::Vp8),
+            media_allow_raw: false,
+            media_encode_hw: false,
+            media_decode_hw: false,
+            media_width: 1920,
+            media_height: 1080,
+            media_max_fps: 30,
+            media_host_session_id: None,
+            media_ctrl_session_id: None,
+            media_in_queue: VecDeque::new(),
         })
     }
 
@@ -4151,6 +4371,7 @@ fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
                 .unwrap_or(Value::Null),
         ),
         ("public", public_state_json(engine, remote)),
+        ("media", remote.media_state_json()),
         ("queuedSignals", iv(remote.outbox.len() as i64)),
         // 出站队列已全部交给中转传输(sans-IO 帧/transport
         // 真节点 WS)为 true;仍有排队(中转未连)为 false。
@@ -4189,6 +4410,22 @@ fn remote_outcome(
 }
 
 fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
+    if matches!(
+        name,
+        "mediaConfigure"
+            | "mediaState"
+            | "sendMediaFrame"
+            | "sendCapturedFrame"
+            | "receiveMediaFrame"
+            | "pollMediaFrames"
+            | "frameLatest"
+            | "frameStop"
+            | "requestKeyframe"
+            | "sendQosFeedback"
+            | "handleMediaControl"
+    ) {
+        return dispatch_remote_media(engine, name, v);
+    }
     let now = now_of(v);
     match name {
         "state" => {
@@ -5218,6 +5455,2494 @@ fn dispatch_rendezvous(engine: &Engine, name: &str, v: &Value) -> Result<Value> 
     }
 }
 
+// ------------------------------------------------------------ call
+//
+// 通话 facade:call.* 接 webrtc_bridge 通话状态机(与 Dart
+// CallManager 同语义:单通话、45s 响铃、30s connecting、
+// glare/busy/ICE 重启)。信令走已认证 sync 信封(CallOffer/
+// Answer/Candidate/End,线协议零变更,不进离线邮箱):
+// transport 模式经真节点活链路直投(Engine::send_call_
+// envelope),outcome.transportRouted 如实标注是否投出,
+// outgoing[] 只报本次信封壳不得再投递;sans-IO 模式
+// outgoing[] 交壳经其 sync 通道投递(transportRouted=
+// false),入站经 call.handleEnvelope 喂回。transport 模式
+// 入站 Call* 在 pollEvents/tick drain 时拦截喂状态机,转
+// module=call 事件,不再以 sync.call*Received 重复上报。
+//
+// 媒体本体在平台 PeerConnection(llwebrtc LlPeer / 平台
+// WebRTC 栈,llcore 不链接 PC):状态机产出 actions[]
+// (createPeerConnection/createOffer/createAnswer/
+// setRemoteDescription/addIceCandidate/closePeerConnection,
+// 带 generation 防迟到回调),壳执行后以 call.localOffer/
+// localAnswer/localCandidate/iceState 回报;静音/关摄像头
+// 是内核状态 + callMediaChanged 事件,壳据此开关本地轨
+// (enabled=false)。无 RTP 轨的壳可用编码帧信封兜底:
+// call.sendMediaFrame 把一帧已编码音/视频封成 LLCM 信封
+// 字节交壳经 DataChannel 发送,call.receiveMediaFrame 解
+// 封出 callMediaFrame 事件(序号/静音/关摄像头门控在内核)。
+
+/// 通话 facade 状态:桥状态机 + 媒体开关 + 帧序号。
+struct CallFacade {
+    bridge: WebRtcBridge,
+    muted: bool,
+    camera_off: bool,
+    peer_id: Option<String>,
+    call_id: Option<String>,
+    video: bool,
+    generation: Option<u64>,
+    /// 进入 active 的时刻(通话时长 UI 用),ended/idle 清空。
+    active_since_ms: Option<i64>,
+    last_reason: Option<String>,
+    media_seq: [u64; 2],
+    media_recv_seq: [u64; 2],
+}
+
+impl CallFacade {
+    fn new(device_id: &str) -> CallFacade {
+        CallFacade {
+            bridge: WebRtcBridge::new(device_id),
+            muted: false,
+            camera_off: false,
+            peer_id: None,
+            call_id: None,
+            video: false,
+            generation: None,
+            active_since_ms: None,
+            last_reason: None,
+            media_seq: [0, 0],
+            media_recv_seq: [0, 0],
+        }
+    }
+
+    fn state_str(&self) -> &'static str {
+        match self.bridge.call_state() {
+            CallState::Idle => "idle",
+            CallState::Outgoing => "outgoing",
+            CallState::Incoming => "incoming",
+            CallState::Connecting => "connecting",
+            CallState::Active => "active",
+            CallState::Ended => "ended",
+        }
+    }
+
+    /// 从状态机产出同步本地快照(peer/callId/generation/
+    /// active 时刻/结束原因)。callId 只在 start/入站 offer
+    /// 时已知,由调用方在推进前写入 pending_call_id 语义:
+    /// 这里从 outgoing 信封与事件推导,推导不到保留旧值。
+    fn absorb(&mut self, out: &webrtc_bridge::Outcome, now: i64) {
+        for action in &out.actions {
+            if let BridgeAction::CreatePeerConnection {
+                purpose: Purpose::Call,
+                generation,
+                peer_id,
+            } = action
+            {
+                self.generation = Some(*generation);
+                self.peer_id = Some(peer_id.clone());
+            }
+        }
+        for outgoing in &out.outgoing {
+            if let BridgeOutgoing::SyncEnvelope { peer_id, envelope } = outgoing {
+                self.peer_id = Some(peer_id.clone());
+                match &envelope.payload {
+                    Some(Payload::CallOffer(o)) => {
+                        self.call_id = Some(o.call_id.clone());
+                        self.video = o.video;
+                    }
+                    Some(Payload::CallAnswer(a)) => {
+                        self.call_id = Some(a.call_id.clone())
+                    }
+                    Some(Payload::CallCandidate(c)) => {
+                        self.call_id = Some(c.call_id.clone())
+                    }
+                    Some(Payload::CallEnd(e)) => {
+                        self.call_id = Some(e.call_id.clone())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for event in &out.events {
+            if let BridgeEvent::CallStateChanged {
+                state,
+                peer_id,
+                video,
+                reason,
+            } = event
+            {
+                if peer_id.is_some() {
+                    self.peer_id = peer_id.clone();
+                }
+                self.video = *video;
+                match state {
+                    CallState::Active => {
+                        if self.active_since_ms.is_none() {
+                            self.active_since_ms = Some(now);
+                        }
+                    }
+                    CallState::Ended => {
+                        self.last_reason = reason.clone();
+                        self.active_since_ms = None;
+                        self.generation = None;
+                        self.media_seq = [0, 0];
+                        self.media_recv_seq = [0, 0];
+                    }
+                    CallState::Outgoing | CallState::Incoming => {
+                        self.last_reason = None;
+                        self.active_since_ms = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.bridge.call_state() == CallState::Idle
+            && out.events.iter().any(|e| {
+                matches!(
+                    e,
+                    BridgeEvent::CallStateChanged {
+                        state: CallState::Ended,
+                        ..
+                    }
+                )
+            })
+        {
+            // ended 后 peer/callId 保留供 state 查询展示
+            // "与 X 通话已结束",下次 start/incoming 覆盖。
+        }
+    }
+}
+
+fn call_state_json(call: &CallFacade) -> Value {
+    obj(vec![
+        ("state", sv(call.state_str())),
+        ("peerId", opt_sv(&call.peer_id)),
+        ("callId", opt_sv(&call.call_id)),
+        ("video", bv(call.video)),
+        ("muted", bv(call.muted)),
+        ("cameraOff", bv(call.camera_off)),
+        (
+            "generation",
+            call.generation.map(uv).unwrap_or(Value::Null),
+        ),
+        (
+            "activeSinceMs",
+            call.active_since_ms.map(iv).unwrap_or(Value::Null),
+        ),
+        // 壳约定别名(与 activeSinceMs 同值)。
+        (
+            "startedAtMs",
+            call.active_since_ms.map(iv).unwrap_or(Value::Null),
+        ),
+        ("lastReason", opt_sv(&call.last_reason)),
+    ])
+}
+
+fn call_event_json(event: &BridgeEvent) -> Option<Value> {
+    let pairs = match event {
+        BridgeEvent::CallStateChanged {
+            state,
+            peer_id,
+            video,
+            reason,
+        } => vec![
+            ("type", sv("callStateChanged")),
+            (
+                "state",
+                sv(match state {
+                    CallState::Idle => "idle",
+                    CallState::Outgoing => "outgoing",
+                    CallState::Incoming => "incoming",
+                    CallState::Connecting => "connecting",
+                    CallState::Active => "active",
+                    CallState::Ended => "ended",
+                }),
+            ),
+            ("peerId", opt_sv(peer_id)),
+            ("video", bv(*video)),
+            ("reason", opt_sv(reason)),
+        ],
+        BridgeEvent::CallGlare {
+            peer_id,
+            kept_outgoing,
+        } => vec![
+            ("type", sv("callGlare")),
+            ("peerId", sv(peer_id)),
+            ("keptOutgoing", bv(*kept_outgoing)),
+        ],
+        BridgeEvent::CallIceRestarting { peer_id, attempt } => vec![
+            ("type", sv("callIceRestarting")),
+            ("peerId", sv(peer_id)),
+            ("attempt", iv(*attempt as i64)),
+        ],
+        // 链路类事件不经 call facade 暴露(链路建链不在本批)。
+        _ => return None,
+    };
+    let mut all = vec![("module", sv("call"))];
+    all.extend(pairs);
+    Some(obj(all))
+}
+
+fn bridge_action_json(action: &BridgeAction) -> Value {
+    let purpose = |p: Purpose| match p {
+        Purpose::Call => "call",
+        Purpose::Link => "link",
+    };
+    match action {
+        BridgeAction::CreatePeerConnection {
+            peer_id,
+            purpose: p,
+            generation,
+        } => obj(vec![
+            ("type", sv("createPeerConnection")),
+            ("peerId", sv(peer_id)),
+            ("purpose", sv(purpose(*p))),
+            ("generation", uv(*generation)),
+        ]),
+        BridgeAction::ClosePeerConnection {
+            peer_id,
+            purpose: p,
+            generation,
+        } => obj(vec![
+            ("type", sv("closePeerConnection")),
+            ("peerId", sv(peer_id)),
+            ("purpose", sv(purpose(*p))),
+            ("generation", uv(*generation)),
+        ]),
+        BridgeAction::CreateDataChannel {
+            peer_id,
+            generation,
+            label,
+            ordered,
+        } => obj(vec![
+            ("type", sv("createDataChannel")),
+            ("peerId", sv(peer_id)),
+            ("generation", uv(*generation)),
+            ("label", sv(label)),
+            ("ordered", bv(*ordered)),
+        ]),
+        BridgeAction::CloseDataChannel {
+            peer_id,
+            generation,
+        } => obj(vec![
+            ("type", sv("closeDataChannel")),
+            ("peerId", sv(peer_id)),
+            ("generation", uv(*generation)),
+        ]),
+        BridgeAction::SetRemoteDescription {
+            peer_id,
+            purpose: p,
+            generation,
+            kind,
+            sdp,
+        } => obj(vec![
+            ("type", sv("setRemoteDescription")),
+            ("peerId", sv(peer_id)),
+            ("purpose", sv(purpose(*p))),
+            ("generation", uv(*generation)),
+            (
+                "kind",
+                sv(match kind {
+                    SdpKind::Offer => "offer",
+                    SdpKind::Answer => "answer",
+                }),
+            ),
+            ("sdp", sv(sdp)),
+        ]),
+        BridgeAction::CreateOffer {
+            peer_id,
+            purpose: p,
+            generation,
+            ice_restart,
+        } => obj(vec![
+            ("type", sv("createOffer")),
+            ("peerId", sv(peer_id)),
+            ("purpose", sv(purpose(*p))),
+            ("generation", uv(*generation)),
+            ("iceRestart", bv(*ice_restart)),
+        ]),
+        BridgeAction::CreateAnswer {
+            peer_id,
+            purpose: p,
+            generation,
+        } => obj(vec![
+            ("type", sv("createAnswer")),
+            ("peerId", sv(peer_id)),
+            ("purpose", sv(purpose(*p))),
+            ("generation", uv(*generation)),
+        ]),
+        BridgeAction::AddIceCandidate {
+            peer_id,
+            purpose: p,
+            generation,
+            candidate,
+        } => obj(vec![
+            ("type", sv("addIceCandidate")),
+            ("peerId", sv(peer_id)),
+            ("purpose", sv(purpose(*p))),
+            ("generation", uv(*generation)),
+            ("candidate", sv(&candidate.candidate)),
+            ("sdpMid", sv(&candidate.sdp_mid)),
+            ("sdpMLineIndex", iv(candidate.sdp_mline_index)),
+        ]),
+    }
+}
+
+/// 通话 outcome:事件 + actions + outgoing 信封 + 状态快照。
+/// transport 模式 outgoing 在此真投递(活链路),delivered
+/// 逐条标注;transportRouted=全部投出(无 outgoing 为
+/// true)。sans-IO 不投递,transportRouted=false(有
+/// outgoing 时)表示壳须自行经 sync 通道投递 outgoing[]。
+fn call_outcome(
+    engine: &Engine,
+    call: &mut CallFacade,
+    out: webrtc_bridge::Outcome,
+    now: i64,
+    extra: Vec<(&str, Value)>,
+) -> Value {
+    call.absorb(&out, now);
+    let mut outgoing = Vec::new();
+    let mut signals = Vec::new();
+    let mut frames = Vec::new();
+    let mut all_delivered = true;
+    for item in &out.outgoing {
+        match item {
+            BridgeOutgoing::SyncEnvelope { peer_id, envelope } => {
+                let delivered = match &engine.live {
+                    Some(live) => live.node.send_call_envelope(peer_id, envelope),
+                    None => false,
+                };
+                if !delivered {
+                    all_delivered = false;
+                }
+                outgoing.push(obj(vec![
+                    ("peerId", sv(peer_id)),
+                    (
+                        "envelopeBase64",
+                        sv(&base64_encode(&envelope.encode())),
+                    ),
+                    ("mailboxSafe", bv(false)),
+                    ("delivered", bv(delivered)),
+                ]));
+            }
+            BridgeOutgoing::RendezvousSignal { peer_id, payload } => {
+                all_delivered = false;
+                signals.push(obj(vec![
+                    ("to", sv(peer_id)),
+                    ("payload", payload.clone()),
+                ]));
+            }
+            BridgeOutgoing::DataChannelFrame {
+                peer_id,
+                generation,
+                frame,
+            } => {
+                all_delivered = false;
+                frames.push(obj(vec![
+                    ("peerId", sv(peer_id)),
+                    ("generation", uv(*generation)),
+                    ("frameBase64", sv(&base64_encode(frame))),
+                ]));
+            }
+        }
+    }
+    let mut events: Vec<Value> = out.events.iter().filter_map(call_event_json).collect();
+    // 壳约定别名事件:incoming->callRequested(来电弹窗)、
+    // active->callAccepted、ended->callEnded,与
+    // callStateChanged 同批上报,壳任选其一消费。
+    for event in &out.events {
+        if let BridgeEvent::CallStateChanged {
+            state,
+            peer_id,
+            video,
+            reason,
+        } = event
+        {
+            let alias = match state {
+                CallState::Incoming => Some("callRequested"),
+                CallState::Active => Some("callAccepted"),
+                CallState::Ended => Some("callEnded"),
+                _ => None,
+            };
+            if let Some(alias) = alias {
+                events.push(obj(vec![
+                    ("module", sv("call")),
+                    ("type", sv(alias)),
+                    ("peerId", opt_sv(peer_id)),
+                    ("callId", opt_sv(&call.call_id)),
+                    ("video", bv(*video)),
+                    ("reason", opt_sv(reason)),
+                ]));
+            }
+        }
+    }
+    let mut pairs = vec![
+        ("ok", bv(true)),
+        ("call", call_state_json(call)),
+        ("state", sv(call.state_str())),
+        (
+            "actions",
+            Value::Array(out.actions.iter().map(bridge_action_json).collect()),
+        ),
+        ("transportRouted", bv(all_delivered)),
+        ("signals", Value::Array(signals)),
+        ("dataChannelFrames", Value::Array(frames)),
+    ];
+    pairs.extend(extra);
+    outcome(Value::Array(outgoing), Value::Array(events), pairs)
+}
+
+/// 已配对对端表刷新进桥(LinkAuth/路由依据;通话本身只
+/// 认 peerId,刷新保证配对变更后不拿旧令牌)。
+fn refresh_call_peers(engine: &Engine, call: &mut CallFacade) {
+    if let Ok(peers) = peer_tokens(&engine_store(engine)) {
+        for (peer_id, token) in peers {
+            call.bridge.set_peer(peer_id, token);
+        }
+    }
+}
+
+/// 入站通话信封推进(transport drain 拦截与 sans-IO
+/// call.handleEnvelope 共用):返回 module=call 事件,
+/// 回应信封(busy/glare 等)在 transport 模式直接投递,
+/// sans-IO 模式经 call_outcome 的 outgoing 交壳——此处
+/// 只回事件的路径仅 transport 用,故回应直接投递并在
+/// 投递失败时以 callSignalUndelivered 事件如实上报。
+fn handle_call_envelope(
+    engine: &Engine,
+    from_peer_id: &str,
+    envelope: &Envelope,
+    now: i64,
+) -> Vec<Value> {
+    let mut call = lock(&engine.call);
+    refresh_call_peers(engine, &mut call);
+    // 入站 offer 的 callId/video 先记下(state 查询与
+    // ended 展示用;absorb 只从 outgoing/事件推导)。
+    if let Some(Payload::CallOffer(offer)) = &envelope.payload {
+        if call.bridge.call_state() == CallState::Idle {
+            call.call_id = Some(offer.call_id.clone());
+            call.peer_id = Some(from_peer_id.to_string());
+            call.video = offer.video;
+        }
+    }
+    let out = match call.bridge.on_call_envelope(from_peer_id, envelope, now) {
+        Ok(out) => out,
+        Err(e) => {
+            return vec![obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callSignalDropped")),
+                ("peerId", sv(from_peer_id)),
+                ("message", sv(&format!("{e}"))),
+            ])];
+        }
+    };
+    let outcome = call_outcome(engine, &mut call, out, now, Vec::new());
+    let mut events = outcome
+        .get("events")
+        .and_then(|e| e.as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    // actions 随事件流一并上报:transport drain 只有
+    // events 通道,壳靠 callActions 事件执行建 PC/SRD 等。
+    if let Some(actions) = outcome.get("actions").and_then(|a| a.as_array()) {
+        if !actions.is_empty() {
+            events.push(obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callActions")),
+                ("actions", Value::Array(actions.to_vec())),
+            ]));
+        }
+    }
+    if engine.live.is_some()
+        && matches!(outcome.get("transportRouted"), Some(Value::Bool(false)))
+    {
+        events.push(obj(vec![
+            ("module", sv("call")),
+            ("type", sv("callSignalUndelivered")),
+            ("peerId", sv(from_peer_id)),
+            (
+                "message",
+                sv("call signaling reply could not be delivered (peer link down)"),
+            ),
+        ]));
+    }
+    events
+}
+
+fn call_tick(engine: &Engine, now: i64) -> Vec<Value> {
+    let mut call = lock(&engine.call);
+    let out = match call.bridge.tick(now) {
+        Ok(out) => out,
+        Err(_) => return Vec::new(),
+    };
+    if out.is_empty() {
+        return Vec::new();
+    }
+    let outcome = call_outcome(engine, &mut call, out, now, Vec::new());
+    let mut events = outcome
+        .get("events")
+        .and_then(|e| e.as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    if let Some(actions) = outcome.get("actions").and_then(|a| a.as_array()) {
+        if !actions.is_empty() {
+            events.push(obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callActions")),
+                ("actions", Value::Array(actions.to_vec())),
+            ]));
+        }
+    }
+    events
+}
+
+// ------------------------------------------------ 通话媒体帧信封 LLCM
+//
+// 无 RTP 轨时的编码帧兜底通道(壳经 DataChannel 搬运):
+// magic "LLCM" + ver u8=1 + kind u8(1=audio,2=video) +
+// flags u8(bit0=keyframe) + seq u64LE + timestampMs i64LE +
+// width u16LE + height u16LE + codecLen u8 + codec UTF-8 +
+// payload。生产路径优先平台 PC 的 RTP 轨(壳按 actions
+// 建 PC 后媒体不经内核),本信封只做帧进出门控与序号。
+
+const CALL_MEDIA_MAGIC: &[u8; 4] = b"LLCM";
+
+fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
+    let now = now_of(v);
+    match name {
+        "state" => {
+            let call = lock(&engine.call);
+            Ok(empty_outcome(vec![
+                ("ok", bv(true)),
+                ("call", call_state_json(&call)),
+                ("state", sv(call.state_str())),
+            ]))
+        }
+        "start" | "request" => {
+            let peer_id = req_str(v, "peerId")?.to_string();
+            // 未配对不发起(与 remote.request 同口径)。
+            resolve_peer(engine, &peer_id)?;
+            let video = opt_bool(v, "video");
+            let call_id = opt_str(v, "callId")
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    format!("call-{}-{:08x}", now, rand_of(v))
+                });
+            let peer_online = match v.get("peerOnline") {
+                Some(Value::Bool(b)) => *b,
+                _ => match &engine.live {
+                    Some(live) => live.node.is_online(&peer_id),
+                    // sans-IO 壳自备传输,默认按在线处理,
+                    // 壳可用 peerOnline:false 提前失败。
+                    None => true,
+                },
+            };
+            let mut call = lock(&engine.call);
+            refresh_call_peers(engine, &mut call);
+            let out = call
+                .bridge
+                .start_call(&peer_id, video, &call_id, peer_online)?;
+            call.call_id = Some(call_id.clone());
+            call.peer_id = Some(peer_id.clone());
+            call.video = video;
+            call.muted = opt_bool(v, "muted");
+            call.camera_off = !video || opt_bool(v, "cameraOff");
+            Ok(call_outcome(
+                engine,
+                &mut call,
+                out,
+                now,
+                vec![("peerId", sv(&peer_id)), ("callId", sv(&call_id))],
+            ))
+        }
+        "accept" | "answer" => {
+            let mut call = lock(&engine.call);
+            if call.bridge.call_state() != CallState::Incoming {
+                return Err(Error::Arg("no incoming call to accept"));
+            }
+            let out = call.bridge.accept_call(now);
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "reject" => {
+            let mut call = lock(&engine.call);
+            if call.bridge.call_state() != CallState::Incoming {
+                return Err(Error::Arg("no incoming call to reject"));
+            }
+            let out = call.bridge.reject_call()?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "respond" => {
+            let accept = match v.get("accept") {
+                Some(Value::Bool(b)) => *b,
+                _ => return Err(arg_err()),
+            };
+            if accept {
+                dispatch_call(engine, "accept", v)
+            } else {
+                dispatch_call(engine, "reject", v)
+            }
+        }
+        "hangup" | "end" => {
+            let mut call = lock(&engine.call);
+            let had = call.bridge.call_state() != CallState::Idle;
+            let out = call.bridge.hang_up()?;
+            Ok(call_outcome(
+                engine,
+                &mut call,
+                out,
+                now,
+                vec![("ended", bv(had))],
+            ))
+        }
+        "setMuted" | "toggleMute" => {
+            let mut call = lock(&engine.call);
+            call.muted = if name == "toggleMute" {
+                !call.muted
+            } else {
+                match v.get("muted") {
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err(arg_err()),
+                }
+            };
+            let event = obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callMediaChanged")),
+                ("muted", bv(call.muted)),
+                ("cameraOff", bv(call.camera_off)),
+                ("peerId", opt_sv(&call.peer_id)),
+                ("callId", opt_sv(&call.call_id)),
+            ]);
+            Ok(outcome(
+                Value::Array(Vec::new()),
+                Value::Array(vec![event]),
+                vec![
+                    ("ok", bv(true)),
+                    ("call", call_state_json(&call)),
+                    ("muted", bv(call.muted)),
+                    ("cameraOff", bv(call.camera_off)),
+                ],
+            ))
+        }
+        "setCameraOff" | "setVideoEnabled" => {
+            let mut call = lock(&engine.call);
+            call.camera_off = if name == "setVideoEnabled" {
+                match v.get("enabled") {
+                    Some(Value::Bool(b)) => !*b,
+                    _ => return Err(arg_err()),
+                }
+            } else {
+                match v.get("cameraOff") {
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err(arg_err()),
+                }
+            };
+            let event = obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callMediaChanged")),
+                ("muted", bv(call.muted)),
+                ("cameraOff", bv(call.camera_off)),
+                ("peerId", opt_sv(&call.peer_id)),
+                ("callId", opt_sv(&call.call_id)),
+            ]);
+            Ok(outcome(
+                Value::Array(Vec::new()),
+                Value::Array(vec![event]),
+                vec![
+                    ("ok", bv(true)),
+                    ("call", call_state_json(&call)),
+                    ("muted", bv(call.muted)),
+                    ("cameraOff", bv(call.camera_off)),
+                ],
+            ))
+        }
+        "localOffer" | "localOfferReady" => {
+            let generation = req_i64(v, "generation")?.max(0) as u64;
+            let sdp = req_str(v, "sdp")?;
+            let mut call = lock(&engine.call);
+            let out = call.bridge.local_call_offer_ready(generation, sdp, now)?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "localAnswer" | "localAnswerReady" => {
+            let generation = req_i64(v, "generation")?.max(0) as u64;
+            let sdp = req_str(v, "sdp")?;
+            let mut call = lock(&engine.call);
+            let out = call.bridge.local_call_answer_ready(generation, sdp)?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "localCandidate" => {
+            let generation = req_i64(v, "generation")?.max(0) as u64;
+            // candidate 可为字符串或 {candidate,sdpMid,sdpMLineIndex}。
+            let (candidate, sdp_mid, sdp_mline_index) =
+                match v.get("candidate") {
+                    Some(Value::Object(_)) => {
+                        let c = v.get("candidate").unwrap();
+                        (
+                            opt_str(c, "candidate").unwrap_or("").to_string(),
+                            opt_str(c, "sdpMid").unwrap_or("").to_string(),
+                            opt_i64(c, "sdpMLineIndex", 0),
+                        )
+                    }
+                    _ => (
+                        opt_str(v, "candidate").unwrap_or("").to_string(),
+                        opt_str(v, "sdpMid").unwrap_or("").to_string(),
+                        opt_i64(v, "sdpMLineIndex", 0),
+                    ),
+                };
+            let mut call = lock(&engine.call);
+            let out = call.bridge.local_call_candidate(
+                generation,
+                IceCandidate {
+                    candidate,
+                    sdp_mid,
+                    sdp_mline_index,
+                },
+            )?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "iceState" => {
+            let generation = req_i64(v, "generation")?.max(0) as u64;
+            let state = match req_str(v, "state")? {
+                "new" => IceState::New,
+                "checking" => IceState::Checking,
+                "connected" => IceState::Connected,
+                "completed" => IceState::Completed,
+                "disconnected" => IceState::Disconnected,
+                "failed" => IceState::Failed,
+                "closed" => IceState::Closed,
+                _ => return Err(Error::Arg("unknown ice state")),
+            };
+            let mut call = lock(&engine.call);
+            let out = call.bridge.on_call_ice_state(generation, state, now)?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "fail" => {
+            let generation = req_i64(v, "generation")?.max(0) as u64;
+            let reason = opt_str(v, "reason").unwrap_or("failed");
+            let mut call = lock(&engine.call);
+            let out = call.bridge.fail_call(generation, reason);
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "handleEnvelope" => {
+            let from = req_str(v, "from")?.to_string();
+            // 两种入参:envelopeBase64 原始信封,或结构化
+            // {kind:"offer|answer|candidate|end",callId,...}
+            // (壳从 sync.call*Received 事件字段直接转发)。
+            let envelope = if let Some(b64) = opt_str(v, "envelopeBase64") {
+                Envelope::decode(&base64_decode(b64)?)?
+            } else {
+                let call_id = req_str(v, "callId")?.to_string();
+                let payload = match req_str(v, "kind")? {
+                    "offer" => Payload::CallOffer(CallOffer {
+                        call_id,
+                        sdp: opt_str(v, "sdp").unwrap_or("").to_string(),
+                        video: opt_bool(v, "video"),
+                        present: 0,
+                        unknown: Vec::new(),
+                    }),
+                    "answer" => Payload::CallAnswer(CallAnswer {
+                        call_id,
+                        sdp: opt_str(v, "sdp").unwrap_or("").to_string(),
+                        accepted: !matches!(
+                            v.get("accepted"),
+                            Some(Value::Bool(false))
+                        ),
+                        present: 0,
+                        unknown: Vec::new(),
+                    }),
+                    "candidate" => Payload::CallCandidate(CallCandidate {
+                        call_id,
+                        candidate: opt_str(v, "candidate")
+                            .unwrap_or("")
+                            .to_string(),
+                        sdp_mid: opt_str(v, "sdpMid").unwrap_or("").to_string(),
+                        sdp_mline_index: opt_i64(v, "sdpMLineIndex", 0) as i32,
+                        present: 0,
+                        unknown: Vec::new(),
+                    }),
+                    "end" => Payload::CallEnd(CallEnd {
+                        call_id,
+                        reason: opt_str(v, "reason")
+                            .unwrap_or("hangup")
+                            .to_string(),
+                        present: 0,
+                        unknown: Vec::new(),
+                    }),
+                    _ => return Err(Error::Arg("unknown call signal kind")),
+                };
+                Envelope {
+                    id: String::new(),
+                    payload: Some(payload),
+                    present: 0,
+                    unknown: Vec::new(),
+                }
+            };
+            let mut call = lock(&engine.call);
+            refresh_call_peers(engine, &mut call);
+            if let Some(Payload::CallOffer(offer)) = &envelope.payload {
+                if call.bridge.call_state() == CallState::Idle {
+                    call.call_id = Some(offer.call_id.clone());
+                    call.peer_id = Some(from.clone());
+                    call.video = offer.video;
+                }
+            }
+            let out = call.bridge.on_call_envelope(&from, &envelope, now)?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "tick" | "pollEvents" => {
+            let mut call = lock(&engine.call);
+            let out = call.bridge.tick(now)?;
+            Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
+        }
+        "sendMediaFrame" => {
+            let kind_str = opt_str(v, "kind").unwrap_or("audio");
+            let kind_idx = match kind_str {
+                "audio" => 0usize,
+                "video" => 1usize,
+                _ => return Err(Error::Arg("call media kind must be audio|video")),
+            };
+            let payload = req_b64(v, "payloadBase64")?;
+            if payload.is_empty() {
+                return Err(Error::Arg("call media payload empty"));
+            }
+            let codec = opt_str(v, "codec")
+                .filter(|s| !s.is_empty() && s.len() <= 32)
+                .unwrap_or(if kind_idx == 0 { "opus" } else { "vp8" })
+                .to_string();
+            let mut call = lock(&engine.call);
+            let state = call.bridge.call_state();
+            let dropped = if !matches!(state, CallState::Connecting | CallState::Active)
+            {
+                Some("notInCall")
+            } else if kind_idx == 0 && call.muted {
+                Some("muted")
+            } else if kind_idx == 1 && call.camera_off {
+                Some("cameraOff")
+            } else {
+                None
+            };
+            if let Some(reason) = dropped {
+                return Ok(empty_outcome(vec![
+                    ("ok", bv(true)),
+                    ("accepted", bv(false)),
+                    ("droppedReason", sv(reason)),
+                    ("call", call_state_json(&call)),
+                ]));
+            }
+            call.media_seq[kind_idx] += 1;
+            let seq = call.media_seq[kind_idx];
+            let timestamp_ms = opt_i64(v, "timestampMs", now);
+            let width = opt_i64(v, "width", 0).clamp(0, 65535) as u16;
+            let height = opt_i64(v, "height", 0).clamp(0, 65535) as u16;
+            let keyframe = opt_bool(v, "keyframe");
+            let mut frame = Vec::with_capacity(28 + codec.len() + payload.len());
+            frame.extend_from_slice(CALL_MEDIA_MAGIC);
+            frame.push(1);
+            frame.push((kind_idx + 1) as u8);
+            frame.push(keyframe as u8);
+            frame.extend_from_slice(&seq.to_le_bytes());
+            frame.extend_from_slice(&timestamp_ms.to_le_bytes());
+            frame.extend_from_slice(&width.to_le_bytes());
+            frame.extend_from_slice(&height.to_le_bytes());
+            frame.push(codec.len() as u8);
+            frame.extend_from_slice(codec.as_bytes());
+            frame.extend_from_slice(&payload);
+            Ok(empty_outcome(vec![
+                ("ok", bv(true)),
+                ("accepted", bv(true)),
+                ("kind", sv(kind_str)),
+                ("codec", sv(&codec)),
+                ("sequence", uv(seq)),
+                ("keyframe", bv(keyframe)),
+                ("frameBase64", sv(&base64_encode(&frame))),
+                ("call", call_state_json(&call)),
+            ]))
+        }
+        "receiveMediaFrame" => {
+            let frame = req_b64(v, "frameBase64")?;
+            if frame.len() < 28 || &frame[0..4] != CALL_MEDIA_MAGIC || frame[4] != 1 {
+                return Err(Error::Format("bad call media frame envelope"));
+            }
+            let kind_idx = match frame[5] {
+                1 => 0usize,
+                2 => 1usize,
+                _ => return Err(Error::Format("bad call media kind")),
+            };
+            let keyframe = frame[6] & 1 == 1;
+            let seq = u64::from_le_bytes(frame[7..15].try_into().unwrap());
+            let timestamp_ms =
+                i64::from_le_bytes(frame[15..23].try_into().unwrap());
+            let width = u16::from_le_bytes(frame[23..25].try_into().unwrap());
+            let height = u16::from_le_bytes(frame[25..27].try_into().unwrap());
+            let codec_len = frame[27] as usize;
+            if frame.len() < 28 + codec_len {
+                return Err(Error::Format("call media frame truncated"));
+            }
+            let codec = String::from_utf8_lossy(&frame[28..28 + codec_len])
+                .into_owned();
+            let payload = &frame[28 + codec_len..];
+            let mut call = lock(&engine.call);
+            let state = call.bridge.call_state();
+            let dropped = if !matches!(state, CallState::Connecting | CallState::Active)
+            {
+                Some("notInCall")
+            } else if seq <= call.media_recv_seq[kind_idx] {
+                Some("staleSequence")
+            } else {
+                None
+            };
+            if let Some(reason) = dropped {
+                return Ok(empty_outcome(vec![
+                    ("ok", bv(true)),
+                    ("accepted", bv(false)),
+                    ("droppedReason", sv(reason)),
+                    ("call", call_state_json(&call)),
+                ]));
+            }
+            call.media_recv_seq[kind_idx] = seq;
+            let event = obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callMediaFrame")),
+                ("kind", sv(if kind_idx == 0 { "audio" } else { "video" })),
+                ("codec", sv(&codec)),
+                ("keyframe", bv(keyframe)),
+                ("sequence", uv(seq)),
+                ("timestampMs", iv(timestamp_ms)),
+                ("width", iv(width as i64)),
+                ("height", iv(height as i64)),
+                ("payloadBase64", sv(&base64_encode(payload))),
+                ("peerId", opt_sv(&call.peer_id)),
+                ("callId", opt_sv(&call.call_id)),
+            ]);
+            Ok(outcome(
+                Value::Array(Vec::new()),
+                Value::Array(vec![event]),
+                vec![
+                    ("ok", bv(true)),
+                    ("accepted", bv(true)),
+                    ("call", call_state_json(&call)),
+                ],
+            ))
+        }
+        _ => Err(Error::Arg("unknown call method")),
+    }
+}
+
+
+// ------------------------------------------------------------ remote 媒体帧
+//
+// 远控画面媒体帧进出 facade:remote_pipeline 的
+// MediaSender(被控)/MediaReceiver(主控)接进 RemoteFacade,
+// 与 remote.* 信令状态机共用同一授权会话(session_id 门控
+// 在 pipeline 内,未授权/会话不符帧零字节上线/直接丢弃)。
+// 传输仍是壳的 DataChannel(llwebrtc WebRtcDataChannel /
+// 平台 RTCDataChannel,标签 littlelaw-remote-media)或视频
+// RTP 轨:内核只做帧进出——
+//   被控:remote.sendMediaFrame(已编码帧注入,平台硬编/
+//     libvpx 软编产出)或 remote.sendCapturedFrame(原始
+//     BGRA/RGBA/NV12 注入,内核直通封装,仅 raw 兜底/联调)
+//     -> outcome.mediaFrames[{frameBase64}] 分片序列,壳
+//     逐片写 DataChannel;丢帧以 sent=false+droppedReason
+//     如实回报(backpressure/fps_gate/waiting_keyframe/
+//     codec_mismatch/raw_not_allowed/unauthorized 等),
+//     policy{bitrateBps,fps,scaleDivisor,forceKeyframe}
+//     供壳调编码器。
+//   主控:remote.receiveMediaFrame{frameBase64} 喂分片,
+//     完整帧出 remoteMediaFrame 事件(payloadBase64 为
+//     编码载荷,壳解码渲染)并入队,remote.pollMediaFrames
+//     拉取式取帧(与事件二选一消费,勿重复渲染)。
+//   反向控制:remote.requestKeyframe / sendQosFeedback
+//     产出 frameBase64 壳经媒体通道反向发送,被控以
+//     remote.handleMediaControl 喂回更新 policy。
+// 编解码协商:remote.mediaConfigure{codec,allowRawFallback,
+// width,height,maxFps} 设定协商结果(壳先经 llwebrtc
+// capability/negotiate_codec 算好再下发;缺省 vp8 且不放
+// 原始帧)。改配置会重建收发端并要求下一帧关键帧。
+
+/// 收集型 DataChannel:MediaSender 分片落进 Vec 交壳搬运,
+/// bufferedAmount 由壳上报的通道积压注入(背压判定输入)。
+struct CollectChannel {
+    config: DataChannelConfig,
+    frames: Vec<Vec<u8>>,
+    buffered: usize,
+}
+
+impl DataChannel for CollectChannel {
+    fn config(&self) -> &DataChannelConfig {
+        &self.config
+    }
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn buffered_amount(&self) -> usize {
+        self.buffered
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<()> {
+        self.frames.push(frame.to_vec());
+        Ok(())
+    }
+    fn try_recv(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn parse_video_codec(s: &str) -> Option<VideoCodec> {
+    match s.to_ascii_lowercase().as_str() {
+        "vp8" => Some(VideoCodec::Vp8),
+        "vp9" => Some(VideoCodec::Vp9),
+        "av1" => Some(VideoCodec::Av1),
+        "h264" | "avc" => Some(VideoCodec::H264),
+        "h265" | "hevc" => Some(VideoCodec::H265),
+        _ => None,
+    }
+}
+
+impl RemoteFacade {
+    fn media_negotiated(&self) -> Option<NegotiatedCodec> {
+        self.media_codec.map(|codec| NegotiatedCodec {
+            codec,
+            encode_hw: self.media_encode_hw,
+            decode_hw: self.media_decode_hw,
+        })
+    }
+
+    fn rebuild_media(&mut self) {
+        self.media_sender = MediaSender::new(
+            self.media_negotiated(),
+            self.media_width.max(16),
+            self.media_height.max(16),
+            self.media_max_fps.max(1),
+            BackpressureConfig::default(),
+            self.media_allow_raw,
+        )
+        .ok();
+        self.media_receiver =
+            Some(MediaReceiver::new(self.media_negotiated(), self.media_allow_raw));
+        self.media_host_session_id = None;
+        self.media_ctrl_session_id = None;
+        self.media_in_queue.clear();
+    }
+
+    /// 把信令状态机的当前会话同步进媒体收发端授权:
+    /// 被控会话(已配对 host 或公网 host)-> sender,
+    /// 主控会话(已配对 controller 或公网 controller)->
+    /// receiver;会话消失即 revoke(停发/拒收)。
+    fn sync_media_sessions(&mut self) {
+        if self.media_sender.is_none() || self.media_receiver.is_none() {
+            self.rebuild_media();
+        }
+        let host_session = self
+            .host
+            .session_info()
+            .or_else(|| self.public_host.session_info());
+        match (&host_session, self.media_host_session_id) {
+            (Some(session), Some(id)) if session.session_id == id => {}
+            (Some(session), _) => {
+                self.media_host_session_id = Some(session.session_id);
+                if let Some(sender) = self.media_sender.as_mut() {
+                    sender.authorize(session.clone());
+                }
+            }
+            (None, Some(_)) => {
+                self.media_host_session_id = None;
+                if let Some(sender) = self.media_sender.as_mut() {
+                    sender.revoke();
+                }
+            }
+            (None, None) => {}
+        }
+        let ctrl_session = self.controller.session_info().or_else(|| {
+            self.public_controller
+                .as_ref()
+                .and_then(|c| c.session_info())
+        });
+        match (&ctrl_session, self.media_ctrl_session_id) {
+            (Some(session), Some(id)) if session.session_id == id => {}
+            (Some(session), _) => {
+                self.media_ctrl_session_id = Some(session.session_id);
+                if let Some(receiver) = self.media_receiver.as_mut() {
+                    receiver.authorize(session.clone());
+                }
+                self.media_in_queue.clear();
+            }
+            (None, Some(_)) => {
+                self.media_ctrl_session_id = None;
+                if let Some(receiver) = self.media_receiver.as_mut() {
+                    receiver.revoke();
+                }
+                self.media_in_queue.clear();
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn media_state_json(&self) -> Value {
+        let sender_stats = self.media_sender.as_ref().map(|s| s.stats());
+        let receiver_stats = self.media_receiver.as_ref().map(|r| r.stats());
+        let policy = self.media_sender.as_ref().map(|s| s.policy());
+        obj(vec![
+            (
+                "codec",
+                self.media_codec
+                    .map(|c| sv(c.as_str()))
+                    .unwrap_or(Value::Null),
+            ),
+            ("allowRawFallback", bv(self.media_allow_raw)),
+            ("width", iv(self.media_width as i64)),
+            ("height", iv(self.media_height as i64)),
+            ("maxFps", iv(self.media_max_fps as i64)),
+            (
+                "hostSessionId",
+                self.media_host_session_id.map(uv).unwrap_or(Value::Null),
+            ),
+            (
+                "controllerSessionId",
+                self.media_ctrl_session_id.map(uv).unwrap_or(Value::Null),
+            ),
+            (
+                "waitingKeyframe",
+                bv(self
+                    .media_sender
+                    .as_ref()
+                    .map(|s| s.waiting_keyframe())
+                    .unwrap_or(true)),
+            ),
+            ("queuedFrames", iv(self.media_in_queue.len() as i64)),
+            (
+                "policy",
+                policy
+                    .map(|p| {
+                        obj(vec![
+                            ("bitrateBps", iv(p.bitrate_bps as i64)),
+                            ("fps", iv(p.fps as i64)),
+                            ("scaleDivisor", iv(p.scale_divisor as i64)),
+                            ("forceKeyframe", bv(p.force_keyframe)),
+                        ])
+                    })
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "senderStats",
+                sender_stats
+                    .map(|s| {
+                        obj(vec![
+                            ("framesSent", uv(s.frames_sent)),
+                            ("bytesSent", uv(s.bytes_sent)),
+                            ("fragmentsSent", uv(s.fragments_sent)),
+                            ("droppedUnauthorized", uv(s.dropped_unauthorized)),
+                            ("droppedBackpressure", uv(s.dropped_backpressure)),
+                            ("droppedFpsGate", uv(s.dropped_fps_gate)),
+                            (
+                                "droppedWaitingKeyframe",
+                                uv(s.dropped_waiting_keyframe),
+                            ),
+                            ("droppedCodec", uv(s.dropped_codec)),
+                            ("feedbackApplied", uv(s.feedback_applied)),
+                            ("keyframeRequests", uv(s.keyframe_requests)),
+                        ])
+                    })
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "receiverStats",
+                receiver_stats
+                    .map(|s| {
+                        obj(vec![
+                            ("framesReceived", uv(s.frames_received)),
+                            ("droppedUnauthorized", uv(s.dropped_unauthorized)),
+                            ("droppedStaleSeq", uv(s.dropped_stale_seq)),
+                            ("droppedCodec", uv(s.dropped_codec)),
+                        ])
+                    })
+                    .unwrap_or(Value::Null),
+            ),
+        ])
+    }
+}
+
+fn received_frame_json(frame: &ReceivedFrame) -> Value {
+    let (codec, raw) = match frame.payload_kind {
+        PayloadKind::RawBgra => ("raw", true),
+        PayloadKind::Bitstream(c) => (c.as_str(), false),
+    };
+    obj(vec![
+        ("sessionId", uv(frame.session_id)),
+        ("codec", sv(codec)),
+        ("raw", bv(raw)),
+        ("keyframe", bv(frame.keyframe)),
+        ("displayId", iv(frame.display_id as i64)),
+        ("width", iv(frame.width as i64)),
+        ("height", iv(frame.height as i64)),
+        ("timestampMs", iv(frame.timestamp_ms)),
+        ("sequence", uv(frame.sequence)),
+        ("payloadBase64", sv(&base64_encode(&frame.payload))),
+        // 壳约定别名(remote.frameLatest 形状)。
+        ("dataBase64", sv(&base64_encode(&frame.payload))),
+        ("format", sv(codec)),
+        ("atMs", iv(frame.timestamp_ms)),
+    ])
+}
+
+fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
+    let now = now_of(v);
+    let mut remote = lock(&engine.remote);
+    match name {
+        "mediaConfigure" => {
+            if let Some(codec) = opt_str(v, "codec") {
+                if codec == "raw" || codec == "none" {
+                    remote.media_codec = None;
+                    remote.media_allow_raw = true;
+                } else {
+                    remote.media_codec = Some(parse_video_codec(codec).ok_or(
+                        Error::Arg("unknown media codec (vp8|vp9|av1|h264|h265|raw)"),
+                    )?);
+                }
+            }
+            if let Some(b) = v.get("allowRawFallback") {
+                if let Value::Bool(b) = b {
+                    remote.media_allow_raw = *b;
+                }
+            }
+            if let Some(b) = v.get("encodeHw") {
+                if let Value::Bool(b) = b {
+                    remote.media_encode_hw = *b;
+                }
+            }
+            if let Some(b) = v.get("decodeHw") {
+                if let Value::Bool(b) = b {
+                    remote.media_decode_hw = *b;
+                }
+            }
+            remote.media_width =
+                opt_i64(v, "width", remote.media_width as i64).clamp(16, 65535) as u32;
+            remote.media_height =
+                opt_i64(v, "height", remote.media_height as i64).clamp(16, 65535) as u32;
+            remote.media_max_fps =
+                opt_i64(v, "maxFps", remote.media_max_fps as i64).clamp(1, 240) as u32;
+            remote.rebuild_media();
+            remote.sync_media_sessions();
+            let media = remote.media_state_json();
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("media", media)],
+            ))
+        }
+        "mediaState" => {
+            remote.sync_media_sessions();
+            let media = remote.media_state_json();
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("media", media)],
+            ))
+        }
+        "sendMediaFrame" | "sendCapturedFrame" => {
+            remote.sync_media_sessions();
+            let encoded = if name == "sendCapturedFrame" {
+                let format = match opt_str(v, "format").unwrap_or("bgra") {
+                    "bgra" | "bgra8888" => PixelFormat::Bgra8888,
+                    "rgba" | "rgba8888" => PixelFormat::Rgba8888,
+                    "nv12" => PixelFormat::Nv12,
+                    _ => return Err(Error::Arg("unknown captured frame format")),
+                };
+                let width = opt_i64(v, "width", 0).clamp(0, 65535) as u32;
+                let height = opt_i64(v, "height", 0).clamp(0, 65535) as u32;
+                let stride = opt_i64(
+                    v,
+                    "stride",
+                    if format == PixelFormat::Nv12 {
+                        width as i64
+                    } else {
+                        width as i64 * 4
+                    },
+                )
+                .clamp(0, i64::MAX) as u32;
+                let captured = CapturedFrame {
+                    display_id: opt_i64(v, "displayId", 0).clamp(0, 65535) as u16,
+                    width,
+                    height,
+                    stride,
+                    format,
+                    timestamp_ms: opt_i64(v, "timestampMs", now),
+                    sequence: opt_i64(v, "sequence", 0).max(0) as u64,
+                    changed_permille: opt_i64(v, "changedPermille", 1000)
+                        .clamp(0, 1000) as u32,
+                    data: req_b64(v, "dataBase64")?,
+                };
+                let policy = remote
+                    .media_sender
+                    .as_ref()
+                    .map(|s| s.policy())
+                    .ok_or(Error::Arg("media sender unavailable"))?;
+                PassthroughEncoder
+                    .encode(&captured, &policy, true)?
+                    .ok_or(Error::Arg("captured frame encode produced no frame"))?
+            } else {
+                let codec_str = opt_str(v, "codec").unwrap_or("");
+                let payload_kind = if codec_str == "raw" {
+                    PayloadKind::RawBgra
+                } else if codec_str.is_empty() {
+                    match remote.media_codec {
+                        Some(c) => PayloadKind::Bitstream(c),
+                        None => PayloadKind::RawBgra,
+                    }
+                } else {
+                    PayloadKind::Bitstream(parse_video_codec(codec_str).ok_or(
+                        Error::Arg("unknown media codec (vp8|vp9|av1|h264|h265|raw)"),
+                    )?)
+                };
+                EncodedFrame {
+                    payload_kind,
+                    keyframe: opt_bool(v, "keyframe"),
+                    display_id: opt_i64(v, "displayId", 0).clamp(0, 65535) as u16,
+                    width: opt_i64(v, "width", remote.media_width as i64)
+                        .clamp(0, 65535) as u32,
+                    height: opt_i64(v, "height", remote.media_height as i64)
+                        .clamp(0, 65535) as u32,
+                    timestamp_ms: opt_i64(v, "timestampMs", now),
+                    sequence: opt_i64(v, "sequence", 0).max(0) as u64,
+                    payload: req_b64(v, "payloadBase64")?,
+                }
+            };
+            if encoded.sequence == 0 {
+                return Err(Error::Arg(
+                    "media frame sequence must be >= 1 and monotonic",
+                ));
+            }
+            let mut channel = CollectChannel {
+                config: DataChannelConfig::media(),
+                frames: Vec::new(),
+                buffered: opt_i64(v, "bufferedAmount", 0).max(0) as usize,
+            };
+            let sender = remote
+                .media_sender
+                .as_mut()
+                .ok_or(Error::Arg("media sender unavailable"))?;
+            let result = sender.send_encoded(&mut channel, encoded, now)?;
+            let (sent, dropped_reason, fragments, bytes) = match result {
+                FrameSendOutcome::Sent { fragments, bytes } => {
+                    (true, None, fragments, bytes)
+                }
+                FrameSendOutcome::Dropped(reason) => {
+                    (false, Some(reason.as_str()), 0, 0)
+                }
+            };
+            let media_frames: Vec<Value> = channel
+                .frames
+                .iter()
+                .map(|f| obj(vec![("frameBase64", sv(&base64_encode(f)))]))
+                .collect();
+            let media = remote.media_state_json();
+            let mut extra = vec![
+                ("sent", bv(sent)),
+                ("fragments", iv(fragments as i64)),
+                ("bytes", iv(bytes as i64)),
+                ("mediaFrames", Value::Array(media_frames)),
+                ("media", media),
+            ];
+            if let Some(reason) = dropped_reason {
+                extra.push(("droppedReason", sv(reason)));
+            }
+            Ok(remote_outcome(engine, &mut remote, Vec::new(), extra))
+        }
+        "receiveMediaFrame" => {
+            remote.sync_media_sessions();
+            let frame = req_b64(v, "frameBase64")?;
+            let receiver = remote
+                .media_receiver
+                .as_mut()
+                .ok_or(Error::Arg("media receiver unavailable"))?;
+            let result = receiver.on_message(&frame, now)?;
+            let (accepted, dropped_reason, events) = match result {
+                ReceiveOutcome::Frame(received) => {
+                    let event = remote_event(vec![
+                        ("type", sv("remoteMediaFrame")),
+                        ("frame", received_frame_json(&received)),
+                    ]);
+                    remote.media_in_queue.push_back(received);
+                    // 拉取队列上限:主控不 poll 时丢最旧帧,
+                    // 不让内存随帧率无界增长(事件已上报)。
+                    while remote.media_in_queue.len() > 120 {
+                        remote.media_in_queue.pop_front();
+                    }
+                    (true, None, vec![event])
+                }
+                ReceiveOutcome::PendingFragment => {
+                    (false, Some("pendingFragment"), Vec::new())
+                }
+                ReceiveOutcome::Dropped(reason) => {
+                    (false, Some(reason.as_str()), Vec::new())
+                }
+            };
+            let media = remote.media_state_json();
+            let mut extra = vec![("accepted", bv(accepted)), ("media", media)];
+            if let Some(reason) = dropped_reason {
+                extra.push(("droppedReason", sv(reason)));
+            }
+            Ok(remote_outcome(engine, &mut remote, events, extra))
+        }
+        "pollMediaFrames" => {
+            remote.sync_media_sessions();
+            let max = opt_i64(v, "max", 30).clamp(1, 120) as usize;
+            let mut frames = Vec::new();
+            while frames.len() < max {
+                match remote.media_in_queue.pop_front() {
+                    Some(frame) => frames.push(received_frame_json(&frame)),
+                    None => break,
+                }
+            }
+            let media = remote.media_state_json();
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("mediaFrames", Value::Array(frames)), ("media", media)],
+            ))
+        }
+        "frameLatest" => {
+            // 壳约定拉取式最新帧:排空队列只回最新一帧,
+            // 无帧 frame=null 不是错误。
+            remote.sync_media_sessions();
+            let latest = remote.media_in_queue.drain(..).last();
+            let media = remote.media_state_json();
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![
+                    (
+                        "frame",
+                        latest
+                            .as_ref()
+                            .map(received_frame_json)
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("media", media),
+                ],
+            ))
+        }
+        "frameStop" => {
+            remote.media_in_queue.clear();
+            let media = remote.media_state_json();
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("stopped", bv(true)), ("media", media)],
+            ))
+        }
+        "requestKeyframe" => {
+            remote.sync_media_sessions();
+            let receiver = remote
+                .media_receiver
+                .as_ref()
+                .ok_or(Error::Arg("media receiver unavailable"))?;
+            let bytes = receiver.make_keyframe_request()?;
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("frameBase64", sv(&base64_encode(&bytes)))],
+            ))
+        }
+        "sendQosFeedback" => {
+            remote.sync_media_sessions();
+            let sample = QosSample {
+                rtt_ms: opt_i64(v, "rttMs", 0).clamp(0, u32::MAX as i64) as u32,
+                loss_permille: opt_i64(v, "lossPermille", 0).clamp(0, 1000) as u32,
+                encode_ms: opt_i64(v, "encodeMs", 0).clamp(0, u32::MAX as i64) as u32,
+                queued_frames: opt_i64(v, "queuedFrames", 0).clamp(0, u32::MAX as i64)
+                    as u32,
+                changed_permille: opt_i64(v, "changedPermille", 0).clamp(0, 1000)
+                    as u32,
+            };
+            let receiver = remote
+                .media_receiver
+                .as_ref()
+                .ok_or(Error::Arg("media receiver unavailable"))?;
+            let bytes = receiver.make_qos_feedback(sample)?;
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("frameBase64", sv(&base64_encode(&bytes)))],
+            ))
+        }
+        "handleMediaControl" => {
+            remote.sync_media_sessions();
+            let frame = req_b64(v, "frameBase64")?;
+            let sender = remote
+                .media_sender
+                .as_mut()
+                .ok_or(Error::Arg("media sender unavailable"))?;
+            let policy = sender.on_control_message(&frame, now)?;
+            let media = remote.media_state_json();
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![
+                    ("applied", bv(policy.is_some())),
+                    ("media", media),
+                ],
+            ))
+        }
+        _ => Err(Error::Arg("unknown remote media method")),
+    }
+}
+
+
+// ------------------------------------------------------------ backup
+//
+// 备份恢复 facade:backup.* 与 Dart BackupManager 同格式
+// (zip{ littlelaw.db, identity.crt/key/json } 经 LLBK
+// 口令加密,旧备份可互恢复),校验口径对齐并加强:
+// 白名单条目/重名/符号链接/zip 炸弹上限/CRC、身份三件套
+// 齐全、证书 CN 含 deviceId、且私钥与证书数学配对(Dart
+// 未验)、db SQLite 头+页大小+quick_check(暂存后)。
+//
+// 恢复语义(重启提示):默认 mode="onRestart"——校验解包
+// 暂存到 <dataDir>/tmp/restore_<tag> 并写 restore-pending
+// 标记,outcome.restartRequired=true,壳提示用户重启;
+// 下次 llcore_engine_create 在加载身份/打开 DB 之前自动
+// 原子应用(快照回滚目录+INCOMPLETE 崩溃标记、清 wal/shm、
+// 身份先 db 后 rename、落位复检,失败自动回滚旧数据),
+// 结果经 engine.info.restore / backup.state.lastRestore
+// 上报。mode="immediate" 仅 sans-IO 模式可用(transport
+// 真节点运行中拒绝,避免换掉正在用的 DB):立即换文件并
+// 毒化本引擎(后续调用除 engine.info/backup.state 外一律
+// 报错 restart required),壳须随即退出进程。校验失败
+// (口令错/包损坏/内容不全)在动现有数据之前以
+// outcome{ok:false,error,restartRequired:false} 返回
+// 详细原因,不抛 C ABI 错误码丢信息。
+
+const BACKUP_FILES: [&str; 4] = [
+    "littlelaw.db",
+    "identity.crt",
+    "identity.key",
+    "identity.json",
+];
+const BACKUP_IDENTITY_FILES: [&str; 3] = ["identity.crt", "identity.key", "identity.json"];
+const BACKUP_DB_SIDECARS: [&str; 2] = ["littlelaw.db-wal", "littlelaw.db-shm"];
+const BACKUP_MAX_ENTRIES: usize = 16;
+const BACKUP_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const BACKUP_MAX_IDENTITY_BYTES: u64 = 256 * 1024;
+const BACKUP_PENDING_MARKER: &str = "restore-pending.json";
+
+#[derive(Clone)]
+struct RestoreStatus {
+    applied: bool,
+    rolled_back: bool,
+    device_id: Option<String>,
+    message: String,
+    at_ms: i64,
+}
+
+fn restore_status_json(status: &RestoreStatus) -> Value {
+    obj(vec![
+        ("applied", bv(status.applied)),
+        ("rolledBack", bv(status.rolled_back)),
+        ("deviceId", opt_sv(&status.device_id)),
+        ("message", sv(&status.message)),
+        ("atMs", iv(status.at_ms)),
+    ])
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 == 1 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    let mut crc = 0xFFFF_FFFFu32;
+    for b in bytes {
+        crc = TABLE[((crc ^ *b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// zip 写出(stored 无压缩;Dart ZipDecoder/标准 unzip 均可
+/// 读,备份本体已有 LLBK 加密,压缩收益不抵复杂度)。
+fn zip_write_stored(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x21u16.to_le_bytes()); // mod date 1980-01-01
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x21u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        // external attrs:普通文件 0644。
+        central.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+/// zip 白名单解包:只接受 BACKUP_FILES 四个普通文件条目
+/// (stored/deflate),其余一律拒绝并给详细原因。目录条目
+/// 容忍跳过(其它工具可能添加),但冒充白名单名拒绝。
+fn zip_read_whitelist(zip: &[u8]) -> std::result::Result<Vec<(String, Vec<u8>)>, String> {
+    let u16le = |b: &[u8], at: usize| -> Option<u16> {
+        b.get(at..at + 2)
+            .map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+    };
+    let u32le = |b: &[u8], at: usize| -> Option<u32> {
+        b.get(at..at + 4)
+            .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    };
+    // 定位 EOCD(尾部扫描,容忍 zip 注释)。
+    let scan_from = zip.len().saturating_sub(22 + 65535);
+    let mut eocd = None;
+    for i in (scan_from..=zip.len().saturating_sub(22)).rev() {
+        if u32le(zip, i) == Some(0x0605_4B50) {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or("备份包损坏:找不到 zip 目录")?;
+    let entries = u16le(zip, eocd + 10).ok_or("备份包损坏")? as usize;
+    let cd_size = u32le(zip, eocd + 12).ok_or("备份包损坏")? as usize;
+    let cd_offset = u32le(zip, eocd + 16).ok_or("备份包损坏")? as usize;
+    if entries > BACKUP_MAX_ENTRIES {
+        return Err("备份条目过多,已取消恢复".into());
+    }
+    if cd_offset.checked_add(cd_size).map_or(true, |end| end > zip.len()) {
+        return Err("备份包损坏:zip 目录越界".into());
+    }
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    let mut at = cd_offset;
+    for _ in 0..entries {
+        if u32le(zip, at) != Some(0x0201_4B50) {
+            return Err("备份包损坏:zip 中央目录异常".into());
+        }
+        let flags = u16le(zip, at + 8).unwrap_or(0);
+        let method = u16le(zip, at + 10).unwrap_or(0);
+        let crc = u32le(zip, at + 16).unwrap_or(0);
+        let comp_size = u32le(zip, at + 20).unwrap_or(0) as usize;
+        let uncomp_size = u32le(zip, at + 24).unwrap_or(0);
+        let name_len = u16le(zip, at + 28).unwrap_or(0) as usize;
+        let extra_len = u16le(zip, at + 30).unwrap_or(0) as usize;
+        let comment_len = u16le(zip, at + 32).unwrap_or(0) as usize;
+        let external_attrs = u32le(zip, at + 38).unwrap_or(0);
+        let local_offset = u32le(zip, at + 42).unwrap_or(0) as usize;
+        let name_bytes = zip
+            .get(at + 46..at + 46 + name_len)
+            .ok_or("备份包损坏:条目名越界")?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        at += 46 + name_len + extra_len + comment_len;
+
+        if name.ends_with('/') {
+            if BACKUP_FILES.contains(&name.trim_end_matches('/')) {
+                return Err("备份条目类型异常,已取消恢复".into());
+            }
+            continue;
+        }
+        if flags & 0x1 != 0 {
+            return Err("备份条目被加密,已取消恢复".into());
+        }
+        if !BACKUP_FILES.contains(&name.as_str()) {
+            return Err(format!(
+                "备份中包含不认识的条目 \"{name}\",已取消恢复"
+            ));
+        }
+        if files.iter().any(|(n, _)| n == &name) {
+            return Err("备份中包含重名条目,已取消恢复".into());
+        }
+        let unix_mode = external_attrs >> 16;
+        if unix_mode != 0 {
+            let file_type = unix_mode & 0o170000;
+            if file_type == 0o120000 {
+                return Err("备份中包含符号链接条目,已取消恢复".into());
+            }
+            if file_type != 0 && file_type != 0o100000 {
+                return Err("备份条目类型异常,已取消恢复".into());
+            }
+        }
+        if uncomp_size == 0xFFFF_FFFF || comp_size == 0xFFFF_FFFF {
+            return Err("备份包为 zip64 格式,不支持恢复".into());
+        }
+        if BACKUP_IDENTITY_FILES.contains(&name.as_str())
+            && uncomp_size as u64 > BACKUP_MAX_IDENTITY_BYTES
+        {
+            return Err("备份中身份文件过大,已取消恢复".into());
+        }
+        total += uncomp_size as u64;
+        if total > BACKUP_MAX_TOTAL_BYTES {
+            return Err("备份解压后过大,已取消恢复".into());
+        }
+        // 本地头定位数据区,本地名须与中央目录一致。
+        if u32le(zip, local_offset) != Some(0x0403_4B50) {
+            return Err("备份包损坏:本地文件头异常".into());
+        }
+        let local_name_len = u16le(zip, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = u16le(zip, local_offset + 28).unwrap_or(0) as usize;
+        let local_name = zip
+            .get(local_offset + 30..local_offset + 30 + local_name_len)
+            .ok_or("备份包损坏:本地条目名越界")?;
+        if local_name != name_bytes {
+            return Err("备份包损坏:条目名不一致".into());
+        }
+        let data_at = local_offset + 30 + local_name_len + local_extra_len;
+        let comp = zip
+            .get(data_at..data_at + comp_size)
+            .ok_or("备份包损坏:条目数据越界")?;
+        let data = match method {
+            0 => comp.to_vec(),
+            8 => {
+                use std::io::Read;
+                let mut decoder = flate2::read::DeflateDecoder::new(comp);
+                let mut buf = Vec::new();
+                let limit = (BACKUP_MAX_TOTAL_BYTES + 1).min(uncomp_size as u64 + 1);
+                decoder
+                    .by_ref()
+                    .take(limit)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("备份解压失败:{e}"))?;
+                buf
+            }
+            _ => return Err(format!("备份条目压缩方式不支持(method={method})")),
+        };
+        if data.len() as u64 != uncomp_size as u64 {
+            return Err("备份包损坏:条目大小与声明不符".into());
+        }
+        if crc32(&data) != crc {
+            return Err("备份包损坏:条目 CRC 校验失败".into());
+        }
+        files.push((name, data));
+    }
+    let missing: Vec<&str> = BACKUP_FILES
+        .iter()
+        .filter(|name| !files.iter().any(|(n, _)| n == *name))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "备份内容不完整(缺 {}),已取消恢复",
+            missing.join(", ")
+        ));
+    }
+    Ok(files)
+}
+
+struct BackupContents {
+    files: Vec<(String, Vec<u8>)>,
+    device_id: String,
+    device_name: String,
+    fingerprint: String,
+}
+
+fn backup_file<'a>(files: &'a [(String, Vec<u8>)], name: &str) -> &'a [u8] {
+    files
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, d)| d.as_slice())
+        .unwrap_or(&[])
+}
+
+fn sqlite_header_ok(db: &[u8]) -> bool {
+    if db.len() < 100 || &db[0..16] != b"SQLite format 3\0" {
+        return false;
+    }
+    let page_size = u16::from_be_bytes([db[16], db[17]]) as usize;
+    let page_size = if page_size == 1 { 65536 } else { page_size };
+    page_size >= 512 && page_size.is_power_of_two() && db.len() % page_size == 0
+}
+
+/// 内容校验(不落盘):db 头、身份元数据、证书/私钥配对。
+fn validate_backup_contents(
+    files: Vec<(String, Vec<u8>)>,
+) -> std::result::Result<BackupContents, String> {
+    if !sqlite_header_ok(backup_file(&files, "littlelaw.db")) {
+        return Err("备份中的消息库文件损坏,已取消恢复".into());
+    }
+    let meta_raw = std::str::from_utf8(backup_file(&files, "identity.json"))
+        .map_err(|_| "备份中的身份元数据损坏,已取消恢复".to_string())?;
+    let meta = json::parse(meta_raw)
+        .map_err(|_| "备份中的身份元数据损坏,已取消恢复".to_string())?;
+    let device_id = opt_str(&meta, "deviceId").unwrap_or("").to_string();
+    let device_name = opt_str(&meta, "deviceName").unwrap_or("").to_string();
+    if device_id.is_empty() || device_name.is_empty() {
+        return Err("备份中的身份元数据不完整,已取消恢复".into());
+    }
+    let cert_pem = std::str::from_utf8(backup_file(&files, "identity.crt"))
+        .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
+    let der = der_of_cert_pem(cert_pem)
+        .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
+    let fingerprint = fingerprint_of_cert_pem(cert_pem)
+        .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
+    if !der
+        .windows(device_id.len())
+        .any(|w| w == device_id.as_bytes())
+    {
+        return Err("备份中证书与身份元数据不一致,已取消恢复".into());
+    }
+    let key_pem = std::str::from_utf8(backup_file(&files, "identity.key"))
+        .map_err(|_| "备份中的身份私钥损坏,已取消恢复".to_string())?;
+    let scalar = key_pem_parse(key_pem)
+        .map_err(|_| "备份中的身份私钥损坏,已取消恢复".to_string())?;
+    // 私钥与证书数学配对(Dart 未验,此处补上:不配对的
+    // 备份重启后必然全失联,必须在动现有数据前拒绝)。
+    let cert_pub = public_point65_of_cert_der(&der)
+        .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
+    match llcrypto::p256_public_from_scalar(&scalar) {
+        Some(point) if point == cert_pub => {}
+        _ => return Err("备份中私钥与证书不配对,已取消恢复".into()),
+    }
+    Ok(BackupContents {
+        files,
+        device_id,
+        device_name,
+        fingerprint,
+    })
+}
+
+/// 目录校验(暂存后/落位后/回滚后):四文件齐全+内容校验
+/// +db quick_check(只读打开,不写不迁移)。
+fn validate_backup_dir(dir: &Path) -> std::result::Result<BackupContents, String> {
+    let mut files = Vec::new();
+    for name in BACKUP_FILES {
+        let data = std::fs::read(dir.join(name))
+            .map_err(|e| format!("备份文件 {name} 读取失败:{e}"))?;
+        files.push((name.to_string(), data));
+    }
+    let contents = validate_backup_contents(files)?;
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("littlelaw.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("备份中的消息库打不开:{e}"))?;
+    let verdict: std::result::Result<String, _> =
+        conn.query_row("PRAGMA quick_check", [], |row| row.get(0));
+    match verdict {
+        Ok(v) if v == "ok" => Ok(contents),
+        Ok(v) => Err(format!("备份中的消息库完整性校验失败:{v}")),
+        Err(e) => Err(format!("备份中的消息库完整性校验失败:{e}")),
+    }
+}
+
+fn backup_tag() -> String {
+    let mut bytes = [0u8; 6];
+    if llcrypto::random_bytes(&mut bytes) {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    } else {
+        format!("{:012x}", now_ms() as u64 & 0xFFFF_FFFF_FFFF)
+    }
+}
+
+fn stage_backup(
+    data_dir: &Path,
+    contents: &BackupContents,
+) -> std::result::Result<PathBuf, String> {
+    let tmp_area = data_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_area).map_err(|e| format!("创建暂存目录失败:{e}"))?;
+    let staging = tmp_area.join(format!("restore_{}", backup_tag()));
+    std::fs::create_dir_all(&staging).map_err(|e| format!("创建暂存目录失败:{e}"))?;
+    for (name, data) in &contents.files {
+        let path = staging.join(name);
+        std::fs::write(&path, data).map_err(|e| format!("暂存 {name} 失败:{e}"))?;
+        // 私钥落盘即收紧权限(Unix)。
+        #[cfg(unix)]
+        if name == "identity.key" {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &path,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+    Ok(staging)
+}
+
+struct RestoreApplyOutcome {
+    applied: bool,
+    rolled_back: bool,
+    keep_staging: bool,
+    message: String,
+}
+
+/// 原子应用暂存恢复:快照现有文件到 staging/rollback
+/// (INCOMPLETE 崩溃标记)→ 清 wal/shm → 身份先、db 后
+/// rename 落位 → 复检;任一步失败用快照回滚。调用方
+/// 保证此时无引擎在用 dataDir 的 DB(启动期/毒化后)。
+fn apply_staged_restore(data_dir: &Path, staging: &Path) -> RestoreApplyOutcome {
+    let rollback = staging.join("rollback");
+    let fail = |message: String, rolled_back: bool, keep_staging: bool| {
+        RestoreApplyOutcome {
+            applied: false,
+            rolled_back,
+            keep_staging,
+            message,
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&rollback) {
+        return fail(format!("创建回滚目录失败:{e}"), false, false);
+    }
+    let _ = std::fs::write(rollback.join("INCOMPLETE"), "restore in progress");
+    let mut existed: Vec<&str> = Vec::new();
+    for name in BACKUP_FILES.iter().chain(BACKUP_DB_SIDECARS.iter()) {
+        let src = data_dir.join(name);
+        if src.exists() {
+            if let Err(e) = std::fs::copy(&src, rollback.join(name)) {
+                // 快照未完成:原文件未被触碰,不回滚。
+                let _ = std::fs::remove_file(rollback.join("INCOMPLETE"));
+                return fail(
+                    format!("快照现有数据失败({name}:{e}),原数据未被修改"),
+                    false,
+                    false,
+                );
+            }
+            existed.push(name);
+        }
+    }
+    let swap = (|| -> std::result::Result<(), String> {
+        for name in BACKUP_DB_SIDECARS {
+            let sidecar = data_dir.join(name);
+            if sidecar.exists() {
+                std::fs::remove_file(&sidecar)
+                    .map_err(|e| format!("清理旧 {name} 失败:{e}"))?;
+            }
+        }
+        for name in BACKUP_IDENTITY_FILES.iter().chain(["littlelaw.db"].iter()) {
+            let src = staging.join(name);
+            let dst = data_dir.join(name);
+            if dst.exists() {
+                std::fs::remove_file(&dst)
+                    .map_err(|e| format!("替换 {name} 前删除旧文件失败:{e}"))?;
+            }
+            if std::fs::rename(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| format!("落位 {name} 失败:{e}"))?;
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+        validate_backup_dir(data_dir).map(|_| ())
+    })();
+    match swap {
+        Ok(()) => {
+            let _ = std::fs::remove_file(rollback.join("INCOMPLETE"));
+            RestoreApplyOutcome {
+                applied: true,
+                rolled_back: false,
+                keep_staging: false,
+                message: "恢复完成".into(),
+            }
+        }
+        Err(message) => {
+            // 回滚:快照 copy 还原(快照原件保留),原本
+            // 不存在的删掉新落位文件,不留新旧混搭。
+            let mut rollback_ok = true;
+            for name in BACKUP_FILES.iter().chain(BACKUP_DB_SIDECARS.iter()) {
+                let dst = data_dir.join(name);
+                if existed.contains(name) {
+                    let snap = rollback.join(name);
+                    if !snap.exists() || std::fs::copy(&snap, &dst).is_err() {
+                        rollback_ok = false;
+                    }
+                } else if dst.exists() && std::fs::remove_file(&dst).is_err() {
+                    rollback_ok = false;
+                }
+            }
+            if rollback_ok && validate_backup_dir(data_dir).is_err() && !existed.is_empty() {
+                // 旧数据原本就坏时复检会失败;文件已尽力
+                // 还原仍报回滚完成会误导,保留快照供人工。
+                rollback_ok = false;
+            }
+            if rollback_ok {
+                let _ = std::fs::remove_file(rollback.join("INCOMPLETE"));
+                fail(
+                    format!("恢复失败({message}),已回滚到原数据"),
+                    true,
+                    false,
+                )
+            } else {
+                fail(
+                    format!(
+                        "恢复失败({message})且回滚未完成,旧数据快照保留在 {},请勿删除",
+                        rollback.display()
+                    ),
+                    false,
+                    true,
+                )
+            }
+        }
+    }
+}
+
+/// 启动期应用待恢复标记(build_engine 在加载身份/打开 DB
+/// 之前调用)。无标记时清理上次残留暂存(含 INCOMPLETE
+/// 的保留现场,与 Dart cleanupResidual 同口径)。
+fn apply_pending_restore(data_dir: &Path) -> Option<RestoreStatus> {
+    let marker = data_dir.join(BACKUP_PENDING_MARKER);
+    let tmp_area = data_dir.join("tmp");
+    let cleanup_residual = |keep: Option<&Path>| {
+        if let Ok(entries) = std::fs::read_dir(&tmp_area) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("restore_") || Some(path.as_path()) == keep {
+                    continue;
+                }
+                if path.join("rollback/INCOMPLETE").exists() {
+                    continue;
+                }
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    };
+    if !marker.exists() {
+        cleanup_residual(None);
+        return None;
+    }
+    let status = |applied: bool, rolled_back: bool, device_id, message: String| {
+        RestoreStatus {
+            applied,
+            rolled_back,
+            device_id,
+            message,
+            at_ms: now_ms(),
+        }
+    };
+    let marker_json = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| json::parse(&text).ok());
+    let staging_name = marker_json
+        .as_ref()
+        .and_then(|v| opt_str(v, "staging"))
+        .unwrap_or("")
+        .to_string();
+    let device_id = marker_json
+        .as_ref()
+        .and_then(|v| opt_str(v, "deviceId"))
+        .map(|s| s.to_string());
+    // 标记只认 tmp/restore_<tag> 形状,防标记被改指向别处。
+    let staging_ok = staging_name.starts_with("restore_")
+        && !staging_name.contains('/')
+        && !staging_name.contains('\\')
+        && !staging_name.contains("..");
+    // 无论成败标记只消费一次:暂存文件应用时会被 rename
+    // 走,留标记下次启动必然误判。
+    let _ = std::fs::remove_file(&marker);
+    if !staging_ok {
+        cleanup_residual(None);
+        return Some(status(
+            false,
+            false,
+            device_id,
+            "待恢复标记损坏,已取消恢复,原数据未被修改".into(),
+        ));
+    }
+    let staging = tmp_area.join(&staging_name);
+    if let Err(message) = validate_backup_dir(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        cleanup_residual(None);
+        return Some(status(
+            false,
+            false,
+            device_id,
+            format!("待恢复备份校验失败({message}),已取消恢复,原数据未被修改"),
+        ));
+    }
+    let outcome = apply_staged_restore(data_dir, &staging);
+    if !outcome.keep_staging {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    cleanup_residual(if outcome.keep_staging {
+        Some(staging.as_path())
+    } else {
+        None
+    });
+    Some(status(
+        outcome.applied,
+        outcome.rolled_back,
+        device_id,
+        outcome.message,
+    ))
+}
+
+fn backup_error_outcome(message: &str) -> Value {
+    empty_outcome(vec![
+        ("ok", bv(false)),
+        ("error", sv(message)),
+        ("restartRequired", bv(false)),
+    ])
+}
+
+fn backup_data_dir(engine: &Engine) -> std::result::Result<PathBuf, Value> {
+    engine
+        .data_dir
+        .clone()
+        .ok_or_else(|| backup_error_outcome("备份/恢复需要 dataDir(当前引擎无数据目录)"))
+}
+
+fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
+    match name {
+        "state" => {
+            let pending = engine
+                .data_dir
+                .as_ref()
+                .map(|dir| dir.join(BACKUP_PENDING_MARKER).exists())
+                .unwrap_or(false);
+            let last = lock(&engine.restore_status)
+                .as_ref()
+                .map(restore_status_json)
+                .unwrap_or(Value::Null);
+            Ok(empty_outcome(vec![
+                ("ok", bv(true)),
+                ("pendingRestore", bv(pending)),
+                (
+                    "restartRequired",
+                    bv(pending || *lock(&engine.restart_required)),
+                ),
+                ("lastRestore", last),
+            ]))
+        }
+        "export" | "create" => {
+            let data_dir = match backup_data_dir(engine) {
+                Ok(dir) => dir,
+                Err(outcome) => return Ok(outcome),
+            };
+            let passphrase = req_str(v, "passphrase")?;
+            if passphrase.chars().count() < 6 {
+                return Ok(backup_error_outcome("口令至少 6 个字符"));
+            }
+            let default_db = data_dir.join("littlelaw.db");
+            if engine.store_path != default_db.to_string_lossy() {
+                return Ok(backup_error_outcome(
+                    "备份导出需要默认数据库路径(<dataDir>/littlelaw.db),当前 storePath 自定义",
+                ));
+            }
+            let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+            for name in BACKUP_IDENTITY_FILES {
+                match std::fs::read(data_dir.join(name)) {
+                    Ok(data) => files.push((name.to_string(), data)),
+                    Err(_) => {
+                        return Ok(backup_error_outcome(&format!(
+                            "数据文件缺失({name}),无法备份"
+                        )))
+                    }
+                }
+            }
+            // DB 原子快照(VACUUM INTO),不受并发写入影响。
+            let tmp_area = data_dir.join("tmp");
+            if let Err(e) = std::fs::create_dir_all(&tmp_area) {
+                return Ok(backup_error_outcome(&format!("创建临时目录失败:{e}")));
+            }
+            let snapshot = tmp_area.join(format!("backup_{}.db", backup_tag()));
+            let snapshot_result = engine_store(engine).vacuum_into(&snapshot);
+            if let Err(e) = snapshot_result {
+                let _ = std::fs::remove_file(&snapshot);
+                return Ok(backup_error_outcome(&format!("数据库快照失败:{e}")));
+            }
+            let db_bytes = std::fs::read(&snapshot);
+            let _ = std::fs::remove_file(&snapshot);
+            let db_bytes = match db_bytes {
+                Ok(bytes) if sqlite_header_ok(&bytes) => bytes,
+                _ => return Ok(backup_error_outcome("消息库文件异常,无法备份")),
+            };
+            files.insert(0, ("littlelaw.db".to_string(), db_bytes));
+            let total: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
+            if total > BACKUP_MAX_TOTAL_BYTES {
+                return Ok(backup_error_outcome("数据超过备份上限(1 GiB),无法备份"));
+            }
+            let packed = BackupCodec::encrypt(&zip_write_stored(&files), passphrase)
+                .map_err(|e| Error::Io(format!("backup encrypt failed: {e}")))?;
+            let mut extra = vec![
+                ("ok", bv(true)),
+                ("bytes", iv(packed.len() as i64)),
+                (
+                    "files",
+                    Value::Array(
+                        files
+                            .iter()
+                            .map(|(n, d)| {
+                                obj(vec![
+                                    ("name", sv(n)),
+                                    ("bytes", iv(d.len() as i64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(path) = opt_str(v, "path").filter(|s| !s.is_empty()) {
+                match std::fs::write(path, &packed) {
+                    Ok(()) => extra.push(("path", sv(path))),
+                    Err(e) => {
+                        return Ok(backup_error_outcome(&format!(
+                            "写入备份文件失败:{e}"
+                        )))
+                    }
+                }
+            } else {
+                extra.push(("dataBase64", sv(&base64_encode(&packed))));
+            }
+            Ok(empty_outcome(extra))
+        }
+        "inspect" | "restore" => {
+            let passphrase = req_str(v, "passphrase")?;
+            let packed = if let Some(path) = opt_str(v, "path").filter(|s| !s.is_empty())
+            {
+                let meta = match std::fs::metadata(path) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        return Ok(backup_error_outcome(&format!(
+                            "读取备份文件失败:{e}"
+                        )))
+                    }
+                };
+                if meta.len() > BACKUP_MAX_TOTAL_BYTES + 1024 * 1024 {
+                    return Ok(backup_error_outcome("备份文件过大,已取消恢复"));
+                }
+                match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        return Ok(backup_error_outcome(&format!(
+                            "读取备份文件失败:{e}"
+                        )))
+                    }
+                }
+            } else if let Some(b64) = opt_str(v, "dataBase64") {
+                match base64_decode(b64) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Ok(backup_error_outcome("备份数据不是合法 base64")),
+                }
+            } else {
+                return Err(arg_err());
+            };
+            let zip = match BackupCodec::decrypt(&packed, passphrase) {
+                Ok(zip) => zip,
+                Err(Error::Auth) => {
+                    return Ok(backup_error_outcome(
+                        "口令错误或备份已损坏,已取消恢复",
+                    ))
+                }
+                Err(e) => {
+                    return Ok(backup_error_outcome(&format!(
+                        "备份文件无法解析({e}),已取消恢复"
+                    )))
+                }
+            };
+            let contents = match zip_read_whitelist(&zip)
+                .and_then(validate_backup_contents)
+            {
+                Ok(contents) => contents,
+                Err(message) => return Ok(backup_error_outcome(&message)),
+            };
+            let files_json = Value::Array(
+                contents
+                    .files
+                    .iter()
+                    .map(|(n, d)| {
+                        obj(vec![("name", sv(n)), ("bytes", iv(d.len() as i64))])
+                    })
+                    .collect(),
+            );
+            if name == "inspect" {
+                return Ok(empty_outcome(vec![
+                    ("ok", bv(true)),
+                    ("deviceId", sv(&contents.device_id)),
+                    ("deviceName", sv(&contents.device_name)),
+                    ("fingerprint", sv(&contents.fingerprint)),
+                    ("files", files_json),
+                    ("restartRequired", bv(false)),
+                ]));
+            }
+            // restore:暂存 + 目录级复检(含 quick_check)。
+            let data_dir = match backup_data_dir(engine) {
+                Ok(dir) => dir,
+                Err(outcome) => return Ok(outcome),
+            };
+            let default_db = data_dir.join("littlelaw.db");
+            if engine.store_path != default_db.to_string_lossy()
+                && engine.store_path != ":memory:"
+            {
+                return Ok(backup_error_outcome(
+                    "备份恢复需要默认数据库路径(<dataDir>/littlelaw.db),当前 storePath 自定义",
+                ));
+            }
+            let staging = match stage_backup(&data_dir, &contents) {
+                Ok(staging) => staging,
+                Err(message) => return Ok(backup_error_outcome(&message)),
+            };
+            if let Err(message) = validate_backup_dir(&staging) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Ok(backup_error_outcome(&message));
+            }
+            let mode = opt_str(v, "mode").unwrap_or("onRestart");
+            if mode == "immediate" {
+                if engine.live.is_some() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Ok(backup_error_outcome(
+                        "transport 模式运行中不能立即恢复(会换掉正在用的数据库),请用默认 onRestart 模式并重启应用",
+                    ));
+                }
+                let outcome = apply_staged_restore(&data_dir, &staging);
+                if !outcome.keep_staging {
+                    let _ = std::fs::remove_dir_all(&staging);
+                }
+                *lock(&engine.restore_status) = Some(RestoreStatus {
+                    applied: outcome.applied,
+                    rolled_back: outcome.rolled_back,
+                    device_id: Some(contents.device_id.clone()),
+                    message: outcome.message.clone(),
+                    at_ms: now_ms(),
+                });
+                // 无论恢复成功或已回滚,本引擎的身份/DB
+                // 连接都已与磁盘不一致:毒化,壳须退出重启。
+                *lock(&engine.restart_required) = true;
+                return Ok(empty_outcome(vec![
+                    ("ok", bv(outcome.applied)),
+                    ("restored", bv(outcome.applied)),
+                    ("rolledBack", bv(outcome.rolled_back)),
+                    ("pendingRestore", bv(false)),
+                    ("restartRequired", bv(true)),
+                    ("deviceId", sv(&contents.device_id)),
+                    ("deviceName", sv(&contents.device_name)),
+                    ("message", sv(&outcome.message)),
+                ]));
+            }
+            if mode != "onRestart" {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(Error::Arg("backup restore mode must be onRestart|immediate"));
+            }
+            // 替换旧待恢复暂存(用户改主意选了另一份备份)。
+            let marker = data_dir.join(BACKUP_PENDING_MARKER);
+            if let Ok(old) = std::fs::read_to_string(&marker) {
+                if let Ok(old_json) = json::parse(&old) {
+                    if let Some(old_staging) = opt_str(&old_json, "staging") {
+                        if old_staging.starts_with("restore_")
+                            && !old_staging.contains('/')
+                        {
+                            let _ = std::fs::remove_dir_all(
+                                data_dir.join("tmp").join(old_staging),
+                            );
+                        }
+                    }
+                }
+            }
+            let staging_name = staging
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let marker_body = obj(vec![
+                ("staging", sv(&staging_name)),
+                ("deviceId", sv(&contents.device_id)),
+                ("createdMs", iv(now_ms())),
+            ])
+            .to_json();
+            let marker_tmp = data_dir.join(format!(".restore-pending-{}.tmp", backup_tag()));
+            let write_marker = std::fs::write(&marker_tmp, &marker_body)
+                .and_then(|()| std::fs::rename(&marker_tmp, &marker));
+            if let Err(e) = write_marker {
+                let _ = std::fs::remove_file(&marker_tmp);
+                let _ = std::fs::remove_dir_all(&staging);
+                return Ok(backup_error_outcome(&format!(
+                    "写入待恢复标记失败:{e},已取消恢复"
+                )));
+            }
+            Ok(empty_outcome(vec![
+                ("ok", bv(true)),
+                ("restored", bv(false)),
+                ("pendingRestore", bv(true)),
+                ("restartRequired", bv(true)),
+                ("deviceId", sv(&contents.device_id)),
+                ("deviceName", sv(&contents.device_name)),
+                ("fingerprint", sv(&contents.fingerprint)),
+                ("files", files_json),
+                (
+                    "message",
+                    sv("备份已校验并暂存,重启应用后自动恢复"),
+                ),
+            ]))
+        }
+        "cancelPendingRestore" => {
+            let data_dir = match backup_data_dir(engine) {
+                Ok(dir) => dir,
+                Err(outcome) => return Ok(outcome),
+            };
+            let marker = data_dir.join(BACKUP_PENDING_MARKER);
+            let mut cancelled = false;
+            if let Ok(old) = std::fs::read_to_string(&marker) {
+                cancelled = true;
+                if let Ok(old_json) = json::parse(&old) {
+                    if let Some(staging) = opt_str(&old_json, "staging") {
+                        if staging.starts_with("restore_") && !staging.contains('/') {
+                            let _ = std::fs::remove_dir_all(
+                                data_dir.join("tmp").join(staging),
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&marker);
+            Ok(empty_outcome(vec![
+                ("ok", bv(true)),
+                ("cancelled", bv(cancelled)),
+                ("pendingRestore", bv(false)),
+                ("restartRequired", bv(false)),
+            ]))
+        }
+        _ => Err(Error::Arg("unknown backup method")),
+    }
+}
+
+
 #[cfg(test)]
 mod remote_facade_tests {
     use super::*;
@@ -5575,5 +8300,657 @@ mod remote_facade_tests {
         assert_eq!(out.get("sent").and_then(|s| s.as_i64()), Some(1));
         let events = deliver(&a, &b, &out, 100_600);
         assert!(has_type(&events, "remoteInput"), "events: {events:?}");
+    }
+
+    /// 把 call outcome.outgoing 信封逐条投递给对端
+    /// call.handleEnvelope,返回对端事件(模拟 sync 通道)。
+    fn deliver_call(
+        from: &Engine,
+        to: &Engine,
+        outcome: &Value,
+        now: i64,
+    ) -> Vec<Value> {
+        let outgoing = outcome
+            .get("outgoing")
+            .and_then(|o| o.as_array())
+            .unwrap_or(&[])
+            .to_vec();
+        let mut events = Vec::new();
+        for item in outgoing {
+            let req = obj(vec![
+                ("method", sv("call.handleEnvelope")),
+                ("from", sv(&from.identity.device_id)),
+                (
+                    "envelopeBase64",
+                    item.get("envelopeBase64").unwrap().clone(),
+                ),
+                ("nowMs", iv(now)),
+            ])
+            .to_json();
+            let out = call(to, &req);
+            events.extend(events_of(&out));
+        }
+        events
+    }
+
+    fn action_generation(outcome: &Value) -> i64 {
+        outcome
+            .get("actions")
+            .and_then(|a| a.as_array())
+            .and_then(|actions| {
+                actions.iter().find_map(|a| {
+                    if a.get("type").and_then(|t| t.as_str())
+                        == Some("createPeerConnection")
+                    {
+                        a.get("generation").and_then(|g| g.as_i64())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("createPeerConnection action with generation")
+    }
+
+    fn call_state_of(engine: &Engine) -> String {
+        let out = call(engine, r#"{"method":"call.state"}"#);
+        out.get("state")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[test]
+    fn call_signaling_full_flow_between_two_engines() {
+        let a = temp_engine("call-a", "Alice");
+        let b = temp_engine("call-b", "Bob");
+        pair_up(&a, &b);
+        let (id_a, id_b) = (
+            a.identity.device_id.clone(),
+            b.identity.device_id.clone(),
+        );
+
+        // 未配对/离线发起明确报错,不产生状态。
+        assert!(dispatch(
+            &a,
+            r#"{"method":"call.start","peerId":"no-such-peer","video":true,"nowMs":1000}"#
+        )
+        .is_err());
+        assert!(dispatch(
+            &a,
+            &format!(
+                r#"{{"method":"call.start","peerId":"{id_b}","video":true,"peerOnline":false,"nowMs":1000}}"#
+            )
+        )
+        .is_err());
+        assert_eq!(call_state_of(&a), "idle");
+
+        // A 发起视频通话:actions 建 PC + createOffer。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.start","peerId":"{id_b}","video":true,"callId":"call-1","nowMs":1000}}"#
+            ),
+        );
+        assert_eq!(out.get("state").and_then(|s| s.as_str()), Some("outgoing"));
+        let gen_a = action_generation(&out);
+        // 重复发起报错(单通话)。
+        assert!(dispatch(
+            &a,
+            &format!(
+                r#"{{"method":"call.start","peerId":"{id_b}","nowMs":1001}}"#
+            )
+        )
+        .is_err());
+
+        // A 本地 offer 就绪 -> CallOffer 信封(sans-IO 交壳投递)。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.localOffer","generation":{gen_a},"sdp":"v=0 offer-sdp","nowMs":1100}}"#
+            ),
+        );
+        assert_eq!(
+            out.get("outgoing").and_then(|o| o.as_array()).map(|o| o.len()),
+            Some(1)
+        );
+        assert_eq!(
+            out.get("transportRouted"),
+            Some(&Value::Bool(false)),
+            "sans-IO outgoing 须标注未路由"
+        );
+        let events = deliver_call(&a, &b, &out, 1200);
+        assert!(has_type(&events, "callRequested"), "events: {events:?}");
+        assert_eq!(call_state_of(&b), "incoming");
+        let state_b = call(&b, r#"{"method":"call.state"}"#);
+        assert_eq!(
+            state_b
+                .get("call")
+                .and_then(|c| c.get("callId"))
+                .and_then(|c| c.as_str()),
+            Some("call-1")
+        );
+        assert_eq!(
+            state_b
+                .get("call")
+                .and_then(|c| c.get("video")),
+            Some(&Value::Bool(true))
+        );
+
+        // B 接听:actions 建 PC + SRD(offer)+ createAnswer。
+        let out = call(&b, r#"{"method":"call.accept","nowMs":1300}"#);
+        assert_eq!(out.get("state").and_then(|s| s.as_str()), Some("connecting"));
+        let gen_b = action_generation(&out);
+        let actions = out.get("actions").and_then(|x| x.as_array()).unwrap();
+        assert!(actions.iter().any(|x| {
+            x.get("type").and_then(|t| t.as_str()) == Some("setRemoteDescription")
+                && x.get("sdp").and_then(|s| s.as_str()) == Some("v=0 offer-sdp")
+        }));
+        assert!(actions
+            .iter()
+            .any(|x| x.get("type").and_then(|t| t.as_str()) == Some("createAnswer")));
+
+        // B answer 回 A:A 进入 connecting。
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.localAnswer","generation":{gen_b},"sdp":"v=0 answer-sdp","nowMs":1400}}"#
+            ),
+        );
+        let _ = deliver_call(&b, &a, &out, 1500);
+        assert_eq!(call_state_of(&a), "connecting");
+
+        // ICE 候选双向 trickle。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.localCandidate","generation":{gen_a},"candidate":"candidate:a1","sdpMid":"0","sdpMLineIndex":0,"nowMs":1600}}"#
+            ),
+        );
+        let _ = deliver_call(&a, &b, &out, 1600);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.localCandidate","generation":{gen_b},"candidate":"candidate:b1","sdpMid":"0","sdpMLineIndex":0,"nowMs":1600}}"#
+            ),
+        );
+        let _ = deliver_call(&b, &a, &out, 1600);
+
+        // ICE 连通:双端 active。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.iceState","generation":{gen_a},"state":"connected","nowMs":2000}}"#
+            ),
+        );
+        assert!(has_type(&events_of(&out), "callAccepted"));
+        let _ = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.iceState","generation":{gen_b},"state":"connected","nowMs":2000}}"#
+            ),
+        );
+        assert_eq!(call_state_of(&a), "active");
+        assert_eq!(call_state_of(&b), "active");
+
+        // 静音门控:音频帧被丢,视频帧封 LLCM 信封到 B。
+        let out = call(&a, r#"{"method":"call.setMuted","muted":true}"#);
+        assert!(has_type(&events_of(&out), "callMediaChanged"));
+        let payload = base64_encode(&[9u8, 8, 7, 6]);
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.sendMediaFrame","kind":"audio","codec":"opus","payloadBase64":"{payload}","nowMs":2100}}"#
+            ),
+        );
+        assert_eq!(out.get("accepted"), Some(&Value::Bool(false)));
+        assert_eq!(
+            out.get("droppedReason").and_then(|s| s.as_str()),
+            Some("muted")
+        );
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.sendMediaFrame","kind":"video","codec":"vp8","keyframe":true,"width":640,"height":480,"payloadBase64":"{payload}","nowMs":2100}}"#
+            ),
+        );
+        assert_eq!(out.get("accepted"), Some(&Value::Bool(true)));
+        let frame_b64 = out
+            .get("frameBase64")
+            .and_then(|s| s.as_str())
+            .unwrap()
+            .to_string();
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.receiveMediaFrame","frameBase64":"{frame_b64}","nowMs":2150}}"#
+            ),
+        );
+        assert_eq!(out.get("accepted"), Some(&Value::Bool(true)));
+        let events = events_of(&out);
+        let media = events
+            .iter()
+            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("callMediaFrame"))
+            .expect("callMediaFrame event");
+        assert_eq!(
+            media.get("payloadBase64").and_then(|s| s.as_str()),
+            Some(payload.as_str())
+        );
+        // 同帧重放:序号水位丢弃。
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.receiveMediaFrame","frameBase64":"{frame_b64}","nowMs":2160}}"#
+            ),
+        );
+        assert_eq!(
+            out.get("droppedReason").and_then(|s| s.as_str()),
+            Some("staleSequence")
+        );
+
+        // A 挂断:B 收到 callEnded(hangup),双端 idle。
+        let out = call(&a, r#"{"method":"call.hangup","nowMs":3000}"#);
+        let events = deliver_call(&a, &b, &out, 3100);
+        assert!(has_type(&events, "callEnded"), "events: {events:?}");
+        assert_eq!(call_state_of(&a), "idle");
+        assert_eq!(call_state_of(&b), "idle");
+        let state_b = call(&b, r#"{"method":"call.state"}"#);
+        assert_eq!(
+            state_b
+                .get("call")
+                .and_then(|c| c.get("lastReason"))
+                .and_then(|s| s.as_str()),
+            Some("hangup")
+        );
+        let _ = id_a;
+
+        // 拒绝流程:A 再呼,B reject,A 收到 ended(reject)。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.request","peerId":"{id_b}","video":false,"callId":"call-2","nowMs":4000}}"#
+            ),
+        );
+        let gen_a2 = action_generation(&out);
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.localOffer","generation":{gen_a2},"sdp":"v=0 offer2","nowMs":4100}}"#
+            ),
+        );
+        let _ = deliver_call(&a, &b, &out, 4200);
+        assert_eq!(call_state_of(&b), "incoming");
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.respond","peerId":"{id_a}","accept":false,"nowMs":4300}}"#
+            ),
+        );
+        let events = deliver_call(&b, &a, &out, 4400);
+        assert!(has_type(&events, "callEnded"), "events: {events:?}");
+        assert_eq!(call_state_of(&a), "idle");
+        let state_a = call(&a, r#"{"method":"call.state"}"#);
+        assert_eq!(
+            state_a
+                .get("call")
+                .and_then(|c| c.get("lastReason"))
+                .and_then(|s| s.as_str()),
+            Some("reject")
+        );
+
+        // 响铃超时:A 呼叫无人接,tick 推进 46s 自动结束。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.start","peerId":"{id_b}","callId":"call-3","nowMs":5000}}"#
+            ),
+        );
+        let gen_a3 = action_generation(&out);
+        let _ = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.localOffer","generation":{gen_a3},"sdp":"v=0 offer3","nowMs":5100}}"#
+            ),
+        );
+        let out = call(&a, r#"{"method":"call.tick","nowMs":52000}"#);
+        assert!(has_type(&events_of(&out), "callEnded"));
+        assert_eq!(call_state_of(&a), "idle");
+    }
+
+    #[test]
+    fn remote_media_frame_loopback_between_two_engines() {
+        let a = temp_engine("media-a", "Alice");
+        let b = temp_engine("media-b", "Bob");
+        pair_up(&a, &b);
+        let (id_a, id_b) = (
+            a.identity.device_id.clone(),
+            b.identity.device_id.clone(),
+        );
+
+        // 无会话发帧:未授权丢弃,零字节产出。
+        let payload = base64_encode(&[1u8, 2, 3, 4, 5]);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"vp8","keyframe":true,"sequence":1,"payloadBase64":"{payload}","nowMs":100}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(false)));
+        assert_eq!(
+            out.get("droppedReason").and_then(|s| s.as_str()),
+            Some("unauthorized")
+        );
+
+        // 双端协商 vp8 + 原始兜底(联调),再建远控会话。
+        for engine in [&a, &b] {
+            let out = call(
+                engine,
+                r#"{"method":"remote.mediaConfigure","codec":"vp8","allowRawFallback":true,"width":64,"height":64,"maxFps":30}"#,
+            );
+            assert_eq!(
+                out.get("media")
+                    .and_then(|m| m.get("codec"))
+                    .and_then(|c| c.as_str()),
+                Some("vp8")
+            );
+        }
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"remote.request","peerId":"{id_b}","nowMs":1000,"permissions":{{"view":true,"input":true}}}}"#
+            ),
+        );
+        let _ = deliver(&a, &b, &out, 1100);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.respond","peerId":"{id_a}","accept":true,"nowMs":1200,"permissions":{{"view":true,"input":true}}}}"#
+            ),
+        );
+        let _ = deliver(&b, &a, &out, 1300);
+
+        // 被控 B 注入编码关键帧 -> 分片 -> 主控 A 逐片喂回。
+        let frame_payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let payload_b64 = base64_encode(&frame_payload);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"vp8","keyframe":true,"sequence":1,"width":64,"height":64,"timestampMs":1400,"payloadBase64":"{payload_b64}","nowMs":1400}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(true)), "out: {out:?}");
+        let fragments = out
+            .get("mediaFrames")
+            .and_then(|f| f.as_array())
+            .unwrap()
+            .to_vec();
+        assert!(!fragments.is_empty());
+        let mut accepted = false;
+        for fragment in &fragments {
+            let frame_b64 = fragment
+                .get("frameBase64")
+                .and_then(|s| s.as_str())
+                .unwrap();
+            let out = call(
+                &a,
+                &format!(
+                    r#"{{"method":"remote.receiveMediaFrame","frameBase64":"{frame_b64}","nowMs":1450}}"#
+                ),
+            );
+            if out.get("accepted") == Some(&Value::Bool(true)) {
+                accepted = true;
+                assert!(has_type(&events_of(&out), "remoteMediaFrame"));
+            }
+        }
+        assert!(accepted, "主控应收到完整帧");
+        let out = call(&a, r#"{"method":"remote.pollMediaFrames","max":10}"#);
+        let frames = out.get("mediaFrames").and_then(|f| f.as_array()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].get("payloadBase64").and_then(|s| s.as_str()),
+            Some(payload_b64.as_str())
+        );
+        assert_eq!(
+            frames[0].get("codec").and_then(|s| s.as_str()),
+            Some("vp8")
+        );
+
+        // 第二帧 + frameLatest 拉取式取帧。
+        let payload2 = base64_encode(&[42u8; 100]);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"vp8","keyframe":false,"sequence":2,"width":64,"height":64,"timestampMs":1500,"payloadBase64":"{payload2}","nowMs":1500}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(true)), "out: {out:?}");
+        for fragment in out.get("mediaFrames").and_then(|f| f.as_array()).unwrap() {
+            let frame_b64 = fragment
+                .get("frameBase64")
+                .and_then(|s| s.as_str())
+                .unwrap();
+            let _ = call(
+                &a,
+                &format!(
+                    r#"{{"method":"remote.receiveMediaFrame","frameBase64":"{frame_b64}","nowMs":1550}}"#
+                ),
+            );
+        }
+        let out = call(
+            &a,
+            &format!(r#"{{"method":"remote.frameLatest","peerId":"{id_b}"}}"#),
+        );
+        let frame = out.get("frame").expect("frame field");
+        assert_eq!(frame.get("sequence").and_then(|s| s.as_i64()), Some(2));
+        assert_eq!(
+            frame.get("dataBase64").and_then(|s| s.as_str()),
+            Some(payload2.as_str())
+        );
+
+        // 关键帧请求反向控制:B 应用后非关键帧被门控。
+        let out = call(&a, r#"{"method":"remote.requestKeyframe"}"#);
+        let control_b64 = out
+            .get("frameBase64")
+            .and_then(|s| s.as_str())
+            .unwrap()
+            .to_string();
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.handleMediaControl","frameBase64":"{control_b64}","nowMs":1600}}"#
+            ),
+        );
+        assert_eq!(out.get("applied"), Some(&Value::Bool(true)));
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"vp8","keyframe":false,"sequence":3,"width":64,"height":64,"timestampMs":1700,"payloadBase64":"{payload2}","nowMs":1700}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(false)));
+        assert_eq!(
+            out.get("droppedReason").and_then(|s| s.as_str()),
+            Some("waiting_keyframe")
+        );
+
+        // 原始采集帧注入(BGRA 直通)同样走通。
+        let raw = base64_encode(&vec![7u8; 4 * 4 * 4]);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendCapturedFrame","format":"bgra","width":4,"height":4,"sequence":4,"timestampMs":1800,"dataBase64":"{raw}","nowMs":1800}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(true)), "out: {out:?}");
+        for fragment in out.get("mediaFrames").and_then(|f| f.as_array()).unwrap() {
+            let frame_b64 = fragment
+                .get("frameBase64")
+                .and_then(|s| s.as_str())
+                .unwrap();
+            let _ = call(
+                &a,
+                &format!(
+                    r#"{{"method":"remote.receiveMediaFrame","frameBase64":"{frame_b64}","nowMs":1850}}"#
+                ),
+            );
+        }
+        let out = call(&a, r#"{"method":"remote.pollMediaFrames"}"#);
+        let frames = out.get("mediaFrames").and_then(|f| f.as_array()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].get("codec").and_then(|s| s.as_str()),
+            Some("raw")
+        );
+
+        // mediaState 统计如实。
+        let out = call(&b, r#"{"method":"remote.mediaState"}"#);
+        let sent = out
+            .get("media")
+            .and_then(|m| m.get("senderStats"))
+            .and_then(|s| s.get("framesSent"))
+            .and_then(|n| n.as_i64());
+        assert_eq!(sent, Some(3));
+    }
+
+    #[test]
+    fn backup_export_restore_roundtrip_and_rollback() {
+        let a = temp_engine("backup-a", "Alice");
+        let b = temp_engine("backup-b", "Bob");
+        pair_up(&a, &b);
+        let (id_a, id_b) = (
+            a.identity.device_id.clone(),
+            b.identity.device_id.clone(),
+        );
+        let b_dir = b.data_dir.clone().unwrap();
+
+        // 短口令拒绝;正常导出。
+        let out = call(
+            &a,
+            r#"{"method":"backup.export","passphrase":"123"}"#,
+        );
+        assert_eq!(out.get("ok"), Some(&Value::Bool(false)));
+        let out = call(
+            &a,
+            r#"{"method":"backup.export","passphrase":"secret1"}"#,
+        );
+        assert_eq!(out.get("ok"), Some(&Value::Bool(true)), "out: {out:?}");
+        let packed_b64 = out
+            .get("dataBase64")
+            .and_then(|s| s.as_str())
+            .unwrap()
+            .to_string();
+
+        // inspect:错口令详细报错,正确口令回身份摘要。
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"backup.inspect","passphrase":"wrong-pass","dataBase64":"{packed_b64}"}}"#
+            ),
+        );
+        assert_eq!(out.get("ok"), Some(&Value::Bool(false)));
+        assert!(out
+            .get("error")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .contains("口令"));
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"backup.inspect","passphrase":"secret1","dataBase64":"{packed_b64}"}}"#
+            ),
+        );
+        assert_eq!(out.get("ok"), Some(&Value::Bool(true)));
+        assert_eq!(
+            out.get("deviceId").and_then(|s| s.as_str()),
+            Some(id_a.as_str())
+        );
+
+        // 篡改包:校验失败且不动现有数据/不留待恢复标记。
+        let mut tampered = base64_decode(&packed_b64).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        let tampered_b64 = base64_encode(&tampered);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"backup.restore","passphrase":"secret1","dataBase64":"{tampered_b64}"}}"#
+            ),
+        );
+        assert_eq!(out.get("ok"), Some(&Value::Bool(false)));
+        assert_eq!(out.get("restartRequired"), Some(&Value::Bool(false)));
+        let out = call(&b, r#"{"method":"backup.state"}"#);
+        assert_eq!(out.get("pendingRestore"), Some(&Value::Bool(false)));
+
+        // onRestart 恢复:暂存+标记,重启(重建引擎)后生效。
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"backup.restore","passphrase":"secret1","dataBase64":"{packed_b64}"}}"#
+            ),
+        );
+        assert_eq!(out.get("ok"), Some(&Value::Bool(true)), "out: {out:?}");
+        assert_eq!(out.get("pendingRestore"), Some(&Value::Bool(true)));
+        assert_eq!(out.get("restartRequired"), Some(&Value::Bool(true)));
+        assert_eq!(b.identity.device_id, id_b, "重启前身份不变");
+        drop(b);
+        let b2 = build_engine(&format!(
+            r#"{{"dataDir":"{}","deviceName":"Bob"}}"#,
+            b_dir.display()
+        ))
+        .unwrap();
+        assert_eq!(b2.identity.device_id, id_a, "重启后身份已恢复为备份");
+        let out = call(&b2, r#"{"method":"engine.info"}"#);
+        assert_eq!(
+            out.get("restore")
+                .and_then(|r| r.get("applied")),
+            Some(&Value::Bool(true))
+        );
+        // 备份里的配对关系(A 已配对 B)一并恢复。
+        assert!(b2.store.get_peer(&id_b).unwrap().is_some());
+        drop(b2);
+
+        // immediate 恢复:立即换文件+毒化引擎。
+        let c = temp_engine("backup-c", "Carol");
+        let c_dir = c.data_dir.clone().unwrap();
+        let out = call(
+            &c,
+            &format!(
+                r#"{{"method":"backup.restore","mode":"immediate","passphrase":"secret1","dataBase64":"{packed_b64}"}}"#
+            ),
+        );
+        assert_eq!(out.get("restored"), Some(&Value::Bool(true)), "out: {out:?}");
+        assert_eq!(out.get("restartRequired"), Some(&Value::Bool(true)));
+        assert!(dispatch(&c, r#"{"method":"call.state"}"#).is_err());
+        let out = call(&c, r#"{"method":"backup.state"}"#);
+        assert_eq!(out.get("restartRequired"), Some(&Value::Bool(true)));
+        drop(c);
+        let c2 = build_engine(&format!(
+            r#"{{"dataDir":"{}","deviceName":"Carol"}}"#,
+            c_dir.display()
+        ))
+        .unwrap();
+        assert_eq!(c2.identity.device_id, id_a);
+        drop(c2);
+
+        // 回滚:暂存缺文件时应用失败,原数据完整保留。
+        let d = temp_engine("backup-d", "Dave");
+        let d_dir = d.data_dir.clone().unwrap();
+        let d_id = d.identity.device_id.clone();
+        drop(d);
+        let contents = validate_backup_contents(
+            zip_read_whitelist(
+                &BackupCodec::decrypt(&base64_decode(&packed_b64).unwrap(), "secret1")
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let staging = stage_backup(&d_dir, &contents).unwrap();
+        std::fs::remove_file(staging.join("identity.key")).unwrap();
+        let outcome = apply_staged_restore(&d_dir, &staging);
+        assert!(!outcome.applied);
+        assert!(outcome.rolled_back, "message: {}", outcome.message);
+        let meta = std::fs::read_to_string(d_dir.join("identity.json")).unwrap();
+        assert!(meta.contains(&d_id), "回滚后原身份保留: {meta}");
+        let _ = std::fs::remove_dir_all(&staging);
     }
 }

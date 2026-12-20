@@ -1,5 +1,7 @@
 import LittleLawCore
 import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
 #if os(iOS)
 import UIKit
 #endif
@@ -12,6 +14,10 @@ import UIKit
 /// 能力上限如实标注：iOS 被控只能看屏指导，系统禁止注入触控。
 struct AssistView: View {
     @EnvironmentObject private var state: AppState
+    @State private var showingScan = false
+    @State private var unattendedPassword = ""
+    @State private var publicTargetId = ""
+    @State private var publicTargetCode = ""
     /// 从设备详情进入时带目标设备；从工作台进入时为空、需先选设备。
     var targetPeer: Peer? = nil
 
@@ -20,6 +26,7 @@ struct AssistView: View {
             pendingPairSection
             applySection
             sessionSection
+            publicSection
             Section("本机被协助") {
                 Text(AssistCapability.local.userDescription)
                     .font(.footnote)
@@ -35,7 +42,7 @@ struct AssistView: View {
                     Text("未开启")
                         .foregroundStyle(.secondary)
                 }
-                Text("无人值守只对你的设备开放，需单独设密码；本批未接，不放假开关")
+                Text("本机被无人值守连入需预先设密码，内核尚未提供设密码的 facade 入口，此处如实标注、不放假开关；申请对方时可在上方填对方的无人值守密码")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -53,11 +60,29 @@ struct AssistView: View {
                 }
             }
             Section("协助记录") {
-                EmptyStateView(title: "暂无协助记录")
+                if state.publicAudit.isEmpty {
+                    EmptyStateView(
+                        title: "暂无协助记录",
+                        message: "公网远控的发码/拨入/会话记录会显示在这里")
+                } else {
+                    ForEach(state.publicAudit.indices, id: \.self) { index in
+                        Text(state.publicAudit[index])
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .navigationTitle("协助")
-        .refreshable { await state.refresh() }
+        .refreshable {
+            await state.refresh()
+            await state.loadPublicAudit()
+        }
+        .task { await state.loadPublicAudit() }
+        .sheet(isPresented: $showingScan) {
+            ScanPairView()
+                .environmentObject(state)
+        }
     }
 
     /// 待确认配对请求（pairing.pendingRequests 真数据；
@@ -110,13 +135,19 @@ struct AssistView: View {
                 LabeledContent(
                     "链路", value: state.linkText(peerId: targetPeer.deviceId))
                 Button("申请查看对方屏幕") {
-                    Task { await state.remoteRequest(peer: targetPeer) }
+                    Task {
+                        await state.remoteRequest(
+                            peer: targetPeer,
+                            unattendedPassword: unattendedPassword)
+                    }
                 }
                 .disabled(state.remoteState.state != "idle" || !state.engineReady)
             } else if state.peers.isEmpty {
                 EmptyStateView(
                     title: "还没有可协助的设备",
-                    message: "先配对一台设备，再从这里或设备页申请协助")
+                    message: "先配对一台设备，再从这里或设备页申请协助",
+                    actionTitle: "扫码配对设备",
+                    action: { showingScan = true })
             } else {
                 ForEach(state.peers) { peer in
                     HStack {
@@ -128,19 +159,34 @@ struct AssistView: View {
                         }
                         Spacer()
                         Button("申请协助") {
-                            Task { await state.remoteRequest(peer: peer) }
+                            Task {
+                                await state.remoteRequest(
+                                    peer: peer,
+                                    unattendedPassword: unattendedPassword)
+                            }
                         }
                         .buttonStyle(.bordered)
                         .disabled(state.remoteState.state != "idle")
                     }
                 }
             }
+            SecureField("对方无人值守密码（可选，填了免弹窗）",
+                        text: $unattendedPassword)
             Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
             Toggle("同步剪贴板", isOn: $state.permClipboard)
             Toggle("传输文件", isOn: $state.permFile)
-            Text("权限随协助申请/授权发出；关闭「允许对方操作」即仅查看")
+            Text("权限随协助申请/授权发出，并同步为本机被协助的权限上限；关闭「允许对方操作」即仅查看")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+                .onChange(of: state.permInput) { _, _ in
+                    Task { await state.configureRemote() }
+                }
+                .onChange(of: state.permClipboard) { _, _ in
+                    Task { await state.configureRemote() }
+                }
+                .onChange(of: state.permFile) { _, _ in
+                    Task { await state.configureRemote() }
+                }
         }
     }
 
@@ -178,9 +224,134 @@ struct AssistView: View {
                     Task { await state.remoteEnd() }
                 }
             }
-            Text("画面未接：媒体（WebRTC/帧管线）尚未接入，不显示假画面。信令已通：申请经中转加密通道发出，结果见状态日志。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            if isControlling {
+                RemoteFrameView()
+            } else if state.remoteState.state == "active" {
+                Text("对方正在查看你的屏幕，你可随时断开。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 本机是主控且会话已建立（已配对或公网任一）。
+    private var isControlling: Bool {
+        (state.remoteState.state == "active"
+            && state.remoteState.role == "controller")
+            || state.publicRemote.controllerState == "active"
+    }
+
+    /// 公网远控（remote.public* 真 facade）：本机 ID/验证码
+    /// 被控开关 + 拨号未配对设备。默认关、验证码一次性、
+    /// 点按确认双因子（关掉须明示风险）。
+    @ViewBuilder
+    private var publicSection: some View {
+        Section("公网远控（未配对临时协助）") {
+            LabeledContent(
+                "本机设备 ID",
+                value: state.publicRemote.publicId.isEmpty
+                    ? "—" : state.publicRemote.publicId)
+            if state.publicRemote.hostState == "idle"
+                && !state.publicRemote.codeIssued {
+                Button("开启公网远控（生成验证码）") {
+                    Task { await state.publicEnable() }
+                }
+                .disabled(!state.engineReady)
+                Text("默认关闭。开启后对方凭 9 位 ID + 一次性验证码拨入，你点按确认后才建立会话；关闭即撤销验证码。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                if let code = state.publicCode {
+                    LabeledContent("验证码") {
+                        Text(code)
+                            .font(.title3.monospacedDigit().weight(.semibold))
+                    }
+                }
+                LabeledContent(
+                    "状态",
+                    value: publicHostStateText)
+                if let expires = state.publicRemote.codeExpiresMs {
+                    LabeledContent(
+                        "验证码过期", value: Format.timeMs(expires))
+                }
+                Toggle(
+                    "拨入时需我点按确认",
+                    isOn: Binding(
+                        get: { state.publicRemote.requireClickConfirm },
+                        set: { newValue in
+                            Task {
+                                await state.publicSetClickConfirm(newValue)
+                            }
+                        }))
+                if !state.publicRemote.requireClickConfirm {
+                    Text("已关闭点按确认：任何人凭验证码即可连入，请保管好验证码、用完立即关闭")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+                HStack(spacing: 12) {
+                    Button("刷新验证码") {
+                        Task { await state.publicIssueCode() }
+                    }
+                    .buttonStyle(.bordered)
+                    Button("关闭公网远控", role: .destructive) {
+                        Task { await state.publicDisable() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                if state.publicRemote.hostState == "incoming" {
+                    HStack(spacing: 12) {
+                        Button("允许") {
+                            Task { await state.publicRespond(accept: true) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("拒绝") {
+                            Task { await state.publicRespond(accept: false) }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            Divider()
+            TextField("对方设备 ID（9 位）", text: $publicTargetId)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .keyboardType(.numbersAndPunctuation)
+                #endif
+            SecureField("对方验证码", text: $publicTargetCode)
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
+            if state.publicRemote.controllerState == "idle"
+                || state.publicRemote.controllerState == "done" {
+                Button("拨号协助对方") {
+                    Task {
+                        await state.publicRequest(
+                            deviceId: publicTargetId,
+                            code: publicTargetCode)
+                    }
+                }
+                .disabled(!state.engineReady
+                    || publicTargetId.isEmpty || publicTargetCode.isEmpty)
+            } else {
+                LabeledContent(
+                    "拨号状态",
+                    value: state.publicRemote.controllerState == "active"
+                        ? "协助中" : "等待对方确认")
+                Button("断开公网远控", role: .destructive) {
+                    Task { await state.publicEnd() }
+                }
+            }
+        }
+    }
+
+    private var publicHostStateText: String {
+        switch state.publicRemote.hostState {
+        case "waiting":
+            return state.publicRemote.aliasConnected
+                ? "等待拨入（中继已连接）" : "等待拨入（中继连接中）"
+        case "incoming": return "有拨入请求，待你确认"
+        case "active": return "协助中"
+        default: return "未开启"
         }
     }
 
@@ -207,6 +378,11 @@ public struct SettingsView: View {
     @State private var draft: TransportSettings?
     @State private var applyNotice: String?
     @State private var applying = false
+    @State private var notificationStatus = "检查中…"
+    @State private var backupUrl: URL?
+    @State private var backingUp = false
+    @State private var showingRestorePicker = false
+    @State private var restoreCandidate: URL?
 
     public init() {}
 
@@ -260,9 +436,18 @@ public struct SettingsView: View {
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                         #endif
-                    Text("中转 URL 留空则只走局域网直连；填了之后不在同一网络时经中转送达与离线补投。保存后重启引擎生效。")
+                    Text("默认已预填官方中转，扫码配对与跨网送达靠它兜底。留空则只走局域网直连（清空会被记住，不会自动填回）。保存后重启引擎生效。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    if draft?.normalizedRendezvousUrl
+                        != TransportSettings.defaultRendezvousUrl {
+                        Button("恢复默认中转") {
+                            var current = draft ?? state.transportSettings
+                            current.rendezvousUrl =
+                                TransportSettings.defaultRendezvousUrl
+                            draft = current
+                        }
+                    }
                     Button(applying ? "应用中…" : "保存并重启引擎") {
                         applyDraft()
                     }
@@ -274,7 +459,7 @@ public struct SettingsView: View {
                     }
                 }
                 #if os(iOS)
-                Text("局域网发现需要系统「本地网络」权限：首次启动传输时系统会弹窗询问；若已拒绝，请到系统设置里为 LittleLaw 打开本地网络，否则发现不到同网络设备（中转不受影响）。")
+                Text("局域网发现需要系统「本地网络」权限，扫码需要「相机」权限：首次使用时系统会弹窗询问；若已拒绝，请到系统设置里为 LittleLaw 打开，否则发现不到同网络设备/无法扫码（中转与粘贴引导码不受影响）。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 if let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
@@ -293,9 +478,57 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section("通用") {
-                LabeledContent("通知", value: "待实现")
-                LabeledContent("备份与迁移", value: "待实现")
-                LabeledContent("本地 API", value: "待实现")
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("通知")
+                        Spacer()
+                        Text(notificationStatus)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("未接远程推送服务：App 在后台/被杀时靠中转离线邮箱暂存，打开后补投；App 运行期间新消息/配对请求会发本地通知（需授权）。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("请求通知权限") {
+                        Task {
+                            _ = try? await UNUserNotificationCenter.current()
+                                .requestAuthorization(options: [.alert, .sound, .badge])
+                            await refreshNotificationStatus()
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("备份与迁移")
+                    Text("备份包含身份私钥与全部记录，请勿发给他人。导出时引擎短暂重启以保证数据库落盘一致；恢复会替换当前数据（旧数据自动留底），恢复后身份与记录延续到备份时点。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button(backingUp ? "正在生成备份…" : "生成备份") {
+                        backingUp = true
+                        Task {
+                            backupUrl = await state.exportBackup()
+                            backingUp = false
+                        }
+                    }
+                    .disabled(backingUp || !state.engineReady)
+                    if let backupUrl {
+                        ShareLink(item: backupUrl) {
+                            Text("分享 / 保存备份文件夹")
+                        }
+                        Text(backupUrl.lastPathComponent)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("从备份恢复…") {
+                        showingRestorePicker = true
+                    }
+                    .disabled(!state.engineReady)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("本地 API")
+                    Text("未开放：当前版本不提供本机 HTTP/机器人接口，避免未授权程序借本机身份发消息。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("关于") {
                 LabeledContent(
@@ -308,6 +541,34 @@ public struct SettingsView: View {
             if draft == nil {
                 draft = state.transportSettings
             }
+        }
+        .task { await refreshNotificationStatus() }
+        .fileImporter(
+            isPresented: $showingRestorePicker,
+            allowedContentTypes: [.folder]
+        ) { result in
+            switch result {
+            case .success(let url):
+                restoreCandidate = url
+            case .failure(let error):
+                state.showNotice(
+                    "选择备份文件夹失败：\(error.localizedDescription)")
+            }
+        }
+        .confirmationDialog(
+            "从备份恢复？当前身份与记录将被备份替换（旧数据自动留底）",
+            isPresented: Binding(
+                get: { restoreCandidate != nil },
+                set: { if !$0 { restoreCandidate = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("恢复", role: .destructive) {
+                if let candidate = restoreCandidate {
+                    restoreCandidate = nil
+                    Task { _ = await state.restoreBackup(from: candidate) }
+                }
+            }
+            Button("取消", role: .cancel) { restoreCandidate = nil }
         }
     }
 
@@ -365,6 +626,21 @@ public struct SettingsView: View {
                 current.rendezvousUrl = newValue
                 draft = current
             })
+    }
+
+    private func refreshNotificationStatus() async {
+        let settings = await UNUserNotificationCenter.current()
+            .notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            notificationStatus = "已授权"
+        case .denied:
+            notificationStatus = "已拒绝（去系统设置开启）"
+        case .notDetermined:
+            notificationStatus = "未决定"
+        @unknown default:
+            notificationStatus = "未知"
+        }
     }
 
     private func applyDraft() {

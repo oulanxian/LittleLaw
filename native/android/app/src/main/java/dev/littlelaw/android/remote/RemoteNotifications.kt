@@ -70,6 +70,27 @@ object RemoteNotifications {
             .build()
     }
 
+    /**
+     * 后台事件通知(新消息/配对/协助):点按打开 App,自动消失。
+     * 无 POST_NOTIFICATIONS 权限时系统静默丢弃,不抛错。
+     */
+    fun postAlert(context: Context, title: String, text: String) {
+        ensureChannels(context)
+        val manager = context.getSystemService(NotificationManager::class.java)
+            ?: return
+        val notification = Notification.Builder(context, CHANNEL_REMOTE)
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openAppIntent(context))
+            .setAutoCancel(true)
+            .build()
+        // 同类事件合并为一条(固定 id 轮换,避免通知栏刷屏)。
+        manager.notify(ID_ALERT, notification)
+    }
+
+    private const val ID_ALERT = 1003
+
     private fun openAppIntent(context: Context): PendingIntent =
         PendingIntent.getActivity(
             context, 0,

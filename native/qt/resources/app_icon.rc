@@ -1,0 +1,2 @@
+// Windows exe 图标:ico 由 decode_icons.sh 从现版 base64 源生成。
+IDI_ICON1 ICON "app_icon.ico"

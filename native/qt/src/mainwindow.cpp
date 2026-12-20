@@ -1,6 +1,13 @@
 #include "mainwindow.h"
 
+#include "backup.h"
+
+#include <QApplication>
 #include <QButtonGroup>
+#include <QClipboard>
+#include <QInputDialog>
+#include <QMenu>
+#include <QSystemTrayIcon>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -14,6 +21,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QWheelEvent>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
@@ -25,6 +33,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
+#include <functional>
 
 namespace {
 
@@ -101,7 +110,9 @@ ClickableFrame *listRow(QWidget *leading, const QString &title,
 }
 
 QWidget *middlePanel(const QString &title, const QString &searchHint,
-                     QVBoxLayout **listOut) {
+                     QVBoxLayout **listOut,
+                     const std::function<void(const QString &)> &onSearch =
+                         nullptr) {
   auto *panel = new QFrame;
   panel->setObjectName(QStringLiteral("panel"));
   panel->setFixedWidth(308);
@@ -110,6 +121,9 @@ QWidget *middlePanel(const QString &title, const QString &searchHint,
   if (!searchHint.isEmpty()) {
     auto *search = new QLineEdit;
     search->setPlaceholderText(searchHint);
+    search->setClearButtonEnabled(true);
+    if (onSearch)
+      QObject::connect(search, &QLineEdit::textChanged, search, onSearch);
     lay->addWidget(search);
   }
   auto *listHost = new QWidget;
@@ -348,7 +362,8 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
   sourceLabel->setContentsMargins(0, 0, 8, 0);
   bar->addPermanentWidget(sourceLabel);
 
-  applySkin(0);
+  applySkin(qBound(0, QSettings().value(QStringLiteral("ui/skin"), 0).toInt(),
+                   kSkinCount - 1));
   showPage(0);
   if (!loadError_.isEmpty())
     hint(loadError_);
@@ -391,6 +406,56 @@ void MainWindow::pollEvents() {
                  ? QStringLiteral("配对成功,设备已在线")
                  : QStringLiteral("配对失败:%1")
                        .arg(e.value("message").toString());
+    }
+    if (type == QStringLiteral("answerDeliveryResult")) {
+      note = e.value("ok").toBool()
+                 ? QStringLiteral("应答码已直达对方,配对完成中")
+                 : QStringLiteral("应答码直达失败(%1):%2,请让对方扫应答二维码")
+                       .arg(e.value("host").toString(),
+                            e.value("message").toString());
+    }
+    if (type == QStringLiteral("messageAdded") ||
+        type == QStringLiteral("messageReceived")) {
+      const QString sender = e.value("senderId").toString();
+      if (!sender.isEmpty() && sender != myId_)
+        notifyDesktop(QStringLiteral("LittleLaw 新消息"),
+                      QStringLiteral("%1 发来一条消息").arg(peerName(sender)),
+                      QStringLiteral("message"));
+    }
+    if (type == QStringLiteral("pairRequested"))
+      notifyDesktop(QStringLiteral("LittleLaw 配对请求"),
+                    QStringLiteral("有人请求与你配对,请核对安全码"),
+                    QStringLiteral("pair"));
+    // 通话事件(约定 call.*;内核未提供时无此事件)。
+    if (type.startsWith(QStringLiteral("call"))) {
+      const QString peerId = e.value("peerId").toString();
+      if (type == QStringLiteral("callRequested")) {
+        const bool video = e.value("video").toBool();
+        const auto choice = QMessageBox::question(
+            this, QStringLiteral("来电"),
+            QStringLiteral("%1 发起%2通话,接听吗?")
+                .arg(peerName(peerId),
+                     video ? QStringLiteral("视频") : QStringLiteral("语音")),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        QString cerr;
+        engine_->call(QStringLiteral("call.respond"),
+                      QJsonObject{{"peerId", peerId},
+                                  {"accept", choice == QMessageBox::Yes}},
+                      &cerr);
+        if (!cerr.isEmpty())
+          note = QStringLiteral("接听回应未发出:%1").arg(cerr);
+        else if (choice == QMessageBox::Yes)
+          showCallDialog(peerId, peerName(peerId));
+      } else {
+        note = type == QStringLiteral("callAccepted")
+                   ? QStringLiteral("对方已接听")
+               : type == QStringLiteral("callRejected")
+                   ? QStringLiteral("对方拒绝了通话")
+               : type == QStringLiteral("callEnded")
+                   ? QStringLiteral("通话已结束")
+                   : QStringLiteral("通话状态变化:%1").arg(type);
+      }
+      relevant = true;
     }
     if (type == QStringLiteral("unpairCompleted"))
       note = e.value("ok").toBool() ? QStringLiteral("已解除配对")
@@ -511,6 +576,7 @@ void MainWindow::showPage(int index) {
 
 void MainWindow::applySkin(int index) {
   skinIndex_ = index;
+  QSettings().setValue(QStringLiteral("ui/skin"), index);
   bg_->setSkin(kSkins[index]);
   setStyleSheet(appStyleSheet(kSkins[index]));
   for (auto *t : toggles_)
@@ -580,6 +646,56 @@ void MainWindow::refreshAll() {
     rendezvousInput_->setText(rvDraft);
     rendezvousInput_->setFocus();
   }
+}
+
+bool MainWindow::openConversationForPeer(const QString &peerId) {
+  for (int i = 0; i < conversations_.size(); ++i) {
+    if (!conversations_[i].group && conversations_[i].peerId == peerId) {
+      selConversation_ = i;
+      showPage(2);
+      refreshAll();
+      showPage(2);
+      return true;
+    }
+  }
+  return false;
+}
+
+void MainWindow::syncClipboardToPeer(const Device &d) {
+  if (!realMode()) {
+    hint(QStringLiteral("内核未连接,剪贴板未同步"));
+    return;
+  }
+  const QString text = QApplication::clipboard()->text();
+  if (text.isEmpty()) {
+    hint(QStringLiteral("本机剪贴板没有文本,无可同步"));
+    return;
+  }
+  QString err;
+  engine_->call(QStringLiteral("sync.sendClipboard"),
+                QJsonObject{{"peerId", d.deviceId}, {"text", text}}, &err);
+  hint(err.isEmpty()
+           ? QStringLiteral("已把剪贴板同步到 %1").arg(d.name)
+           : QStringLiteral("剪贴板同步失败:%1").arg(err));
+}
+
+bool MainWindow::notifEnabled(const QString &key, bool fallback) const {
+  return QSettings().value(QStringLiteral("notifications/") + key, fallback)
+      .toBool();
+}
+
+void MainWindow::notifyDesktop(const QString &title, const QString &text,
+                               const QString &prefKey) {
+  if (!notifEnabled(prefKey, true))
+    return;
+  if (!QSystemTrayIcon::isSystemTrayAvailable())
+    return; // 无托盘环境如实不弹,设置页有说明
+  if (!tray_) {
+    tray_ = new QSystemTrayIcon(windowIcon(), this);
+    tray_->setToolTip(QStringLiteral("LittleLaw"));
+  }
+  tray_->show();
+  tray_->showMessage(title, text, QSystemTrayIcon::Information, 5000);
 }
 
 QString MainWindow::peerName(const QString &deviceId) const {
@@ -791,6 +907,9 @@ void MainWindow::loadRealData() {
     t.size = formatSize(m.value("fileSize").toVariant().toLongLong());
     t.time = formatTimeMs(m.value("createdAtMs").toVariant().toLongLong());
     t.filePath = m.value("filePath").toString();
+    t.msgId = m.value("id").toString();
+    t.fileId = m.value("fileId").toString();
+    t.peerId = sender;
     transfers_.push_back(t);
   }
   {
@@ -841,6 +960,9 @@ void MainWindow::loadRealData() {
         ++discoveredCount_;
       discovered_.push_back(dd);
     }
+    const QJsonObject pub =
+        engine_->call(QStringLiteral("remote.publicInfo"), {}, &err);
+    publicRemote_ = pub.value(QStringLiteral("public")).toObject();
   }
 }
 
@@ -888,9 +1010,8 @@ QWidget *MainWindow::buildNav() {
   scan->setIconSize(QSize(20, 20));
   scan->setToolTip(QStringLiteral("扫码配对"));
   scan->setCursor(Qt::PointingHandCursor);
-  connect(scan, &QPushButton::clicked, this, [this] {
-    hint(QStringLiteral("扫码配对:摄像头与配对传输接入后可用"));
-  });
+  connect(scan, &QPushButton::clicked, this,
+          [this] { showScanPair(false); });
   ml->addWidget(scan);
   lay->addWidget(me);
   lay->addSpacing(12);
@@ -972,27 +1093,19 @@ QWidget *MainWindow::buildWorkbench() {
     hl->addWidget(refresh);
   }
   auto *addBtn = ghostBtn(QStringLiteral("＋ 添加设备"));
-  connect(addBtn, &QPushButton::clicked, this, [this] {
-    if (realMode()) {
-      QString err;
-      engine_->call(QStringLiteral("engine.rescanDiscovery"), {}, &err);
-      showPage(1);
-      hint(QStringLiteral("正在局域网发现设备,出现后点「配对」"));
-    } else {
-      hint(QStringLiteral("添加设备:扫码或局域网发现配对"));
-    }
-  });
+  connect(addBtn, &QPushButton::clicked, this,
+          [this] { showScanPair(false); });
   hl->addWidget(addBtn);
   lay->addWidget(head);
 
   // 快捷动作一排
   auto *quick = new QWidget;
   auto *ql = hbox(quick, 0, 10);
-  struct Q { Icon icon; QString text; int page; };
-  const Q actions[] = {{Icon::Scan, QStringLiteral("扫码配对"), 1},
-                       {Icon::Upload, QStringLiteral("发文件"), 3},
-                       {Icon::Clipboard, QStringLiteral("同步剪贴板"), 3},
-                       {Icon::Assist, QStringLiteral("申请协助"), 4}};
+  struct Q { Icon icon; QString text; int action; };
+  const Q actions[] = {{Icon::Scan, QStringLiteral("扫码配对"), 0},
+                       {Icon::Upload, QStringLiteral("发文件"), 1},
+                       {Icon::Clipboard, QStringLiteral("同步剪贴板"), 2},
+                       {Icon::Assist, QStringLiteral("申请协助"), 3}};
   for (const auto &a : actions) {
     auto *tile = new ClickableFrame;
     tile->setObjectName(QStringLiteral("tile"));
@@ -1001,8 +1114,32 @@ QWidget *MainWindow::buildWorkbench() {
     tl->addWidget(new IconWidget(a.icon, 20));
     tl->addWidget(label(a.text, 13, QFont::Medium));
     ql->addWidget(tile, 1);
-    connect(tile, &ClickableFrame::clicked, this,
-            [this, a] { showPage(a.page); });
+    connect(tile, &ClickableFrame::clicked, this, [this, a] {
+      if (a.action == 0) {
+        showScanPair(false);
+      } else if (a.action == 1) {
+        showPage(2);
+        pickAndSendFiles(false);
+      } else if (a.action == 2) {
+        // 同步剪贴板:选一台在线已配对设备真同步,不跳文件页冒充。
+        QStringList names;
+        QVector<Device> online;
+        for (const auto &d : devices_)
+          if (d.online) { online.push_back(d); names.push_back(d.name); }
+        if (online.isEmpty()) {
+          hint(QStringLiteral("没有在线已配对设备,剪贴板无处同步"));
+          return;
+        }
+        bool ok = false;
+        const QString picked = QInputDialog::getItem(
+            this, QStringLiteral("同步剪贴板"),
+            QStringLiteral("把本机剪贴板文本同步到:"), names, 0, false, &ok);
+        if (ok)
+          syncClipboardToPeer(online[names.indexOf(picked)]);
+      } else {
+        showPage(4);
+      }
+    });
   }
   lay->addWidget(quick);
 
@@ -1172,8 +1309,16 @@ QWidget *MainWindow::buildDevices() {
   auto *page = new QWidget;
   auto *lay = hbox(page, 0, 0);
   QVBoxLayout *list = nullptr;
-  lay->addWidget(middlePanel(QStringLiteral("设备"),
-                             QStringLiteral("搜索设备"), &list));
+  lay->addWidget(middlePanel(
+      QStringLiteral("设备"), QStringLiteral("搜索设备"), &list,
+      [this](const QString &text) {
+        for (int i = 0; i < deviceRows_.size() && i < devices_.size(); ++i) {
+          const Device &d = devices_[i];
+          const QString hay = d.name + d.platform + d.model + d.address;
+          deviceRows_[i]->setVisible(
+              text.isEmpty() || hay.contains(text, Qt::CaseInsensitive));
+        }
+      }));
   deviceRows_.clear();
   if (devices_.isEmpty()) {
     list->insertWidget(list->count() - 1,
@@ -1223,18 +1368,27 @@ QWidget *MainWindow::buildDevices() {
     list->insertWidget(list->count() - 1, row);
   }
   auto *add = ghostBtn(QStringLiteral("＋ 配对新设备"));
-  connect(add, &QPushButton::clicked, this, [this] {
-    if (realMode()) {
-      QString err;
-      engine_->call(QStringLiteral("engine.rescanDiscovery"), {}, &err);
-      hint(QStringLiteral("正在重新发现局域网设备…"));
-      refreshAll();
-      showPage(1);
-    } else {
-      hint(QStringLiteral("配对:扫码、局域网发现或粘贴邀请码"));
-    }
-  });
+  connect(add, &QPushButton::clicked, this,
+          [this] { showScanPair(false); });
   list->insertWidget(list->count() - 1, add);
+  auto *myCode = ghostBtn(QStringLiteral("我的二维码"));
+  connect(myCode, &QPushButton::clicked, this,
+          [this] { showScanPair(true); });
+  list->insertWidget(list->count() - 1, myCode);
+  auto *rescan = ghostBtn(QStringLiteral("重新发现局域网设备"));
+  connect(rescan, &QPushButton::clicked, this, [this] {
+    if (!realMode()) {
+      hint(QStringLiteral("内核未连接,无法发现设备"));
+      return;
+    }
+    QString err;
+    engine_->call(QStringLiteral("engine.rescanDiscovery"), {}, &err);
+    hint(err.isEmpty() ? QStringLiteral("正在重新发现局域网设备…")
+                       : QStringLiteral("重新发现失败:%1").arg(err));
+    refreshAll();
+    showPage(1);
+  });
+  list->insertWidget(list->count() - 1, rescan);
 
   auto *detailHost = new QWidget;
   deviceDetail_ = vbox(detailHost, 26, 14);
@@ -1307,7 +1461,7 @@ void MainWindow::refreshDeviceDetail() {
   const A actions[] = {
       {Icon::Message, QStringLiteral("发消息"), QStringLiteral("端到端加密"), 2},
       {Icon::Upload, QStringLiteral("传文件"), QStringLiteral("直连优先"), 3},
-      {Icon::Clipboard, QStringLiteral("剪贴板"), QStringLiteral("同步到这台设备"), 3},
+      {Icon::Clipboard, QStringLiteral("剪贴板"), QStringLiteral("同步到这台设备"), 6},
       {Icon::Assist, QStringLiteral("远程协助"), QStringLiteral("申请查看/控制"), 4},
       {Icon::Phone, QStringLiteral("通话"), QStringLiteral("语音 · 视频"), -1},
       {Icon::Link, QStringLiteral("连接详情"), QStringLiteral("链路与安全码"), -2},
@@ -1325,12 +1479,36 @@ void MainWindow::refreshDeviceDetail() {
     tl->addLayout(tt, 1);
     grid->addWidget(tile, i / 3, i % 3);
     const int page = actions[i].page;
-    const QString text = actions[i].text;
-    connect(tile, &ClickableFrame::clicked, this, [this, page, text] {
-      if (page >= 0)
+    const Device dev = d;
+    connect(tile, &ClickableFrame::clicked, this, [this, page, dev] {
+      if (page == 2) {
+        if (!openConversationForPeer(dev.deviceId))
+          hint(QStringLiteral("还没有与 %1 的会话(演示数据无会话映射)")
+                   .arg(dev.name));
+      } else if (page == 3) {
+        if (openConversationForPeer(dev.deviceId))
+          pickAndSendFiles(false);
+        else
+          hint(QStringLiteral("还没有与 %1 的会话,无法发文件").arg(dev.name));
+      } else if (page == 6) {
+        syncClipboardToPeer(dev);
+      } else if (page == 4) {
+        assistTargetId_ = dev.deviceId;
+        showPage(4);
+        refreshAll();
+        showPage(4);
+      } else if (page == -1) {
+        showCallDialog(dev.deviceId, dev.name);
+      } else if (page == -2) {
+        QMessageBox::information(
+            this, QStringLiteral("连接详情"),
+            QStringLiteral("%1\n链路:%2\n地址:%3\n最近在线:%4\n"
+                           "安全码:%5\n证书指纹:%6\n配对时间:%7")
+                .arg(dev.name, dev.link, dev.address, dev.lastSeen,
+                     dev.safetyCode, dev.fingerprint, dev.pairedAt));
+      } else {
         showPage(page);
-      else
-        hint(text + QStringLiteral(":见下方连接详情 / 通话接入中"));
+      }
     });
   }
   deviceDetail_->addLayout(grid);
@@ -1376,7 +1554,7 @@ void MainWindow::refreshDeviceDetail() {
     sl->addWidget(muted(QStringLiteral("对方未共享电量与存储")));
   sl->addWidget(kvRow(QStringLiteral("加密"), QStringLiteral("端到端 · 证书锁定")));
   sl->addWidget(kvRow(QStringLiteral("配对时间"),
-                      d.pairedAt.isEmpty() ? QStringLiteral("2026-11-02")
+                      d.pairedAt.isEmpty() ? QStringLiteral("—")
                                            : d.pairedAt));
   auto *unpair = ghostBtn(QStringLiteral("解除配对"));
   unpair->setStyleSheet(QStringLiteral("color:#b34a42;"));
@@ -1412,8 +1590,17 @@ QWidget *MainWindow::buildMessages() {
   auto *page = new QWidget;
   auto *lay = hbox(page, 0, 0);
   QVBoxLayout *list = nullptr;
-  lay->addWidget(middlePanel(QStringLiteral("消息"),
-                             QStringLiteral("搜索会话"), &list));
+  lay->addWidget(middlePanel(
+      QStringLiteral("消息"), QStringLiteral("搜索会话 / 消息内容"), &list,
+      [this](const QString &text) {
+        for (int i = 0; i < convRows_.size() && i < conversations_.size();
+             ++i) {
+          const Conversation &c = conversations_[i];
+          convRows_[i]->setVisible(
+              text.isEmpty() ||
+              (c.name + c.preview).contains(text, Qt::CaseInsensitive));
+        }
+      }));
   convRows_.clear();
   if (conversations_.isEmpty()) {
     list->insertWidget(list->count() - 1,
@@ -1434,6 +1621,81 @@ QWidget *MainWindow::buildMessages() {
       refreshChat();
     });
   }
+  auto *searchContent = ghostBtn(QStringLiteral("搜索消息内容"));
+  connect(searchContent, &QPushButton::clicked, this, [this] {
+    if (!realMode()) {
+      hint(QStringLiteral("内核未连接,无法搜索消息"));
+      return;
+    }
+    bool ok = false;
+    const QString keyword = QInputDialog::getText(
+        this, QStringLiteral("搜索消息"), QStringLiteral("关键词:"),
+        QLineEdit::Normal, QString(), &ok);
+    if (!ok || keyword.trimmed().isEmpty())
+      return;
+    QString err;
+    const QJsonObject out = engine_->call(
+        QStringLiteral("store.searchMessages"),
+        QJsonObject{{"query", keyword.trimmed()}, {"limit", 50}}, &err);
+    if (!err.isEmpty()) {
+      QMessageBox::warning(this, QStringLiteral("搜索消息"),
+                           QStringLiteral("搜索失败:%1").arg(err));
+      return;
+    }
+    QStringList lines;
+    for (const QJsonValue &v : out.value("result").toArray()) {
+      const QJsonObject m = v.toObject();
+      lines.push_back(QStringLiteral("%1:%2")
+                          .arg(peerName(m.value("senderId").toString()),
+                               m.value("text").toString().left(80)));
+    }
+    QMessageBox::information(
+        this, QStringLiteral("搜索结果"),
+        lines.isEmpty() ? QStringLiteral("没有匹配的消息")
+                        : lines.join(QLatin1Char('\n')));
+  });
+  list->insertWidget(list->count() - 1, searchContent);
+  auto *createGroup = ghostBtn(QStringLiteral("＋ 建群"));
+  connect(createGroup, &QPushButton::clicked, this, [this] {
+    if (!realMode()) {
+      hint(QStringLiteral("内核未连接,无法建群"));
+      return;
+    }
+    if (devices_.isEmpty()) {
+      hint(QStringLiteral("先配对设备,再建群"));
+      return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, QStringLiteral("建群"), QStringLiteral("群名:"),
+        QLineEdit::Normal, QString(), &ok);
+    if (!ok || name.trimmed().isEmpty())
+      return;
+    QStringList names;
+    for (const auto &d : devices_)
+      names.push_back(d.name);
+    const QString picked = QInputDialog::getItem(
+        this, QStringLiteral("建群"),
+        QStringLiteral("先选一位成员(之后可在群管理里继续加人以外的操作):"),
+        names, 0, false, &ok);
+    if (!ok)
+      return;
+    const Device member = devices_[names.indexOf(picked)];
+    QString err;
+    engine_->call(QStringLiteral("engine.createGroup"),
+                  QJsonObject{{"name", name.trimmed()},
+                              {"memberDeviceIds", QJsonArray{member.deviceId}}},
+                  &err);
+    if (!err.isEmpty()) {
+      QMessageBox::warning(this, QStringLiteral("建群"),
+                           QStringLiteral("建群失败:%1").arg(err));
+      return;
+    }
+    refreshAll();
+    showPage(2);
+    hint(QStringLiteral("群「%1」已创建").arg(name.trimmed()));
+  });
+  list->insertWidget(list->count() - 1, createGroup);
   list->insertWidget(list->count() - 1,
                      muted(QStringLiteral("群聊是小圈子私聊,不做频道"), 11));
 
@@ -1456,10 +1718,24 @@ QWidget *MainWindow::buildMessages() {
     b->setToolTip(icon == Icon::Phone ? QStringLiteral("语音通话")
                                       : QStringLiteral("远程协助"));
     connect(b, &QPushButton::clicked, this, [this, icon] {
-      if (icon == Icon::Assist)
-        showPage(4); // 协助页:发起/接受远控
-      else
-        hint(QStringLiteral("语音通话:媒体(WebRTC)未接桌面壳"));
+      if (selConversation_ < 0 ||
+          selConversation_ >= conversations_.size()) {
+        hint(QStringLiteral("先选一个会话"));
+        return;
+      }
+      const Conversation conv = conversations_[selConversation_];
+      if (conv.group) {
+        hint(QStringLiteral("群聊暂不支持通话/协助,请选私聊会话"));
+        return;
+      }
+      if (icon == Icon::Assist) {
+        assistTargetId_ = conv.peerId;
+        showPage(4);
+        refreshAll();
+        showPage(4);
+      } else {
+        showCallDialog(conv.peerId, conv.name);
+      }
     });
     hl->addWidget(b);
   }
@@ -1487,7 +1763,8 @@ QWidget *MainWindow::buildMessages() {
       b->setEnabled(demoMode_ || canSend);
     connect(b, &QPushButton::clicked, this, [this, icon] {
       if (icon == Icon::Mic) {
-        hint(QStringLiteral("语音消息:录音未接桌面壳"));
+        hint(QStringLiteral("语音消息未接入:桌面壳暂无录音管线,"
+                            "可先发音频文件"));
         return;
       }
       pickAndSendFiles(icon == Icon::Image);
@@ -1734,6 +2011,82 @@ void MainWindow::refreshChat() {
   chatLayout_->addWidget(
       muted(QStringLiteral("消息端到端加密,只有你们能看"), 11), 0,
       Qt::AlignCenter);
+  if (conv.group && realMode()) {
+    auto *bar = new QWidget;
+    auto *bl = hbox(bar, 0, 8);
+    bl->addStretch();
+    const Conversation group = conv;
+    auto *rename = ghostBtn(QStringLiteral("群改名"));
+    connect(rename, &QPushButton::clicked, this, [this, group] {
+      bool ok = false;
+      const QString name = QInputDialog::getText(
+          this, QStringLiteral("群改名"), QStringLiteral("新群名:"),
+          QLineEdit::Normal, group.name, &ok);
+      if (!ok || name.trimmed().isEmpty())
+        return;
+      QString err;
+      engine_->call(QStringLiteral("engine.renameGroup"),
+                    QJsonObject{{"groupId", group.groupId},
+                                {"name", name.trimmed()}},
+                    &err);
+      if (!err.isEmpty())
+        QMessageBox::warning(this, QStringLiteral("群改名"),
+                             QStringLiteral("改名失败:%1").arg(err));
+      refreshAll();
+      showPage(2);
+    });
+    auto *clip = ghostBtn(QStringLiteral("同步剪贴板到群"));
+    connect(clip, &QPushButton::clicked, this, [this, group] {
+      const QString text = QApplication::clipboard()->text();
+      if (text.isEmpty()) {
+        hint(QStringLiteral("本机剪贴板没有文本,未同步"));
+        return;
+      }
+      QString err;
+      engine_->call(QStringLiteral("sync.sendGroupClipboard"),
+                    QJsonObject{{"groupId", group.groupId}, {"text", text}},
+                    &err);
+      hint(err.isEmpty() ? QStringLiteral("剪贴板已同步到群成员")
+                         : QStringLiteral("同步失败:%1").arg(err));
+    });
+    auto *leave = ghostBtn(QStringLiteral("退群"));
+    connect(leave, &QPushButton::clicked, this, [this, group] {
+      if (QMessageBox::question(this, QStringLiteral("退群"),
+                                QStringLiteral("退出群「%1」?").arg(group.name)) !=
+          QMessageBox::Yes)
+        return;
+      QString err;
+      engine_->call(QStringLiteral("engine.leaveGroup"),
+                    QJsonObject{{"groupId", group.groupId}}, &err);
+      if (!err.isEmpty())
+        QMessageBox::warning(this, QStringLiteral("退群"),
+                             QStringLiteral("退群失败:%1").arg(err));
+      refreshAll();
+      showPage(2);
+    });
+    auto *dissolve = ghostBtn(QStringLiteral("解散群"));
+    connect(dissolve, &QPushButton::clicked, this, [this, group] {
+      if (QMessageBox::question(
+              this, QStringLiteral("解散群"),
+              QStringLiteral("解散群「%1」?所有成员都会收到解散通知。")
+                  .arg(group.name)) != QMessageBox::Yes)
+        return;
+      QString err;
+      engine_->call(QStringLiteral("engine.dissolveGroup"),
+                    QJsonObject{{"groupId", group.groupId}}, &err);
+      if (!err.isEmpty())
+        QMessageBox::warning(this, QStringLiteral("解散群"),
+                             QStringLiteral("解散失败:%1").arg(err));
+      refreshAll();
+      showPage(2);
+    });
+    bl->addWidget(rename);
+    bl->addWidget(clip);
+    bl->addWidget(leave);
+    bl->addWidget(dissolve);
+    bl->addStretch();
+    chatLayout_->addWidget(bar);
+  }
 
   QVector<ChatMsg> msgs;
   if (demoMode_) {
@@ -1754,7 +2107,13 @@ void MainWindow::refreshChat() {
       ChatMsg cm;
       const QString sender = m.value("senderId").toString();
       cm.mine = (sender == myId_);
+      cm.msgId = m.value("id").toString();
+      cm.senderId = sender;
+      cm.sendState = m.value("sendState").toVariant().toLongLong();
+      cm.fileId = m.value("fileId").toString();
+      cm.filePath = m.value("filePath").toString();
       const qint64 kind = m.value("kind").toVariant().toLongLong();
+      cm.kind = kind;
       cm.system = (kind == 5);
       cm.text = m.value("text").toString();
       cm.time = formatTimeMs(m.value("createdAtMs").toVariant().toLongLong());
@@ -1842,6 +2201,93 @@ void MainWindow::refreshChat() {
       bubble = b;
     }
     rl->addWidget(bubble);
+    if (realMode() && !m.msgId.isEmpty()) {
+      bubble->setContextMenuPolicy(Qt::CustomContextMenu);
+      const ChatMsg msg = m;
+      const Conversation conversation = conv;
+      connect(bubble, &QWidget::customContextMenuRequested, this,
+              [this, bubble, msg, conversation](const QPoint &pos) {
+                QMenu menu;
+                if (!msg.text.isEmpty())
+                  menu.addAction(QStringLiteral("复制文本"), this, [msg] {
+                    QApplication::clipboard()->setText(msg.text);
+                  });
+                for (const QString &emoji :
+                     {QStringLiteral("👍"), QStringLiteral("❤️"),
+                      QStringLiteral("😂"), QStringLiteral("🎉")})
+                  menu.addAction(QStringLiteral("回应 %1").arg(emoji), this,
+                                 [this, msg, conversation, emoji] {
+                    QString err;
+                    engine_->call(
+                        QStringLiteral("sync.setReaction"),
+                        QJsonObject{{"convKey", conversation.convId},
+                                    {"msgId", msg.msgId},
+                                    {"emoji", emoji}},
+                        &err);
+                    hint(err.isEmpty() ? QStringLiteral("已回应 %1").arg(emoji)
+                                       : QStringLiteral("回应失败:%1").arg(err));
+                  });
+                if (msg.mine && msg.kind == 0)
+                  menu.addAction(QStringLiteral("编辑"), this,
+                                 [this, msg] {
+                    bool ok = false;
+                    const QString text = QInputDialog::getText(
+                        this, QStringLiteral("编辑消息"),
+                        QStringLiteral("新内容:"), QLineEdit::Normal,
+                        msg.text, &ok);
+                    if (!ok || text.trimmed().isEmpty())
+                      return;
+                    QString err;
+                    engine_->call(QStringLiteral("sync.editMessage"),
+                                  QJsonObject{{"msgId", msg.msgId},
+                                              {"text", text.trimmed()}},
+                                  &err);
+                    if (!err.isEmpty())
+                      QMessageBox::warning(
+                          this, QStringLiteral("编辑消息"),
+                          QStringLiteral("编辑失败:%1").arg(err));
+                    refreshAll();
+                    showPage(2);
+                  });
+                if (msg.mine && msg.sendState == 2)
+                  menu.addAction(QStringLiteral("重新发送"), this,
+                                 [this, msg] {
+                    QString err;
+                    engine_->call(QStringLiteral("sync.resendMessage"),
+                                  QJsonObject{{"msgId", msg.msgId}}, &err);
+                    hint(err.isEmpty() ? QStringLiteral("已重新发送")
+                                       : QStringLiteral("重发失败:%1").arg(err));
+                    refreshAll();
+                    showPage(2);
+                  });
+                menu.addAction(QStringLiteral("删除"), this,
+                               [this, msg, conversation] {
+                  if (QMessageBox::question(
+                          this, QStringLiteral("删除消息"),
+                          QStringLiteral("删除这条消息?")) != QMessageBox::Yes)
+                    return;
+                  QString err;
+                  if (conversation.group)
+                    engine_->call(
+                        QStringLiteral("sync.deleteGroupMessages"),
+                        QJsonObject{{"groupId", conversation.groupId},
+                                    {"msgIds", QJsonArray{msg.msgId}}},
+                        &err);
+                  else
+                    engine_->call(
+                        QStringLiteral("sync.deleteMessages"),
+                        QJsonObject{{"peerId", conversation.peerId},
+                                    {"msgIds", QJsonArray{msg.msgId}}},
+                        &err);
+                  if (!err.isEmpty())
+                    QMessageBox::warning(this, QStringLiteral("删除消息"),
+                                         QStringLiteral("删除失败:%1").arg(err));
+                  refreshAll();
+                  showPage(2);
+                });
+                menu.exec(bubble->mapToGlobal(pos));
+              });
+    }
     if (!m.mine)
       rl->addStretch();
     chatLayout_->addWidget(row);
@@ -1863,8 +2309,17 @@ QWidget *MainWindow::buildFiles() {
   auto *page = new QWidget;
   auto *lay = hbox(page, 0, 0);
   QVBoxLayout *list = nullptr;
-  lay->addWidget(middlePanel(QStringLiteral("文件"),
-                             QStringLiteral("搜索传输任务"), &list));
+  lay->addWidget(middlePanel(
+      QStringLiteral("文件"), QStringLiteral("搜索传输任务"), &list,
+      [this](const QString &text) {
+        for (int i = 0; i < fileRows_.size() && i < transfers_.size(); ++i) {
+          const Transfer &t = transfers_[i];
+          fileRows_[i]->setVisible(
+              text.isEmpty() ||
+              (t.fileName + t.peer + t.state)
+                  .contains(text, Qt::CaseInsensitive));
+        }
+      }));
   fileRows_.clear();
   if (transfers_.isEmpty()) {
     list->insertWidget(list->count() - 1,
@@ -1952,18 +2407,55 @@ void MainWindow::refreshFileDetail() {
                 [this, op] { hint(op + QStringLiteral("(演示)")); });
         ol->addWidget(b);
       }
-    } else if (!t.filePath.isEmpty()) {
-      auto *open = ghostBtn(QStringLiteral("打开所在文件夹"));
-      const QString path = t.filePath;
-      connect(open, &QPushButton::clicked, this, [this, path] {
-        const QString dir = QFileInfo(path).absolutePath();
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(dir)))
-          hint(QStringLiteral("无法打开文件夹:%1").arg(dir));
-      });
-      ol->addWidget(open);
-      ol->addWidget(muted(path, 11));
     } else {
-      ol->addWidget(muted(QStringLiteral("文件本体不在本机(未下载或已清理)"), 12));
+      const Transfer transfer = t;
+      if (!t.filePath.isEmpty() && QFileInfo::exists(t.filePath)) {
+        auto *openFile = ghostBtn(QStringLiteral("打开文件"));
+        connect(openFile, &QPushButton::clicked, this, [this, transfer] {
+          if (!QDesktopServices::openUrl(
+                  QUrl::fromLocalFile(transfer.filePath)))
+            hint(QStringLiteral("无法打开文件:%1(无关联程序?)")
+                     .arg(transfer.filePath));
+        });
+        ol->addWidget(openFile);
+        auto *open = ghostBtn(QStringLiteral("打开所在文件夹"));
+        connect(open, &QPushButton::clicked, this, [this, transfer] {
+          const QString dir = QFileInfo(transfer.filePath).absolutePath();
+          if (!QDesktopServices::openUrl(QUrl::fromLocalFile(dir)))
+            hint(QStringLiteral("无法打开文件夹:%1").arg(dir));
+        });
+        ol->addWidget(open);
+        ol->addWidget(muted(t.filePath, 11));
+      } else if (t.received && !t.done && !t.msgId.isEmpty()) {
+        auto *receive = primaryBtn(QStringLiteral("接收文件"));
+        connect(receive, &QPushButton::clicked, this, [this, transfer] {
+          QString err;
+          engine_->call(QStringLiteral("transfer.receiveFile"),
+                        QJsonObject{{"peerId", transfer.peerId},
+                                    {"msgId", transfer.msgId}},
+                        &err);
+          hint(err.isEmpty() ? QStringLiteral("已开始接收 %1").arg(transfer.fileName)
+                             : QStringLiteral("接收失败:%1").arg(err));
+          refreshAll();
+          showPage(3);
+        });
+        ol->addWidget(receive);
+        if (!t.fileId.isEmpty()) {
+          auto *cancel = ghostBtn(QStringLiteral("取消接收"));
+          connect(cancel, &QPushButton::clicked, this, [this, transfer] {
+            QString err;
+            engine_->call(QStringLiteral("transfer.cancelReceive"),
+                          QJsonObject{{"fileId", transfer.fileId}}, &err);
+            hint(err.isEmpty() ? QStringLiteral("已取消接收")
+                               : QStringLiteral("取消失败:%1").arg(err));
+            refreshAll();
+            showPage(3);
+          });
+          ol->addWidget(cancel);
+        }
+      } else {
+        ol->addWidget(muted(QStringLiteral("文件本体不在本机(未下载或已清理)"), 12));
+      }
     }
     ol->addStretch();
     hl->addWidget(ops);
@@ -2025,8 +2517,40 @@ void MainWindow::refreshFileDetail() {
                       .arg(formatSize(fileStatsBytes_))));
   auto *clean = ghostBtn(QStringLiteral("清理已收文件"));
   connect(clean, &QPushButton::clicked, this, [this] {
-    hint(demoMode_ ? QStringLiteral("清理已收文件(演示)")
-                   : QStringLiteral("清理需二次确认,下一批接入"));
+    if (demoMode_) {
+      hint(QStringLiteral("清理已收文件(演示模式不删真文件)"));
+      return;
+    }
+    QStringList paths;
+    for (const auto &t : transfers_)
+      if (t.received && t.done && !t.filePath.isEmpty() &&
+          QFileInfo::exists(t.filePath))
+        paths.push_back(t.filePath);
+    if (paths.isEmpty()) {
+      hint(QStringLiteral("没有可清理的已收文件"));
+      return;
+    }
+    if (QMessageBox::question(
+            this, QStringLiteral("清理已收文件"),
+            QStringLiteral("删除本机 %1 个已收文件本体?消息记录保留,"
+                           "之后可重新向对方拉取。")
+                .arg(paths.size())) != QMessageBox::Yes)
+      return;
+    int removed = 0;
+    QStringList failures;
+    for (const QString &path : paths) {
+      if (QFile::remove(path))
+        ++removed;
+      else
+        failures.push_back(path);
+    }
+    hint(failures.isEmpty()
+             ? QStringLiteral("已清理 %1 个已收文件").arg(removed)
+             : QStringLiteral("已清理 %1 个,%2 个删除失败(被占用?)")
+                   .arg(removed)
+                   .arg(failures.size()));
+    refreshAll();
+    showPage(3);
   });
   rl->addWidget(clean, 0, Qt::AlignLeft);
   colL->addWidget(received, 1);
@@ -2051,8 +2575,11 @@ void MainWindow::refreshFileDetail() {
       ct->addWidget(muted(c.meta, 11));
       rowL->addLayout(ct, 1);
       auto *copy = ghostBtn(QStringLiteral("复制"));
-      connect(copy, &QPushButton::clicked, this,
-              [this] { hint(QStringLiteral("已复制到本机剪贴板(演示)")); });
+      const QString clipText = c.name;
+      connect(copy, &QPushButton::clicked, this, [this, clipText] {
+        QApplication::clipboard()->setText(clipText);
+        hint(QStringLiteral("已复制到本机剪贴板(演示数据)"));
+      });
       rowL->addWidget(copy);
       cl->addWidget(row);
     }
@@ -2105,8 +2632,22 @@ QWidget *MainWindow::buildAssist() {
                         recs[i].sub, recs[i].time, recs[i].badge);
     list->insertWidget(list->count() - 1, row);
     rows.push_back(row);
+    // 行点击真定位:待确认请求行滚到顶部卡;设备行预选为协助目标。
+    const int deviceIndex =
+        demoMode_ ? -1 : i - int(pendingPairings_.size());
     connect(row, &ClickableFrame::clicked, this,
-            [this, rows, i]() mutable { setSelectedRows(rows, i); });
+            [this, rows, i, deviceIndex]() mutable {
+              setSelectedRows(rows, i);
+              if (deviceIndex >= 0 && deviceIndex < devices_.size()) {
+                assistTargetId_ = devices_[deviceIndex].deviceId;
+                hint(QStringLiteral("已选 %1 为协助目标,在右侧点申请")
+                         .arg(devices_[deviceIndex].name));
+                refreshAll();
+                showPage(4);
+              } else {
+                hint(QStringLiteral("待确认请求在右侧顶部处理"));
+              }
+            });
   }
   if (!rows.isEmpty())
     setSelectedRows(rows, 0);
@@ -2204,7 +2745,9 @@ QWidget *MainWindow::buildAssist() {
   for (const Device &d : devices_) {
     if (demoMode_ && !d.online)
       continue;
-    auto *b = ghostBtn(d.name);
+    auto *b = (d.deviceId == assistTargetId_ && !assistTargetId_.isEmpty())
+                  ? primaryBtn(d.name)
+                  : ghostBtn(d.name);
     b->setEnabled(demoMode_ || remoteState_ == RemoteState::Idle);
     connect(b, &QPushButton::clicked, this, [this, d] {
       if (demoMode_) {
@@ -2298,21 +2841,255 @@ QWidget *MainWindow::buildAssist() {
   canvasLay->addStretch();
   auto *canvasNote = muted(
       remoteState_ == RemoteState::Active
-          ? QStringLiteral("画面未接:媒体(WebRTC/帧管线)尚未接入,"
-                           "不显示假画面。\n"
+          ? QStringLiteral("正在拉取对方画面(remote.frameLatest)…\n"
                            "在此区域点击/按键,键鼠事件经 remote.sendInput 发出。")
-          : QStringLiteral("画面未接:媒体(WebRTC/帧管线)尚未接入,"
-                           "不显示假画面。\n"
+          : QStringLiteral("协助建立后在此显示对方画面,不显示假画面。\n"
                            "信令已通:申请经中转加密通道发出,结果见下方日志。"),
       12);
+  canvasNote->setObjectName(QStringLiteral("remoteFrameNote"));
   canvasNote->setAlignment(Qt::AlignCenter);
   canvasNote->setWordWrap(true);
   canvasNote->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
   canvasLay->addWidget(canvasNote);
   canvasLay->addStretch();
+  remoteCanvas_->setMouseTracking(true);
   remoteCanvas_->installEventFilter(this);
   ssl->addWidget(remoteCanvas_);
   dl->addWidget(session);
+  if (remoteState_ == RemoteState::Active && realMode()) {
+    // 约定 remote.frameLatest{peerId}->{frame{width,height,format,
+    // dataBase64,atMs}|null};内核未提供时把报错原文显示在画布上。
+    auto *frameTimer = new QTimer(remoteCanvas_);
+    auto *noteLabel = canvasNote;
+    const QString peerId = remotePeerId_;
+    connect(frameTimer, &QTimer::timeout, this,
+            [this, noteLabel, peerId] {
+              QString err;
+              const QJsonObject out = engine_->call(
+                  QStringLiteral("remote.frameLatest"),
+                  QJsonObject{{"peerId", peerId}}, &err);
+              if (!err.isEmpty()) {
+                noteLabel->setText(
+                    QStringLiteral("画面暂不可用:%1\n键鼠事件仍可发出。")
+                        .arg(err));
+                return;
+              }
+              const QJsonObject frame =
+                  out.value(QStringLiteral("frame")).toObject();
+              if (frame.isEmpty()) {
+                noteLabel->setText(QStringLiteral("等待对方第一帧画面…"));
+                return;
+              }
+              const QByteArray bytes = QByteArray::fromBase64(
+                  frame.value("dataBase64").toString().toLatin1());
+              QPixmap pixmap;
+              const QString format = frame.value("format").toString();
+              const int fw = frame.value("width").toInt();
+              const int fh = frame.value("height").toInt();
+              if (format == QStringLiteral("raw") && fw > 0 && fh > 0 &&
+                  bytes.size() >= fw * fh * 4) {
+                // 内核原始帧为 BGRA。
+                const QImage image(
+                    reinterpret_cast<const uchar *>(bytes.constData()), fw,
+                    fh, fw * 4, QImage::Format_ARGB32);
+                pixmap = QPixmap::fromImage(image.copy());
+              } else if (!pixmap.loadFromData(bytes)) {
+                noteLabel->setText(
+                    QStringLiteral("收到帧但解码失败(format=%1,%2 字节)")
+                        .arg(frame.value("format").toString())
+                        .arg(bytes.size()));
+                return;
+              }
+              noteLabel->setPixmap(pixmap.scaled(
+                  640, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            });
+    frameTimer->start(500);
+  }
+
+
+  // 公网临时协助(remote.public* 真 facade):ID + 一次性验证码,
+  // 对方无需配对即可申请;默认关,开启需中转已配置。
+  auto *pub = card();
+  auto *pbl = vbox(pub, 20, 9);
+  pbl->setContentsMargins(20, 14, 20, 14);
+  pbl->addWidget(sectionTitle(QStringLiteral("公网临时协助")));
+  pbl->addWidget(muted(
+      QStringLiteral("把协助 ID 和一次性验证码告诉对方,对方即可申请查看/"
+                     "操作本机(每次都要你确认)。验证码用后即失效。"),
+      12));
+  const QString publicId = publicRemote_.value("publicId").toString();
+  const QString hostState =
+      publicRemote_.value("hostState").toString(QStringLiteral("idle"));
+  if (demoMode_) {
+    pbl->addWidget(muted(QStringLiteral("演示模式不开启公网协助"), 12));
+  } else if (publicId.isEmpty()) {
+    auto *enable = primaryBtn(QStringLiteral("开启临时协助"));
+    enable->setEnabled(realMode());
+    connect(enable, &QPushButton::clicked, this, [this] {
+      QString err;
+      const QJsonObject out = engine_->call(
+          QStringLiteral("remote.publicEnable"),
+          QJsonObject{{"requireClickConfirm", true},
+                      {"permissions",
+                       QJsonObject{{"view", true},
+                                   {"input", permInput_},
+                                   {"clipboard", permClipboard_},
+                                   {"file", permFile_}}}},
+          &err);
+      if (!err.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("公网临时协助"),
+                             QStringLiteral("开启失败:%1").arg(err));
+        return;
+      }
+      publicCode_ = out.value("code").toString();
+      refreshAll();
+      showPage(4);
+      hint(QStringLiteral("临时协助已开启,把 ID 与验证码告诉对方"));
+    });
+    pbl->addWidget(enable, 0, Qt::AlignLeft);
+    if (!realMode())
+      pbl->addWidget(muted(QStringLiteral("内核未连接,无法开启"), 11));
+  } else {
+    pbl->addWidget(kvRow(QStringLiteral("协助 ID"), publicId));
+    pbl->addWidget(kvRow(
+        QStringLiteral("中转别名"),
+        publicRemote_.value("aliasConnected").toBool()
+            ? QStringLiteral("已连接")
+            : QStringLiteral("未连接(检查中转配置)")));
+    if (!publicCode_.isEmpty())
+      pbl->addWidget(kvRow(QStringLiteral("一次性验证码"), publicCode_));
+    else if (publicRemote_.value("codeIssued").toBool())
+      pbl->addWidget(kvRow(QStringLiteral("一次性验证码"),
+                           QStringLiteral("已签发(点刷新验证码重新签发)")));
+    pbl->addWidget(kvRow(
+        QStringLiteral("状态"),
+        hostState == QStringLiteral("waiting")  ? QStringLiteral("等待对方申请")
+        : hostState == QStringLiteral("incoming")
+            ? QStringLiteral("有申请待你确认")
+        : hostState == QStringLiteral("active") ? QStringLiteral("协助进行中")
+                                                : QStringLiteral("已开启")));
+    auto *ops = new QWidget;
+    auto *ol = hbox(ops, 0, 9);
+    auto *refreshCode = ghostBtn(QStringLiteral("刷新验证码"));
+    connect(refreshCode, &QPushButton::clicked, this, [this] {
+      QString err;
+      const QJsonObject out =
+          engine_->call(QStringLiteral("remote.publicIssueCode"), {}, &err);
+      if (!err.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("公网临时协助"),
+                             QStringLiteral("签发验证码失败:%1").arg(err));
+        return;
+      }
+      publicCode_ = out.value("code").toString();
+      refreshAll();
+      showPage(4);
+    });
+    ol->addWidget(refreshCode);
+    if (hostState == QStringLiteral("incoming")) {
+      auto *accept = primaryBtn(QStringLiteral("接受申请"));
+      auto *reject = ghostBtn(QStringLiteral("拒绝"));
+      connect(accept, &QPushButton::clicked, this, [this] {
+        QString err;
+        engine_->call(
+            QStringLiteral("remote.publicRespond"),
+            QJsonObject{{"accept", true},
+                        {"permissions",
+                         QJsonObject{{"view", true},
+                                     {"input", permInput_},
+                                     {"clipboard", permClipboard_},
+                                     {"file", permFile_}}}},
+            &err);
+        hint(err.isEmpty() ? QStringLiteral("已接受临时协助申请")
+                           : QStringLiteral("接受失败:%1").arg(err));
+        refreshAll();
+        showPage(4);
+      });
+      connect(reject, &QPushButton::clicked, this, [this] {
+        QString err;
+        engine_->call(QStringLiteral("remote.publicRespond"),
+                      QJsonObject{{"accept", false}}, &err);
+        hint(err.isEmpty() ? QStringLiteral("已拒绝临时协助申请")
+                           : QStringLiteral("拒绝失败:%1").arg(err));
+        refreshAll();
+        showPage(4);
+      });
+      ol->addWidget(accept);
+      ol->addWidget(reject);
+    }
+    if (hostState == QStringLiteral("active")) {
+      auto *endPub = ghostBtn(QStringLiteral("结束协助"));
+      connect(endPub, &QPushButton::clicked, this, [this] {
+        QString err;
+        engine_->call(QStringLiteral("remote.publicEnd"), {}, &err);
+        hint(err.isEmpty() ? QStringLiteral("临时协助已结束")
+                           : QStringLiteral("结束失败:%1").arg(err));
+        refreshAll();
+        showPage(4);
+      });
+      ol->addWidget(endPub);
+    }
+    auto *disable = ghostBtn(QStringLiteral("关闭临时协助"));
+    connect(disable, &QPushButton::clicked, this, [this] {
+      QString err;
+      engine_->call(QStringLiteral("remote.publicDisable"), {}, &err);
+      if (!err.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("公网临时协助"),
+                             QStringLiteral("关闭失败:%1").arg(err));
+        return;
+      }
+      publicCode_.clear();
+      refreshAll();
+      showPage(4);
+      hint(QStringLiteral("临时协助已关闭"));
+    });
+    ol->addWidget(disable);
+    ol->addStretch();
+    pbl->addWidget(ops);
+  }
+  // 我申请别人的临时协助:输入对方 ID + 验证码。
+  if (!demoMode_) {
+    auto *reqRow = new QWidget;
+    auto *rql2 = hbox(reqRow, 0, 9);
+    auto *idInput = new QLineEdit;
+    idInput->setPlaceholderText(QStringLiteral("对方协助 ID"));
+    auto *codeInput = new QLineEdit;
+    codeInput->setPlaceholderText(QStringLiteral("一次性验证码"));
+    codeInput->setFixedWidth(150);
+    auto *request = ghostBtn(QStringLiteral("申请协助"));
+    request->setEnabled(realMode());
+    connect(request, &QPushButton::clicked, this,
+            [this, idInput, codeInput] {
+              const QString targetId = idInput->text().trimmed();
+              const QString code = codeInput->text().trimmed();
+              if (targetId.isEmpty() || code.isEmpty()) {
+                hint(QStringLiteral("填对方协助 ID 和验证码再申请"));
+                return;
+              }
+              QString err;
+              engine_->call(
+                  QStringLiteral("remote.publicRequest"),
+                  QJsonObject{{"deviceId", targetId},
+                              {"code", code},
+                              {"permissions",
+                               QJsonObject{{"view", true},
+                                           {"input", permInput_},
+                                           {"clipboard", permClipboard_},
+                                           {"file", permFile_}}}},
+                  &err);
+              hint(err.isEmpty()
+                       ? QStringLiteral("临时协助申请已发出,等待对方确认")
+                       : QStringLiteral("申请失败:%1").arg(err));
+              if (err.isEmpty()) {
+                refreshAll();
+                showPage(4);
+              }
+            });
+    rql2->addWidget(idInput, 1);
+    rql2->addWidget(codeInput);
+    rql2->addWidget(request);
+    pbl->addWidget(reqRow);
+  }
+  dl->addWidget(pub);
 
   // 状态日志:每次发起/授权/断开/键鼠失败都留痕,跨刷新保留。
   auto *logCard = card();
@@ -2465,6 +3242,9 @@ void MainWindow::remoteRespond(bool accept) {
 }
 
 void MainWindow::remoteEnd() {
+  QString frameErr;
+  engine_->call(QStringLiteral("remote.frameStop"),
+                QJsonObject{{"peerId", remotePeerId_}}, &frameErr);
   QString err;
   engine_->call(QStringLiteral("remote.end"),
                 QJsonObject{{"peerId", remotePeerId_}}, &err);
@@ -2515,12 +3295,33 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
       remoteCanvas_->setFocus();
       return true;
     }
-    if (event->type() == QEvent::KeyPress) {
+    if (event->type() == QEvent::MouseMove) {
+      auto *me = static_cast<QMouseEvent *>(event);
+      const qreal w = qMax(1, remoteCanvas_->width());
+      const qreal h = qMax(1, remoteCanvas_->height());
+      remoteSendInput(QJsonObject{{"kind", QStringLiteral("pointerMove")},
+                                  {"x", me->position().x() / w},
+                                  {"y", me->position().y() / h}});
+      return true;
+    }
+    if (event->type() == QEvent::Wheel) {
+      auto *we = static_cast<QWheelEvent *>(event);
+      remoteSendInput(QJsonObject{
+          {"kind", QStringLiteral("wheel")},
+          {"deltaX", we->angleDelta().x() / 120.0},
+          {"deltaY", we->angleDelta().y() / 120.0}});
+      return true;
+    }
+    if (event->type() == QEvent::KeyPress ||
+        event->type() == QEvent::KeyRelease) {
       auto *ke = static_cast<QKeyEvent *>(event);
-      remoteSendInput(QJsonObject{{"kind", QStringLiteral("keyDown")},
-                                  {"key", ke->key()},
-                                  {"text", ke->text()},
-                                  {"modifiers", int(ke->modifiers())}});
+      remoteSendInput(QJsonObject{
+          {"kind", event->type() == QEvent::KeyPress
+                       ? QStringLiteral("keyDown")
+                       : QStringLiteral("keyUp")},
+          {"key", ke->key()},
+          {"text", ke->text()},
+          {"modifiers", int(ke->modifiers())}});
       return true;
     }
   }
@@ -2551,10 +3352,10 @@ bool MainWindow::applyRendezvousUrl(const QString &rawUrl, QString *error) {
     return false;
   }
   QSettings settings;
-  if (url.isEmpty())
-    settings.remove(QLatin1String(kRendezvousSettingsKey));
-  else
-    settings.setValue(QLatin1String(kRendezvousSettingsKey), url);
+  // 主动清空也要落盘空值+初始化标记,否则下次启动又被
+  // 默认中转预填填回(与移动壳同口径)。
+  settings.setValue(QLatin1String(kRendezvousSettingsKey), url);
+  settings.setValue(QStringLiteral("rendezvous/initialized"), true);
   settings.sync();
   if (settings.status() != QSettings::NoError) {
     if (error)
@@ -2624,13 +3425,21 @@ QWidget *MainWindow::buildSettings() {
     list->insertWidget(list->count() - 1, row);
     rows.push_back(row);
     connect(row, &ClickableFrame::clicked, this,
-            [this, rows, i]() mutable { setSelectedRows(rows, i); });
+            [this, rows, i]() mutable {
+              setSelectedRows(rows, i);
+              // 分类行真定位到对应卡片(身份/皮肤/通知/备份/本地API)。
+              const int cardIndex[] = {0, 2, 3, 3, 4};
+              if (settingsScroll_ && cardIndex[i] < settingsCards_.size())
+                settingsScroll_->ensureWidgetVisible(
+                    settingsCards_[cardIndex[i]], 0, 12);
+            });
   }
   setSelectedRows(rows, 0);
 
   auto *detailHost = new QWidget;
   auto *dl = vbox(detailHost, 26, 10);
   dl->setContentsMargins(28, 16, 28, 16);
+  settingsCards_.clear();
 
   // 身份(真数据:engine.info)
   auto *identity = card();
@@ -2665,6 +3474,7 @@ QWidget *MainWindow::buildSettings() {
   }
   il->addWidget(muted(QStringLiteral("身份私钥只存在本机,换机靠加密备份迁移"), 11));
   dl->addWidget(identity);
+  settingsCards_.push_back(identity);
 
   // 中转服务器(rendezvous):QSettings 持久化,保存后重启
   // transport 使其生效;连接状态来自 engine.info。
@@ -2672,9 +3482,8 @@ QWidget *MainWindow::buildSettings() {
   auto *rvl = vbox(rv, 20, 8);
   rvl->setContentsMargins(20, 14, 20, 14);
   rvl->addWidget(sectionTitle(QStringLiteral("中转服务器")));
-  const QString savedUrl =
-      QSettings().value(QLatin1String(kRendezvousSettingsKey)).toString();
   const QString activeUrl = engine_->rendezvousUrl();
+  const QString savedUrl = activeUrl;
   const bool rvConnected =
       engine_->isOpen() &&
       engine_->info().value("rendezvousConnected").toBool();
@@ -2721,6 +3530,7 @@ QWidget *MainWindow::buildSettings() {
   rvNote->setWordWrap(true);
   rvl->addWidget(rvNote);
   dl->addWidget(rv);
+  settingsCards_.push_back(rv);
 
   // 皮肤:只染背景氛围
   auto *skinCard = card();
@@ -2757,6 +3567,7 @@ QWidget *MainWindow::buildSettings() {
   }
   skl->addWidget(swatches);
   dl->addWidget(skinCard);
+  settingsCards_.push_back(skinCard);
 
   // 通知 + 备份
   auto *cols = new QWidget;
@@ -2766,12 +3577,16 @@ QWidget *MainWindow::buildSettings() {
   auto *notify = card();
   auto *nl = vbox(notify, 18, 10);
   nl->addWidget(sectionTitle(QStringLiteral("通知")));
-  struct N { QString name, sub; bool on; };
+  struct N { QString name, sub, key; bool fallback; };
   const N notifs[] = {
-      {QStringLiteral("新消息"), QStringLiteral("私聊与群聊"), true},
-      {QStringLiteral("协助申请"), QStringLiteral("有人请求查看/控制时提醒"), true},
-      {QStringLiteral("传输完成"), QStringLiteral("大文件收发完成"), false},
-      {QStringLiteral("设备上线"), QStringLiteral("我的设备上线/离线"), false},
+      {QStringLiteral("新消息"), QStringLiteral("私聊与群聊"),
+       QStringLiteral("message"), true},
+      {QStringLiteral("配对请求"), QStringLiteral("有人请求与你配对时提醒"),
+       QStringLiteral("pair"), true},
+      {QStringLiteral("协助申请"), QStringLiteral("有人请求查看/控制时提醒"),
+       QStringLiteral("remote"), true},
+      {QStringLiteral("传输完成"), QStringLiteral("大文件收发完成"),
+       QStringLiteral("transfer"), false},
   };
   for (const auto &n : notifs) {
     auto *row = new QWidget;
@@ -2781,44 +3596,217 @@ QWidget *MainWindow::buildSettings() {
     nt->addWidget(label(n.name, 13, QFont::Medium));
     nt->addWidget(muted(n.sub, 11));
     rowL->addLayout(nt, 1);
-    auto *sw = new ToggleSwitch(n.on);
+    auto *sw = new ToggleSwitch(notifEnabled(n.key, n.fallback));
     toggles_.push_back(sw);
-    connect(sw, &ToggleSwitch::toggled, this, [this](bool) {
-      hint(QStringLiteral("通知开关暂为本机界面状态,未持久化"));
+    const QString key = n.key;
+    connect(sw, &ToggleSwitch::toggled, this, [this, key](bool on) {
+      QSettings().setValue(QStringLiteral("notifications/") + key, on);
+      hint(on ? QStringLiteral("通知已开启(经系统托盘弹出)")
+              : QStringLiteral("通知已关闭"));
     });
     rowL->addWidget(sw);
     nl->addWidget(row);
   }
   colL->addWidget(notify, 1);
 
-  auto *backup = card();
-  auto *bl = vbox(backup, 18, 10);
+  auto *backupCard = card();
+  auto *bl = vbox(backupCard, 18, 10);
   bl->addWidget(sectionTitle(QStringLiteral("备份与迁移")));
+  const QString lastBackup =
+      QSettings().value(QStringLiteral("backup/lastAt")).toString();
   bl->addWidget(kvRow(QStringLiteral("上次备份"),
-                      demoMode_ ? QStringLiteral("昨天 21:47")
-                                : QStringLiteral("暂无备份记录")));
-  bl->addWidget(kvRow(QStringLiteral("备份内容"), QStringLiteral("身份 · 会话 · 已收文件")));
-  bl->addWidget(muted(QStringLiteral("备份经口令加密(LLBK),换机导入即可恢复"), 11));
+                      demoMode_ ? QStringLiteral("昨天 21:47(演示)")
+                      : lastBackup.isEmpty()
+                          ? QStringLiteral("暂无备份记录")
+                          : lastBackup));
+  bl->addWidget(kvRow(QStringLiteral("备份内容"),
+                      QStringLiteral("身份 · 会话数据库")));
+  bl->addWidget(muted(
+      QStringLiteral("备份经口令加密(LLBK),与移动版同格式,换机导入即可恢复。"
+                     "备份/恢复时连接短暂中断。"),
+      11));
   auto *ops = new QWidget;
   auto *ol = hbox(ops, 0, 9);
   auto *now = primaryBtn(QStringLiteral("立即备份"));
   auto *imp = ghostBtn(QStringLiteral("导入备份"));
   connect(now, &QPushButton::clicked, this, [this] {
-    hint(demoMode_ ? QStringLiteral("备份走 llcore_backup_encrypt(演示)")
-                   : QStringLiteral("备份导出下一批接入(口令加密 LLBK)"));
+    if (demoMode_ || !engine_->isOpen()) {
+      hint(demoMode_ ? QStringLiteral("演示模式不真备份")
+                     : QStringLiteral("内核未连接,无法备份"));
+      return;
+    }
+    bool ok = false;
+    const QString passphrase = QInputDialog::getText(
+        this, QStringLiteral("立即备份"),
+        QStringLiteral("备份口令(至少 6 位,恢复时需要):"),
+        QLineEdit::Password, QString(), &ok);
+    if (!ok)
+      return;
+    if (passphrase.size() < 6) {
+      QMessageBox::warning(this, QStringLiteral("立即备份"),
+                           QStringLiteral("口令至少 6 位"));
+      return;
+    }
+    const QString stamp =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmm"));
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("保存备份"),
+        QDir(QStandardPaths::writableLocation(
+                 QStandardPaths::DocumentsLocation))
+            .filePath(QStringLiteral("littlelaw-backup-%1.llbk").arg(stamp)),
+        QStringLiteral("LittleLaw 备份 (*.llbk)"));
+    if (path.isEmpty())
+      return;
+    // 停引擎再打包,保证 DB 文件一致;无论成败都重启。
+    const QString dataDir = engine_->dataDir();
+    engine_->close();
+    QString err;
+    const QByteArray zip = backup::packZip(dataDir, &err);
+    QByteArray packed;
+    if (!zip.isEmpty())
+      packed = engine_->backupEncrypt(passphrase, zip, &err);
+    QString reopenErr;
+    const bool reopened = engine_->reopen(&reopenErr);
+    if (packed.isEmpty()) {
+      QMessageBox::warning(
+          this, QStringLiteral("立即备份"),
+          QStringLiteral("备份失败:%1%2")
+              .arg(err, reopened ? QString()
+                                 : QStringLiteral(";引擎重启也失败:%1")
+                                       .arg(reopenErr)));
+      refreshAll();
+      showPage(5);
+      return;
+    }
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        out.write(packed) != packed.size()) {
+      QMessageBox::warning(this, QStringLiteral("立即备份"),
+                           QStringLiteral("写备份文件失败:%1")
+                               .arg(out.errorString()));
+      refreshAll();
+      showPage(5);
+      return;
+    }
+    out.close();
+    QSettings().setValue(
+        QStringLiteral("backup/lastAt"),
+        QDateTime::currentDateTime().toString(
+            QStringLiteral("yyyy-MM-dd HH:mm")));
+    refreshAll();
+    showPage(5);
+    hint(QStringLiteral("备份已保存到 %1").arg(path));
   });
   connect(imp, &QPushButton::clicked, this, [this] {
-    hint(demoMode_ ? QStringLiteral("导入备份会覆盖本机身份(演示)")
-                   : QStringLiteral("导入备份会覆盖本机身份,下一批接入"));
+    if (demoMode_ || !engine_->isOpen()) {
+      hint(demoMode_ ? QStringLiteral("演示模式不真恢复")
+                     : QStringLiteral("内核未连接,无法恢复"));
+      return;
+    }
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("导入备份"),
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
+        QStringLiteral("LittleLaw 备份 (*.llbk);;所有文件 (*)"));
+    if (path.isEmpty())
+      return;
+    QFile in(path);
+    if (!in.open(QIODevice::ReadOnly)) {
+      QMessageBox::warning(this, QStringLiteral("导入备份"),
+                           QStringLiteral("读备份文件失败:%1")
+                               .arg(in.errorString()));
+      return;
+    }
+    const QByteArray packed = in.readAll();
+    bool ok = false;
+    const QString passphrase = QInputDialog::getText(
+        this, QStringLiteral("导入备份"), QStringLiteral("备份口令:"),
+        QLineEdit::Password, QString(), &ok);
+    if (!ok)
+      return;
+    QString err;
+    const QByteArray zip = engine_->backupDecrypt(passphrase, packed, &err);
+    if (zip.isEmpty()) {
+      QMessageBox::warning(
+          this, QStringLiteral("导入备份"),
+          QStringLiteral("解密失败(口令错误或文件损坏):%1").arg(err));
+      return;
+    }
+    const auto files = backup::unpackZip(zip, &err);
+    if (files.isEmpty() || !backup::validate(files, &err)) {
+      QMessageBox::warning(this, QStringLiteral("导入备份"),
+                           QStringLiteral("备份校验失败:%1,未做任何修改")
+                               .arg(err));
+      return;
+    }
+    if (QMessageBox::question(
+            this, QStringLiteral("导入备份"),
+            QStringLiteral("恢复将覆盖本机身份与会话数据(现有文件先快照"
+                           "到回滚目录)。继续?")) != QMessageBox::Yes)
+      return;
+    const QString dataDir = engine_->dataDir();
+    engine_->close();
+    const bool applied = backup::applyRestore(dataDir, files, &err);
+    QString reopenErr;
+    const bool reopened = engine_->reopen(&reopenErr);
+    refreshAll();
+    showPage(5);
+    if (!applied) {
+      QMessageBox::warning(
+          this, QStringLiteral("导入备份"),
+          QStringLiteral("恢复失败:%1%2")
+              .arg(err, reopened ? QStringLiteral("(已回滚,引擎已重启)")
+                                 : QStringLiteral(";引擎重启失败:%1")
+                                       .arg(reopenErr)));
+      return;
+    }
+    hint(reopened ? QStringLiteral("备份已恢复,身份与会话已切换")
+                  : QStringLiteral("备份已恢复,但引擎重启失败:%1")
+                        .arg(reopenErr));
   });
   ol->addWidget(now);
   ol->addWidget(imp);
   ol->addStretch();
   bl->addWidget(ops);
-  colL->addWidget(backup, 1);
+  colL->addWidget(backupCard, 1);
 
   dl->addWidget(cols);
+  settingsCards_.push_back(cols);
+
+  // 本地 API:内核尚无 localApi.* facade,如实说明,不放假开关。
+  auto *localApi = card();
+  auto *lal = vbox(localApi, 20, 8);
+  lal->setContentsMargins(20, 14, 20, 14);
+  lal->addWidget(sectionTitle(QStringLiteral("本地 API")));
+  lal->addWidget(muted(
+      QStringLiteral("本地 API / 机器人尚未接入:内核还没有 localApi.* "
+                     "入口,此功能当前不可用。接入后将提供令牌管理与"
+                     "开关,默认关闭、仅监听本机。"),
+      12));
+  dl->addWidget(localApi);
+  settingsCards_.push_back(localApi);
+
+  // 关于
+  auto *about = card();
+  auto *abl = vbox(about, 20, 8);
+  abl->setContentsMargins(20, 14, 20, 14);
+  abl->addWidget(sectionTitle(QStringLiteral("关于")));
+  abl->addWidget(kvRow(QStringLiteral("版本"),
+                       QStringLiteral("0.1.0-native-skeleton(Qt 桌面壳)")));
+  abl->addWidget(kvRow(QStringLiteral("内核"),
+                       QStringLiteral("Rust llcore · ABI v%1")
+                           .arg(engine_->abiVersion())));
+  abl->addWidget(muted(
+      QStringLiteral("局域网优先 · 中继兜底 · 端到端加密,数据只存在你的设备上。"),
+      11));
+  dl->addWidget(about);
+
   dl->addStretch();
-  lay->addWidget(scrollWrap(detailHost), 1);
+  auto *scroll = new QScrollArea;
+  scroll->setWidgetResizable(true);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  scroll->setWidget(detailHost);
+  detailHost->setAutoFillBackground(false);
+  settingsScroll_ = scroll;
+  lay->addWidget(scroll, 1);
   return page;
 }

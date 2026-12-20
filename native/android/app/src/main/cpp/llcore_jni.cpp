@@ -65,7 +65,46 @@ struct ByteArrayRef {
     const uint8_t* ptr() const {
         return reinterpret_cast<const uint8_t*>(data);
     }
+    size_t size() const { return static_cast<size_t>(len); }
 };
+
+// 变长输出三元组通用调用(OOB/QR/备份等纯函数):缓冲不足按回写
+// 长度扩容重试;这些函数无副作用,重试不需回放约定。失败返回
+// nullptr 并写 thread_local 错误(同 engine_call 口径)。
+// 上限 256MiB:备份整包在内存加解密,超限直接报错不撑爆进程。
+template <typename Fn>
+jbyteArray CallVariable(JNIEnv* env, const char* context, Fn&& fn) {
+    constexpr size_t kMaxOut = 256u * 1024u * 1024u;
+    std::vector<uint8_t> out(8192);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        size_t out_len = 0;
+        int rc = fn(out.data(), out.size(), &out_len);
+        if (rc == LLCORE_OK) {
+            jbyteArray result = env->NewByteArray(static_cast<jsize>(out_len));
+            if (result == nullptr) {
+                SetError(LLCORE_ERR_IO, context);
+                return nullptr;
+            }
+            if (out_len > 0) {
+                env->SetByteArrayRegion(
+                    result, 0, static_cast<jsize>(out_len),
+                    reinterpret_cast<const jbyte*>(out.data()));
+            }
+            g_last_code = 0;
+            g_last_error.clear();
+            return result;
+        }
+        if (rc == LLCORE_ERR_BUFFER && out_len > out.size() &&
+            out_len <= kMaxOut) {
+            out.resize(out_len);
+            continue;
+        }
+        SetError(rc, context);
+        return nullptr;
+    }
+    SetError(LLCORE_ERR_BUFFER, context);
+    return nullptr;
+}
 
 }  // namespace
 
@@ -163,6 +202,95 @@ Java_dev_littlelaw_android_core_LlCore_nativeEngineCall(
     }
     SetError(LLCORE_ERR_BUFFER, "llcore_engine_call(扩容重试 4 次仍不足)");
     return nullptr;
+}
+
+// ---- OOB / QR / 备份纯函数(扫码配对与备份迁移;签名见 llcore.h) ----
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeOobEncode(
+    JNIEnv* env, jobject, jbyteArray api_json) {
+    ByteArrayRef in(env, api_json);
+    return CallVariable(env, "llcore_oob_encode",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_oob_encode(in.ptr(), in.size(),
+                                                     out, cap, len);
+                        });
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeOobDecode(
+    JNIEnv* env, jobject, jbyteArray encoded) {
+    ByteArrayRef in(env, encoded);
+    return CallVariable(env, "llcore_oob_decode",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_oob_decode(in.ptr(), in.size(),
+                                                     out, cap, len);
+                        });
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeQrSplit(
+    JNIEnv* env, jobject, jbyteArray payload, jint chunk_size) {
+    ByteArrayRef in(env, payload);
+    return CallVariable(env, "llcore_qr_split",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_qr_split(
+                                in.ptr(), in.size(),
+                                static_cast<uint32_t>(chunk_size < 0
+                                                          ? 0
+                                                          : chunk_size),
+                                out, cap, len);
+                        });
+}
+
+// 非分片帧返回 LLCORE_ERR_FORMAT,Kotlin 层据错误码区分
+// 「完整引导码」与真错误,不在此吞掉。
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeQrParseFrame(
+    JNIEnv* env, jobject, jbyteArray frame) {
+    ByteArrayRef in(env, frame);
+    return CallVariable(env, "llcore_qr_parse_frame",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_qr_parse_frame(in.ptr(), in.size(),
+                                                         out, cap, len);
+                        });
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeQrReassemble(
+    JNIEnv* env, jobject, jbyteArray frames_json) {
+    ByteArrayRef in(env, frames_json);
+    return CallVariable(env, "llcore_qr_reassemble",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_qr_reassemble(in.ptr(), in.size(),
+                                                        out, cap, len);
+                        });
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeBackupEncrypt(
+    JNIEnv* env, jobject, jbyteArray passphrase, jbyteArray plaintext) {
+    ByteArrayRef pass(env, passphrase);
+    ByteArrayRef plain(env, plaintext);
+    return CallVariable(env, "llcore_backup_encrypt",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_backup_encrypt(
+                                pass.ptr(), pass.size(), plain.ptr(),
+                                plain.size(), out, cap, len);
+                        });
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeBackupDecrypt(
+    JNIEnv* env, jobject, jbyteArray passphrase, jbyteArray packed) {
+    ByteArrayRef pass(env, passphrase);
+    ByteArrayRef in(env, packed);
+    return CallVariable(env, "llcore_backup_decrypt",
+                        [&](uint8_t* out, size_t cap, size_t* len) {
+                            return llcore_backup_decrypt(
+                                pass.ptr(), pass.size(), in.ptr(),
+                                in.size(), out, cap, len);
+                        });
 }
 
 }  // extern "C"

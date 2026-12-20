@@ -33,7 +33,12 @@ cmake --build native/qt/build -j
     --discovery-target 127.0.0.1:47621 --auto-accept-pair
 ```
 
-依赖:Qt 6 Widgets(qt6-base-dev)、CMake ≥ 3.16、C++17。
+依赖:Qt 6 Widgets + Network(qt6-base-dev)、CMake ≥ 3.16、C++17。
+Qt Multimedia 可选:构建时检测到才启用摄像头扫码(Windows 官方
+Qt 包自带;Linux CI 的 qt6-base-dev 不带,此时扫码走图片导入/
+粘贴引导码兜底,界面如实标注)。QR 编解码自研(src/qrcode.*,
+编码 M 级 V1-15、解码四级纠错+透视采样+RS 纠错),不引入
+zxing/zbar 系统库依赖。
 release 内核用 `-DLLCORE_LIB=/path/to/libllcore.so` 覆盖。
 
 造种子真数据验证(临时目录,勿指真实数据):
@@ -85,25 +90,33 @@ QT_QPA_PLATFORM=offscreen ./native/qt/build/littlelaw-qt \
   (真节点回送对方);申请目标为已配对设备。远控发起/接受/拒绝/
   断开/键鼠按约定形状真调用 `remote.request/respond/end/sendInput`
   (权限开关随 payload 发出),授权弹窗与状态日志齐备;`remote.*`
-  facade 已落地,信令经中转加密通道真路由(transport 模式由
-  内核 `Engine::send_signal` 直写中转 WS,outcome
-  `transportRouted=true` 表示已交中转;未配置/未连接中转时
-  排队且 `transportRouted=false` 如实标注)。画面媒体仍未接、
-  不放假画面。
+  facade 已落地,信令经中转加密通道真路由。会话建立后画布
+  500ms 拉 `remote.frameLatest` 显示对方画面(raw BGRA 直显,
+  编码帧解码失败如实报错),键鼠/滚轮事件真发出;公网临时
+  协助(`remote.public*`:开启发码/刷新验证码/接受拒绝/关闭 +
+  ID+验证码申请)已接。
 - 设置:身份真数据(`engine.info`:设备名/型号/ID/指纹/数据目录/
   保险库/ABI/已配对数)。中转服务器 URL 入口:校验(ws/wss+host)
   后存 QSettings 并重启 transport 生效,连接状态读
   `engine.info.rendezvousConnected`,启动自动加载保存值
   (`--rendezvous-url` 可临时覆盖)。皮肤只染背景氛围与我方气泡
-  (薄荷汽水默认,可切换,暂未持久化);图标 QPainter 自绘线性,
+  (薄荷汽水默认,可切换,QSettings 持久化);图标 QPainter 自绘线性,
   无背景、不跟皮肤变色。
 - 空库:各页真实空状态(无大图标),发送框禁用。
 
 ## 未做(如实)
 
-- 语音消息录音、通话、远控画面、剪贴板同步 UI 未接:
-  远控信令已通(见上),画面媒体未接;其余按钮给出明确提示;
-  剪贴板历史无 llcore 数据源,为空状态。
-- 电量/存储无数据源,不显示;通知开关、皮肤选择暂为本机
-  界面状态,未持久化;备份导出/导入、清理已收文件未接。
-- 搜索框未接过滤。
+- 扫码配对已接:摄像头(Qt Multimedia 可选)/图片导入/粘贴
+  引导码三路 + LLQ3 分片重组 + 我的二维码分片轮播 + 手动
+  IP 配对,流程与移动壳一致(offer/answer、中转/直连回传、
+  应答码兜底)。通话已接约定 `call.*` facade(语音/视频/
+  挂断/来电弹窗);备份/恢复已接(LLBK 口令加密,与移动版
+  同格式,停引擎打包、校验后快照回滚恢复);通知开关
+  QSettings 持久化并经系统托盘弹出(无托盘环境如实不弹);
+  设备/会话/文件搜索框真过滤,消息内容可全文搜索;群
+  创建/改名/退群/解散、消息编辑/删除/反应/重发(右键菜单)、
+  文件打开/接收/取消/清理已收文件均已接 facade。
+- 语音消息录音未接(按钮如实提示,可发音频文件);剪贴板
+  历史无 llcore 数据源,为空状态(同步到设备/群已接);
+  本地 API 内核尚无 `localApi.*` 入口,设置页如实说明
+  不可用,不放假开关;电量/存储无数据源,不显示。

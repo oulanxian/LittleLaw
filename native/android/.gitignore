@@ -6,3 +6,5 @@ local.properties
 app/src/main/jniLibs/**/*.so
 *.keystore
 key.properties
+# mipmap 图标 PNG 由 decode_icons.sh 从 base64 源解码生成,不入库
+app/src/main/res/mipmap-*/ic_launcher*.png

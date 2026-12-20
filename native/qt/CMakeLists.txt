@@ -4,8 +4,12 @@ project(littlelaw-qt VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+# 摄像头扫码可选:有 Qt Multimedia 才启用(Windows 官方 Qt 包带,
+# Linux CI 的 qt6-base-dev 不带,此时扫码走图片导入/粘贴兜底)。
+find_package(Qt6 COMPONENTS Multimedia QUIET)
 
 # Rust 内核 llcore(C ABI)。默认链接 native/target/debug 的 debug 产物,
 # 可用 -DLLCORE_LIB=/path/to/<库> 覆盖(例如 release 构建)。
@@ -35,22 +39,54 @@ if(NOT EXISTS "${LLCORE_RUNTIME_LIB}")
   message(FATAL_ERROR "找不到 llcore 运行时库 ${LLCORE_RUNTIME_LIB}")
 endif()
 
-add_executable(littlelaw-qt
+# 图标 PNG/ICO 是生成物(base64 源解码,不入库):配置时
+# 缺失则自动解码,保证干净 checkout 也能编出带图标的包。
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png"
+   OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico")
+  find_program(BASH_EXECUTABLE bash)
+  if(BASH_EXECUTABLE)
+    execute_process(
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/decode_icons.sh"
+      RESULT_VARIABLE LL_ICON_RESULT)
+    if(NOT LL_ICON_RESULT EQUAL 0)
+      message(WARNING "图标解码失败,窗口图标将缺失")
+    endif()
+  endif()
+endif()
+set(LL_QT_SOURCES
   src/main.cpp
   src/engine.cpp
   src/mainwindow.cpp
+  src/dialogs.cpp
+  src/qrcode.cpp
+  src/backup.cpp
   src/engine.h
+  src/qrcode.h
+  src/backup.h
   src/mainwindow.h
   src/widgets.h
   src/icons.h
   src/theme.h
   src/demo.h
 )
+# qrc 内嵌窗口图标;Windows 另加 .rc 给 exe 本体图标。
+list(APPEND LL_QT_SOURCES resources/resources.qrc)
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico")
+  list(APPEND LL_QT_SOURCES resources/app_icon.rc)
+endif()
+add_executable(littlelaw-qt ${LL_QT_SOURCES})
 target_include_directories(littlelaw-qt PRIVATE
   src
   "${LL_NATIVE_DIR}/llcore/include"
 )
-target_link_libraries(littlelaw-qt PRIVATE Qt6::Widgets "${LLCORE_LIB}")
+target_link_libraries(littlelaw-qt PRIVATE Qt6::Widgets Qt6::Network "${LLCORE_LIB}")
+if(Qt6Multimedia_FOUND)
+  target_link_libraries(littlelaw-qt PRIVATE Qt6::Multimedia)
+  target_compile_definitions(littlelaw-qt PRIVATE LL_HAVE_QT_MULTIMEDIA=1)
+  message(STATUS "Qt Multimedia 已启用:摄像头扫码可用")
+else()
+  message(STATUS "无 Qt Multimedia:扫码走图片导入/粘贴兜底")
+endif()
 if(MSVC)
   # 源码含中文字符串字面量,不加 /utf-8 会按系统代码页误读(C4819/乱码)。
   target_compile_options(littlelaw-qt PRIVATE /utf-8)

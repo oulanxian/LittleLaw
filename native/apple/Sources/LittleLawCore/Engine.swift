@@ -67,6 +67,7 @@ public final class LittleLawEngine: @unchecked Sendable {
     public convenience init(
         dataDirectory: URL,
         deviceName: String? = nil,
+        deviceModel: String? = nil,
         transport: TransportSettings = TransportSettings()
     ) throws {
         #if os(iOS)
@@ -82,8 +83,11 @@ public final class LittleLawEngine: @unchecked Sendable {
             "grpcPort": .number(Double(TransportSettings.defaultGrpcPort)),
             "transport": .object(transport.configObject()),
         ]
-        if let deviceName {
+        if let deviceName, !deviceName.isEmpty {
             config["deviceName"] = .string(deviceName)
+        }
+        if let deviceModel, !deviceModel.isEmpty {
+            config["deviceModel"] = .string(deviceModel)
         }
         try self.init(config: config)
     }
@@ -278,5 +282,122 @@ public final class LittleLawEngine: @unchecked Sendable {
                     throwing: LlcoreError.bufferTooSmall(needed: capacity))
             }
         }
+    }
+}
+
+// MARK: - OOB 引导包 / QR 分片（llcore.h OOB 段，纯函数 C ABI）
+
+/// QR 分片单帧解析结果（llcore_qr_parse_frame）。
+public struct QrFrameInfo: Equatable, Sendable {
+    public var total: Int
+    public var seq: Int
+    public var payload: String
+    public var batch: String?
+    public var digest: String?
+}
+
+extension LittleLawEngine {
+    /// 变长输出三元组的通用探长重试：先给 8KiB，ERR_BUFFER
+    /// 时按 *out_len 扩容重试。OOB/QR 是纯函数、无副作用，
+    /// 重试不涉及引擎 call 的副作用缓存约定，可直接重跑。
+    private static func variableLength(
+        input: Data,
+        invoke: (UnsafePointer<UInt8>?, Int,
+                 UnsafeMutablePointer<UInt8>?, Int,
+                 UnsafeMutablePointer<Int>) -> Int32
+    ) throws -> Data {
+        var capacity = 8 * 1024
+        for _ in 0..<4 {
+            var out = [UInt8](repeating: 0, count: capacity)
+            var outLen = 0
+            let code: Int32 = input.withUnsafeBytes { raw in
+                let base = raw.bindMemory(to: UInt8.self).baseAddress
+                return out.withUnsafeMutableBufferPointer { buffer in
+                    invoke(base, input.count, buffer.baseAddress,
+                           capacity, &outLen)
+                }
+            }
+            if code == 0 {
+                return Data(out.prefix(outLen))
+            }
+            if code == -6, outLen > capacity {
+                capacity = outLen
+                continue
+            }
+            throw LlcoreError(code: code, needed: outLen)
+                ?? LlcoreError.unknown(code: code)
+        }
+        throw LlcoreError.bufferTooSmall(needed: capacity)
+    }
+
+    /// OOB 结构化 JSON -> LLB3. 引导码文本（llcore_oob_encode）。
+    /// apiJson 字段见 llcore.h：type/deviceId/deviceName/
+    /// platform/fingerprint/deviceModel/certDer(base64url)/
+    /// token/sdp/candidates/rendezvousUrl/addresses/createdAtMs。
+    public static func oobEncode(apiJson: [String: JSONValue]) throws -> String {
+        let input = try JSONEncoder().encode(JSONValue.object(apiJson))
+        let data = try variableLength(input: input) { inputPtr, inputLen, out, cap, outLen in
+            llcore_oob_encode(inputPtr, inputLen, out, cap, outLen)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// LLB1/2/3 引导码文本 -> OOB 结构化 JSON（llcore_oob_decode）。
+    public static func oobDecode(blob: String) throws -> JSONValue {
+        let data = try variableLength(input: Data(blob.utf8)) { inputPtr, inputLen, out, cap, outLen in
+            llcore_oob_decode(inputPtr, inputLen, out, cap, outLen)
+        }
+        do {
+            return try JSONDecoder().decode(JSONValue.self, from: data)
+        } catch {
+            throw LlcoreError.malformedResult("oob_decode 结果非 JSON")
+        }
+    }
+
+    /// 引导码分片为 LLQ3 帧序列（llcore_qr_split，
+    /// chunkSize=0 取内核默认 200，与 Dart QrChunker 一致）。
+    public static func qrSplit(payload: String, chunkSize: UInt32 = 0) throws -> [String] {
+        let data = try variableLength(input: Data(payload.utf8)) { inputPtr, inputLen, out, cap, outLen in
+            llcore_qr_split(inputPtr, inputLen, chunkSize, out, cap, outLen)
+        }
+        do {
+            return try JSONDecoder().decode([String].self, from: data)
+        } catch {
+            throw LlcoreError.malformedResult("qr_split 结果非字符串数组")
+        }
+    }
+
+    /// 解析单帧（llcore_qr_parse_frame，兼容 LLQ3/LLQ2）。
+    /// 非分片帧抛 LlcoreError.invalidFormat，调用方据此把
+    /// 原文当完整引导码处理。
+    public static func qrParseFrame(frame: String) throws -> QrFrameInfo {
+        let data = try variableLength(input: Data(frame.utf8)) { inputPtr, inputLen, out, cap, outLen in
+            llcore_qr_parse_frame(inputPtr, inputLen, out, cap, outLen)
+        }
+        let json: JSONValue
+        do {
+            json = try JSONDecoder().decode(JSONValue.self, from: data)
+        } catch {
+            throw LlcoreError.malformedResult("qr_parse_frame 结果非 JSON")
+        }
+        guard let total = json["total"]?.intValue,
+              let seq = json["seq"]?.intValue,
+              let payload = json["payload"]?.stringValue else {
+            throw LlcoreError.malformedResult("qr_parse_frame 结果缺 total/seq/payload")
+        }
+        return QrFrameInfo(
+            total: total, seq: seq, payload: payload,
+            batch: json["batch"]?.stringValue,
+            digest: json["digest"]?.stringValue)
+    }
+
+    /// 分片帧批量重组为原引导码（llcore_qr_reassemble，
+    /// 任意顺序；不齐套/digest 终检失败抛 invalidFormat）。
+    public static func qrReassemble(frames: [String]) throws -> String {
+        let input = try JSONEncoder().encode(frames)
+        let data = try variableLength(input: input) { inputPtr, inputLen, out, cap, outLen in
+            llcore_qr_reassemble(inputPtr, inputLen, out, cap, outLen)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 }

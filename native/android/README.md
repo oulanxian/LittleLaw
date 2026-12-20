@@ -4,11 +4,14 @@ Kotlin + Jetpack Compose 原生壳,共用 Rust 内核 `native/llcore`(C ABI v5,
 `llcore_engine_*` 门面)。方案见 `workspace/your_files/LittleLaw-原生分端与远控方案.md`
 §3(原创信息架构)/§5(远程控制)。Flutter 现版在验收前继续维护发版。
 
-## 状态:骨架,未验证
+## 状态:功能已接通,真机未验证
 
-**本骨架在无 JDK/Android SDK 的环境编写,尚未编译、未跑过任何测试、
-未上真机。** 代码按已知稳定版本组合与平台规范写,下列「未验证项」
-逐项验证前不要当作可用版本。
+扫码配对、聊天/群/文件/剪贴板、通话、远控画面、公网临时协助、
+备份恢复、通知均已接 facade(见下)。Kotlin/Compose 已用
+Kotlin 2.0.21 + Compose 编译插件对真实依赖 AAR 全量编译通过,
+JNI 桥已用 NDK clang 编译通过,资源已用 aapt2 编译/链接通过;
+但 Gradle 全量构建在本机因出口代理重置 Java TLS 未跑通
+(CI 云编译为准),真机行为仍未验证,不要当作可用版本。
 
 已落地的骨架:
 
@@ -21,10 +24,17 @@ Kotlin + Jetpack Compose 原生壳,共用 Rust 内核 `native/llcore`(C ABI v5,
   回放约定);失败带错误码与详细原因抛 `LlCoreException`,不报未知错误。
   CMake 链接预编译 `jniLibs/<abi>/libllcore.so`,`externalNativeBuild` 接入。
 - Compose UI:原创 IA 工作台/设备/消息/文件/协助/设置,底栏五项
-  (协助从工作台与设备页双入口进);皮肤只染背景晕染/个人卡/我方气泡,
-  图标线性无背景不跟皮肤变色;快捷动作一排;空状态无大图标。
-  真实数据接引擎快照(engine.info/store.allPeers/discovery.current),
-  其余页面为空状态 + 明确「未接」提示,不做假按钮。
+  (协助从工作台与设备页双入口进);皮肤只染背景晕染/个人卡/我方气泡
+  并持久化,图标线性无背景不跟皮肤变色;快捷动作一排;空状态无大图标。
+  全页真数据:扫码配对(Camera2 取帧 + ZXing core 解码,约 0.5MB
+  纯 Java,不用 CameraX/embedded;LLQ3 分片重组、我的二维码轮播、
+  粘贴/图片导入/手动 IP 兜底)、群创建/管理、消息搜索/编辑/删除/
+  反应/重发、文件打开/接收/取消、通话(call.*)、远控画面
+  (remote.frameLatest 拉帧,raw BGRA 直显)、公网临时协助
+  (remote.public*)、备份恢复(LLBK,与 Flutter/Qt 同格式)、
+  通知偏好持久化 + 后台事件通知。本地 API 内核尚无入口,
+  设置页如实说明不可用,不放假开关;无人值守密码未接,
+  开关禁用并说明。
 - transport 配置:engine create 带 `transport{enabled,discoveryEnabled,
   rendezvousUrl,...}` 默认启用内核真节点,设置页「网络与中转」可填
   中转 URL 并持久化到 SharedPreferences,保存即重建引擎生效;工作台与
@@ -55,8 +65,11 @@ gradle wrapper --gradle-version 8.9   # 生成 gradlew 等,生成后入库
 
 构建与工具链:
 
-- [ ] 从未编译:Kotlin/Compose/CMake/Gradle 脚本均未过编译器,
-      import、API 签名、版本组合都可能有错,首次构建预留排障时间。
+- [x] Kotlin/Compose 全量编译通过(Kotlin 2.0.21 + Compose
+      编译插件 + 真实依赖 AAR 手工 classpath);JNI 桥 NDK
+      clang -Wall -Wextra -Werror 编译通过;aapt2 资源编译/
+      链接通过。Gradle 全量构建本机未跑通(出口代理重置
+      Java TLS,非代码问题),以 CI 为准。
 - [ ] 版本组合 AGP 8.7.3 / Kotlin 2.0.21 / Compose BOM 2024.12.01 /
       compileSdk 35 是已知稳定搭配,但与现版(AGP 9.1.1 / Kotlin 2.3.20 /
       compileSdk 36)不一致;升级对齐需连同真机回归,未做。
@@ -78,9 +91,9 @@ gradle wrapper --gradle-version 8.9   # 生成 gradlew 等,生成后入库
 - [ ] 数据目录迁移未做:Flutter 版数据在 `app_flutter` 目录,
       本壳用 `filesDir/littlelaw`;覆盖安装后旧 identity/DB 的
       一次性搬运或指认未实现,直接装会生成新身份。
-- [ ] 扫码配对、聊天、文件传输、剪贴板、通话、备份、通知、
-      本地 API 均未接(UI 有入口与未接提示)。
-- [ ] 皮肤选择只存内存(rememberSaveable),未持久化。
+- [x] 扫码配对、聊天、文件传输、剪贴板、通话、备份、通知
+      均已接 facade;本地 API 内核无入口,如实标注不可用。
+- [x] 皮肤选择已持久化(SharedPreferences)。
 
 远控:
 
@@ -88,9 +101,9 @@ gradle wrapper --gradle-version 8.9   # 生成 gradlew 等,生成后入库
       均未真机验证;厂商 ROM 杀服务、银行类 App 屏蔽、Android 14+
       授权单次使用与前台服务类型、Android 15 dataSync 6 小时上限
       的实际表现都未测。
-- [ ] 远控信令未接内核 remote 状态机:`RemoteGate` 是壳侧门控,
-      申请来源目前无真实通道(协助页只有本机自检入口);
-      WebRTC 媒体管线(硬编直推)未接,截屏帧只计数丢弃。
+- [ ] 远控信令已接内核 remote 状态机,画面经
+      remote.frameLatest 拉帧显示;本机截屏帧上行(WebRTC
+      硬编直推)未接,截屏帧只计数丢弃。
 - [ ] 无人值守独立密码的设置与校验未接(门控只收校验结论)。
 - [ ] `RemoteGateTest` 未运行(无 JDK)。
 

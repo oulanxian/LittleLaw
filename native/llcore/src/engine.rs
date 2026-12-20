@@ -2127,6 +2127,19 @@ fn decode_file_chunk_data(data: &[u8]) -> std::result::Result<Vec<u8>, ()> {
 /// 仍可工作)。
 fn local_ipv4_addresses() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // unix(含 iOS/macOS/Android)先枚举网卡:UDP connect
+    // 8.8.8.8 探测在无外网路由/本地网络权限未授时可能失败
+    // 或只给默认路由一条,扫描范围随之落空——发现全靠它。
+    // getifaddrs 给全部非回环 IPv4,与 Dart NetworkInterface
+    // .list 同口径。失败再走下面的探测兜底。
+    #[cfg(unix)]
+    {
+        for addr in unix_interface_ipv4_addresses() {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
     // 默认路由源地址:connect 到公网地址不发包,只查路由表。
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
@@ -2150,6 +2163,89 @@ fn local_ipv4_addresses() -> Vec<String> {
                 }
             }
         }
+    }
+    out
+}
+
+/// getifaddrs 枚举非回环、已启用接口的 IPv4 地址(unix)。
+/// 不引 libc crate:手写 extern 与结构体布局。ifaddrs 在
+/// BSD/macOS/iOS 与 Linux 的字段序不同,用 cfg 分开;
+/// 只读 ifa_next/ifa_flags/ifa_addr 三个字段,其余以
+/// 不透明指针占位。sockaddr_in 布局两边一致(首字节
+/// 长度/族序不同,只读 sin_addr 的 4 字节,偏移 4)。
+#[cfg(unix)]
+fn unix_interface_ipv4_addresses() -> Vec<String> {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[repr(C)]
+    struct Ifaddrs {
+        ifa_next: *mut Ifaddrs,
+        ifa_name: *mut c_char,
+        ifa_flags: c_uint,
+        ifa_addr: *mut c_void,
+        ifa_netmask: *mut c_void,
+        ifa_dstaddr: *mut c_void,
+        ifa_data: *mut c_void,
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[repr(C)]
+    struct Ifaddrs {
+        ifa_next: *mut Ifaddrs,
+        ifa_name: *mut c_char,
+        ifa_flags: c_uint,
+        ifa_addr: *mut c_void,
+        ifa_netmask: *mut c_void,
+        ifu_broadaddr: *mut c_void,
+        ifa_data: *mut c_void,
+    }
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut Ifaddrs) -> c_int;
+        fn freeifaddrs(ifa: *mut Ifaddrs);
+    }
+    const IFF_UP: c_uint = 0x1;
+    const IFF_LOOPBACK: c_uint = 0x8;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const AF_INET: u8 = 2;
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    const AF_INET: u16 = 2;
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let mut head: *mut Ifaddrs = std::ptr::null_mut();
+        if getifaddrs(&mut head) != 0 || head.is_null() {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let entry = &*cur;
+            if entry.ifa_flags & IFF_UP != 0
+                && entry.ifa_flags & IFF_LOOPBACK == 0
+                && !entry.ifa_addr.is_null()
+            {
+                // sockaddr:BSD 为 [len:u8, family:u8],Linux 为
+                // [family:u16 小端];sin_addr 均在偏移 4。
+                let raw = entry.ifa_addr as *const u8;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let is_inet = *raw.add(1) == AF_INET;
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                let is_inet = u16::from_ne_bytes([*raw, *raw.add(1)]) == AF_INET;
+                if is_inet {
+                    let ip = Ipv4Addr::new(
+                        *raw.add(4),
+                        *raw.add(5),
+                        *raw.add(6),
+                        *raw.add(7),
+                    );
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                        let text = ip.to_string();
+                        if !out.contains(&text) {
+                            out.push(text);
+                        }
+                    }
+                }
+            }
+            cur = entry.ifa_next;
+        }
+        freeifaddrs(head);
     }
     out
 }
@@ -2327,10 +2423,15 @@ impl Inner {
             include_loopback_scan,
         );
         for (base, host_bits) in ranges {
-            // 回环 /8 是 1600 万目标,Dart 同样如此(测试实际靠
-            // extraTargets);这里钳到 /22 窗口防扫描线程长占,
-            // 同机多实例靠 extraTargets/回执互发现。
-            let host_bits = host_bits.min(10);
+            // 回环 /8 是 1600 万目标,钳到 /22 窗口防扫描线程
+            // 长占,同机多实例靠 extraTargets/回执互发现。
+            // 但纯单播平台(iOS/macOS)的 /20 范围绝不能再钳到
+            // /22:base 是 /20 基址,再钳只扫其第一个 /22 分区,
+            // 本机 IP 不在该分区时连自己网段都扫不到(真机
+            // 「发现不到设备」根因),且无广播/组播兜底。
+            // 与 Dart 一致:unicast_only 扫满 /20(4094 目标)。
+            let cap = if unicast_only { 12 } else { 10 };
+            let host_bits = host_bits.min(cap);
             let base = base & (!0u32 << host_bits);
             for (i, target) in discovery::scan_targets(base, host_bits).enumerate() {
                 if self.shutdown.load(Ordering::Relaxed) {
@@ -3653,6 +3754,20 @@ impl Engine {
         self.inner.sync.link_kind(peer_id)
     }
 
+    /// 经活链路直投通话信令信封(CallOffer/Answer/Candidate/End,
+    /// 已认证 sync 通道;不进离线邮箱,与 Dart CallManager 同
+    /// 口径)。返回是否经任一活链路投出;false = 对端无活链路,
+    /// 调用方(facade call.*)须如实标注 transportRouted=false,
+    /// 不得假装已发出。信封本体由 webrtc_bridge 状态机构造,
+    /// 本方法只做投递,不改信封。
+    pub fn send_call_envelope(&self, peer_id: &str, envelope: &crate::proto::Envelope) -> bool {
+        self.inner.deliver_one(&Outgoing {
+            peer_id: peer_id.to_string(),
+            envelope: envelope.clone(),
+            mailbox_safe: false,
+        })
+    }
+
     pub fn rendezvous_connected(&self) -> bool {
         self.inner
             .rendezvous
@@ -3687,6 +3802,29 @@ impl Engine {
             Ok(())
         } else {
             Err(Error::Io("rendezvous signal write failed".into()))
+        }
+    }
+
+    /// 经中转把配对应答引导包推回邀请方(受邀方扫码后自动
+    /// 回传,一扫即成)。加密优先用回退的 offer 原始令牌
+    /// (邀请方尚未入账受邀方,只能靠邀请令牌解密,见
+    /// rendezvous::RendezvousClient::send_pair_answer);
+    /// 调用前须已 accept_remote_offer 入账并 sync 对端表
+    /// (accept_remote_offer 内部已做)。未配置/未连接中转
+    /// 返回 Err,调用方改走直连回传或人工应答码,不假装已发。
+    pub fn send_pair_answer(&self, to: &str, blob: &str) -> Result<()> {
+        let Some(rv) = &self.inner.rendezvous else {
+            return Err(Error::Arg("rendezvous not configured"));
+        };
+        self.inner.sync_rendezvous_peers(false);
+        if rv.conn.lock().unwrap().is_none() {
+            return Err(Error::Arg("rendezvous not connected"));
+        }
+        let outcome = rv.client.lock().unwrap().send_pair_answer(to, blob)?;
+        if self.inner.apply_rendezvous_outcome(outcome) {
+            Ok(())
+        } else {
+            Err(Error::Io("rendezvous pair answer write failed".into()))
         }
     }
 
@@ -3867,6 +4005,12 @@ impl Engine {
                     self.discovery_port
                 ),
             );
+            // 定向广播与周期宣告同口径,手动重扫不比周期弱。
+            let addresses = local_ipv4_addresses();
+            let addr_refs: Vec<&str> = addresses.iter().map(|s| s.as_str()).collect();
+            for bcast in discovery::broadcast_addresses(&addr_refs, &HashMap::new()) {
+                udp_send(&socket, &bytes, &format!("{bcast}:{}", self.discovery_port));
+            }
         }
         for target in self.discovery_targets.iter().chain(extra.iter()) {
             if let Some((host, port)) = discovery::parse_extra_target(target, self.discovery_port) {
@@ -3875,6 +4019,20 @@ impl Engine {
                 }
             }
         }
+        // 手动重扫/探测必须立刻扫一轮子网:纯单播平台没有
+        // 广播/组播,extraTargets 又通常为空,只发上面几包
+        // 等于「重新发现」按钮无事发生,要等下一个周期扫描
+        // (15s)才可能发现。扫描在独立线程跑(4094 目标约
+        // 0.7s),不堵 facade 调用;借监听 socket 发送,回执
+        // 直接回 47521 监听口。周期扫描与本轮重叠无害
+        // (宣告幂等,tracker 限频回执)。
+        let inner = self.inner.clone();
+        let discovery_port = self.discovery_port;
+        std::thread::spawn(move || {
+            if let Ok(scan_socket) = socket.try_clone() {
+                inner.scan_subnet(&scan_socket, discovery_port, unicast_only, false);
+            }
+        });
     }
 
     // -------------------------------------------------------- 配对

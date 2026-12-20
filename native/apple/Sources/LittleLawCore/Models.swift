@@ -91,6 +91,11 @@ public struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
     public var read: Bool?
     public var sendState: Int?
     public var edited: Bool?
+    /// deviceId -> emoji（sync.setReaction 真状态）。
+    public var reactions: [String: String]?
+    /// 富文本标注 JSON（紧凑格式 [[type,offset,length,data?]]，
+    /// offset/length 为 UTF-16 code unit，与 Dart 一致）。
+    public var entities: String?
 
     public var id: String { msgId }
     public var isSystem: Bool { kind == 5 }
@@ -348,29 +353,246 @@ extension LittleLawEngine {
             params: ["deviceId": .string(deviceId)])
     }
 
+    /// 本机配对信息（pairing.myInfo -> {info{deviceId,deviceName,
+    /// platform,certFingerprint,port,deviceModel,certDerBase64}}）。
+    /// 组装 OOB 引导包用；certDerBase64 可直接填引导包 certDer
+    /// （内核 base64 解码兼容标准/url 字母表）。
+    public func myInfo() async throws -> JSONValue {
+        let outcome = try await call(method: "pairing.myInfo")
+        guard let info = outcome["info"], info["deviceId"]?.stringValue != nil else {
+            throw LlcoreError.malformedResult("pairing.myInfo 未返回 info")
+        }
+        return info
+    }
+
+    /// 开始远程邀请（pairing.beginRemoteOffer -> {offerToken}）。
+    /// 令牌 10 分钟有效；受邀方 answer 须原样回显此令牌。
+    public func beginRemoteOffer() async throws -> String {
+        let outcome = try await call(method: "pairing.beginRemoteOffer")
+        guard let token = outcome["offerToken"]?.stringValue, !token.isEmpty else {
+            throw LlcoreError.malformedResult("pairing.beginRemoteOffer 未返回 offerToken")
+        }
+        return token
+    }
+
+    /// 放弃进行中的邀请（pairing.cancelRemoteOffer）。
+    public func cancelRemoteOffer() async throws {
+        _ = try await call(method: "pairing.cancelRemoteOffer")
+    }
+
+    /// 应用对方 offer 引导包入账（pairing.acceptRemoteOffer{blob}
+    /// -> {peer}）。带外信任锚，无需 PIN；过期/自配对/指纹
+    /// 不符由内核拒绝并抛错。
+    @discardableResult
+    public func acceptRemoteOffer(blob: String) async throws -> JSONValue {
+        try await call(
+            method: "pairing.acceptRemoteOffer",
+            params: ["blob": .string(blob)])
+    }
+
+    /// 应用对方 answer 引导包入账（pairing.acceptRemoteAnswer{blob}
+    /// -> {peer}）。须有进行中的邀请且令牌回显匹配。
+    @discardableResult
+    public func acceptRemoteAnswer(blob: String) async throws -> JSONValue {
+        try await call(
+            method: "pairing.acceptRemoteAnswer",
+            params: ["blob": .string(blob)])
+    }
+
+    /// 应答经中转推回邀请方（rendezvous.sendPairAnswer{to,blob}）。
+    /// 加密用 offer 原始令牌；未连中转抛错，调用方改直连/人工。
+    public func sendPairAnswer(to deviceId: String, blob: String) async throws {
+        _ = try await call(
+            method: "rendezvous.sendPairAnswer",
+            params: ["to": .string(deviceId), "blob": .string(blob)])
+    }
+
+    /// 应答直连回传邀请方（pairing.deliverAnswerAt，异步：
+    /// outcome {status:"started"}，完成经 answerDeliveryResult
+    /// 事件回报；连接 pin 邀请方指纹）。
+    @discardableResult
+    public func deliverAnswerAt(
+        host: String, port: Int, answerBlob: String, fingerprint: String
+    ) async throws -> JSONValue {
+        try await call(
+            method: "pairing.deliverAnswerAt",
+            params: [
+                "host": .string(host),
+                "port": .number(Double(port)),
+                "answerBlob": .string(answerBlob),
+                "expectedFingerprint": .string(fingerprint),
+            ])
+    }
+
+    /// 手动 IP 配对：按 host:port 直连发起配对
+    /// （pairing.requestPair{host,port}，异步，完成经
+    /// pairCompleted 事件；对方弹窗核对安全码）。
+    /// 发现不到设备时的兜底入口，不依赖 UDP 发现。
+    @discardableResult
+    public func requestPairAt(host: String, port: Int) async throws -> JSONValue {
+        try await call(
+            method: "pairing.requestPair",
+            params: [
+                "host": .string(host),
+                "port": .number(Double(port)),
+            ])
+    }
+
+    /// 向指定主机单播宣告探测（engine.probeDevice{host}，
+    /// 触发对方回执，手动 IP 场景先探后配）。
+    public func probeDevice(host: String) async throws {
+        _ = try await call(
+            method: "engine.probeDevice",
+            params: ["host": .string(host)])
+    }
+
     /// 发私聊文本（sync.sendText{peerId,text}）。transport 模式真投递：
     /// outcome {message,ok,linkKind,online}，离线落库排队补投。
     @discardableResult
-    public func sendText(peerId: String, text: String) async throws -> JSONValue {
-        try await call(
-            method: "sync.sendText",
-            params: ["peerId": .string(peerId), "text": .string(text)])
+    public func sendText(
+        peerId: String, text: String, entities: String = ""
+    ) async throws -> JSONValue {
+        var params: [String: JSONValue] = [
+            "peerId": .string(peerId), "text": .string(text),
+        ]
+        if !entities.isEmpty { params["entities"] = .string(entities) }
+        return try await call(method: "sync.sendText", params: params)
     }
 
     /// 发群文本（sync.sendGroupText{groupId,text} -> {message,ok}）。
     @discardableResult
-    public func sendGroupText(groupId: String, text: String) async throws -> JSONValue {
+    public func sendGroupText(
+        groupId: String, text: String, entities: String = ""
+    ) async throws -> JSONValue {
+        var params: [String: JSONValue] = [
+            "groupId": .string(groupId), "text": .string(text),
+        ]
+        if !entities.isEmpty { params["entities"] = .string(entities) }
+        return try await call(method: "sync.sendGroupText", params: params)
+    }
+
+    /// 表情反应（sync.setReaction{convKey,msgId,emoji}；
+    /// emoji 空串 = 取消自己的反应，内核口径）。
+    public func setReaction(convKey: String, msgId: String, emoji: String) async throws {
+        _ = try await call(
+            method: "sync.setReaction",
+            params: [
+                "convKey": .string(convKey),
+                "msgId": .string(msgId),
+                "emoji": .string(emoji),
+            ])
+    }
+
+    /// 编辑自己发的文本（sync.editMessage{msgId,text,entities}）。
+    public func editMessage(msgId: String, text: String, entities: String) async throws {
+        _ = try await call(
+            method: "sync.editMessage",
+            params: [
+                "msgId": .string(msgId),
+                "text": .string(text),
+                "entities": .string(entities),
+            ])
+    }
+
+    /// 删除消息（sync.deleteMessages/deleteGroupMessages，
+    /// 同步给对方，非仅本地删除）。
+    public func deleteMessages(
+        peerId: String?, groupId: String?, msgIds: [String]
+    ) async throws {
+        let ids = JSONValue.array(msgIds.map { .string($0) })
+        if let groupId, !groupId.isEmpty {
+            _ = try await call(
+                method: "sync.deleteGroupMessages",
+                params: ["groupId": .string(groupId), "msgIds": ids])
+        } else if let peerId, !peerId.isEmpty {
+            _ = try await call(
+                method: "sync.deleteMessages",
+                params: ["peerId": .string(peerId), "msgIds": ids])
+        } else {
+            throw LlcoreError.invalidArgument
+        }
+    }
+
+    /// 全局搜索消息（store.searchMessages{query,limit} -> message[]）。
+    public func searchMessages(query: String, limit: Int = 100) async throws -> [ChatMessage] {
         try await call(
-            method: "sync.sendGroupText",
+            method: "store.searchMessages",
+            params: [
+                "query": .string(query),
+                "limit": .number(Double(limit)),
+            ],
+            as: [ChatMessage].self)
+    }
+
+    /// 建群（engine.createGroup{name,memberDeviceIds} -> {group}）。
+    @discardableResult
+    public func createGroup(name: String, memberIds: [String]) async throws -> JSONValue {
+        try await call(
+            method: "engine.createGroup",
+            params: [
+                "name": .string(name),
+                "memberDeviceIds": .array(memberIds.map { .string($0) }),
+            ])
+    }
+
+    public func renameGroup(groupId: String, name: String) async throws {
+        _ = try await call(
+            method: "engine.renameGroup",
+            params: ["groupId": .string(groupId), "name": .string(name)])
+    }
+
+    public func leaveGroup(groupId: String) async throws {
+        _ = try await call(
+            method: "engine.leaveGroup",
+            params: ["groupId": .string(groupId)])
+    }
+
+    public func dissolveGroup(groupId: String) async throws {
+        _ = try await call(
+            method: "engine.dissolveGroup",
+            params: ["groupId": .string(groupId)])
+    }
+
+    /// 接收文件（transfer.receiveFile{peerId,msgId}，
+    /// autoAccept 关闭/失败重试时手动拉取）。
+    public func receiveFile(peerId: String, msgId: String) async throws {
+        _ = try await call(
+            method: "transfer.receiveFile",
+            params: ["peerId": .string(peerId), "msgId": .string(msgId)])
+    }
+
+    /// 取消接收（transfer.cancelReceive{fileId}）。
+    public func cancelReceive(fileId: String) async throws {
+        _ = try await call(
+            method: "transfer.cancelReceive",
+            params: ["fileId": .string(fileId)])
+    }
+
+    /// 重发失败/排队消息（sync.resendMessage{msgId}）。
+    public func resendMessage(msgId: String) async throws {
+        _ = try await call(
+            method: "sync.resendMessage",
+            params: ["msgId": .string(msgId)])
+    }
+
+    /// 群剪贴板同步（sync.sendGroupClipboard{groupId,text}）。
+    public func sendGroupClipboard(groupId: String, text: String) async throws {
+        _ = try await call(
+            method: "sync.sendGroupClipboard",
             params: ["groupId": .string(groupId), "text": .string(text)])
     }
 
-    /// 发附件（transfer.sendFile{peerId|groupId,path,caption?} -> {message}）。
+    /// 发附件（transfer.sendFile{peerId|groupId,path,caption?,
+    /// kind?,durationMs?} -> {message}）。
     /// path 必须是本机可读普通文件；内核算 SHA-256 并落库，
     /// 对方在线直传、离线待上线拉取。transport 未启用时内核报错。
+    /// kind 缺省内核按扩展名识别（图片/视频/文件）；语音消息
+    /// 必须显式传 kind=4 + durationMs，否则对方只看到普通文件。
     @discardableResult
     public func sendFile(peerId: String?, groupId: String?,
-                         path: String, caption: String) async throws -> JSONValue {
+                         path: String, caption: String,
+                         kind: Int? = nil,
+                         durationMs: Int64 = 0) async throws -> JSONValue {
         var params: [String: JSONValue] = ["path": .string(path)]
         if let groupId, !groupId.isEmpty {
             params["groupId"] = .string(groupId)
@@ -380,7 +602,37 @@ extension LittleLawEngine {
         if !caption.isEmpty {
             params["caption"] = .string(caption)
         }
+        if let kind {
+            params["kind"] = .number(Double(kind))
+        }
+        if durationMs > 0 {
+            params["durationMs"] = .number(Double(durationMs))
+        }
         return try await call(method: "transfer.sendFile", params: params)
+    }
+
+    /// 立即与对端建连（engine.ensureSession{peerId}，transport
+    /// 模式；离线排队消息随 Hello 重放补投）。
+    public func ensureSession(peerId: String) async throws {
+        _ = try await call(
+            method: "engine.ensureSession",
+            params: ["peerId": .string(peerId)])
+    }
+
+    /// 主动断开与对端的直连会话（engine.forceDisconnect{peerId}；
+    /// 不解绑，消息改走中继/离线邮箱）。
+    public func forceDisconnect(peerId: String) async throws {
+        _ = try await call(
+            method: "engine.forceDisconnect",
+            params: ["peerId": .string(peerId)])
+    }
+
+    /// 取消进行中的主动配对请求
+    /// （pairing.cancelOutgoingRequest{targetDeviceId}，异步）。
+    public func cancelPairRequest(targetDeviceId: String) async throws {
+        _ = try await call(
+            method: "pairing.cancelOutgoingRequest",
+            params: ["targetDeviceId": .string(targetDeviceId)])
     }
 
     /// 打开会话清未读（sync.markRead{convKey}，convKey 为 peerId 或 groupId）。
@@ -398,16 +650,29 @@ extension LittleLawEngine {
             params: ["peerId": .string(peerId), "text": .string(text)])
     }
 
-    /// 申请协助（remote.request{peerId,permissions}）。outcome 带
-    /// transportRouted/queuedSignals：中转未连时信令排队，
-    /// 调用方必须如实标注，不得假装已发出。
+    /// 申请协助（remote.request{peerId,permissions,mode?,password?,
+    /// reason?}）。outcome 带 transportRouted/queuedSignals：
+    /// 中转未连时信令排队，调用方必须如实标注，不得假装已发出。
+    /// unattendedPassword 非空时走 mode=unattended（对方预先
+    /// 设了无人值守密码才通过；本机被控侧设密码的 facade
+    /// 入口内核尚未提供，见协助页标注）。
     @discardableResult
     public func remoteRequest(peerId: String,
-                              permissions: RemotePermissions) async throws -> JSONValue {
-        try await call(
-            method: "remote.request",
-            params: ["peerId": .string(peerId),
-                     "permissions": permissions.jsonObject])
+                              permissions: RemotePermissions,
+                              unattendedPassword: String = "",
+                              reason: String = "") async throws -> JSONValue {
+        var params: [String: JSONValue] = [
+            "peerId": .string(peerId),
+            "permissions": permissions.jsonObject,
+        ]
+        if !unattendedPassword.isEmpty {
+            params["mode"] = .string("unattended")
+            params["password"] = .string(unattendedPassword)
+        }
+        if !reason.isEmpty {
+            params["reason"] = .string(reason)
+        }
+        return try await call(method: "remote.request", params: params)
     }
 
     /// 授权/拒绝协助申请（remote.respond{peerId,accept,permissions}，
@@ -432,5 +697,377 @@ extension LittleLawEngine {
     public func remoteState() async throws -> RemoteStateInfo {
         let outcome = try await call(method: "remote.state")
         return RemoteStateInfo(raw: outcome["remote"] ?? .null)
+    }
+}
+
+// MARK: - 远控配置 / 输入 / 公网远控（facade 已有，壳此前未接）
+
+/// 本机显示器（remote.configure 的 displays 项：
+/// {id,width,height,scaleMilli,primary}，像素尺寸）。
+public struct RemoteDisplay: Equatable, Sendable {
+    public var id: Int
+    public var width: Int
+    public var height: Int
+    public var scaleMilli: Int
+    public var primary: Bool
+
+    public init(id: Int, width: Int, height: Int,
+                scaleMilli: Int, primary: Bool) {
+        self.id = id
+        self.width = width
+        self.height = height
+        self.scaleMilli = scaleMilli
+        self.primary = primary
+    }
+
+    var jsonObject: JSONValue {
+        .object([
+            "id": .number(Double(id)),
+            "width": .number(Double(width)),
+            "height": .number(Double(height)),
+            "scaleMilli": .number(Double(scaleMilli)),
+            "primary": .bool(primary),
+        ])
+    }
+}
+
+/// 公网远控状态（remote.publicState -> {public{...}}，
+/// remote.state 亦含 public 子对象）。
+/// hostState: idle|waiting|incoming|active；
+/// controllerState: idle|dialing|requesting|active|done。
+public struct PublicRemoteState: Equatable, Sendable {
+    public var publicId: String
+    public var relayUrl: String?
+    public var aliasStarted: Bool
+    public var aliasConnected: Bool
+    public var codeIssued: Bool
+    public var codeExpiresMs: Int64?
+    public var requireClickConfirm: Bool
+    public var hostState: String
+    public var pendingPeerName: String?
+    public var pendingSafetyCode: String?
+    public var controllerState: String
+    public var controllerTarget: String?
+    public var auditCount: Int
+
+    public static let idle = PublicRemoteState(
+        publicId: "", relayUrl: nil, aliasStarted: false,
+        aliasConnected: false, codeIssued: false, codeExpiresMs: nil,
+        requireClickConfirm: true, hostState: "idle",
+        pendingPeerName: nil, pendingSafetyCode: nil,
+        controllerState: "idle", controllerTarget: nil, auditCount: 0)
+
+    public init(publicId: String, relayUrl: String?,
+                aliasStarted: Bool, aliasConnected: Bool,
+                codeIssued: Bool, codeExpiresMs: Int64?,
+                requireClickConfirm: Bool, hostState: String,
+                pendingPeerName: String?, pendingSafetyCode: String?,
+                controllerState: String, controllerTarget: String?,
+                auditCount: Int) {
+        self.publicId = publicId
+        self.relayUrl = relayUrl
+        self.aliasStarted = aliasStarted
+        self.aliasConnected = aliasConnected
+        self.codeIssued = codeIssued
+        self.codeExpiresMs = codeExpiresMs
+        self.requireClickConfirm = requireClickConfirm
+        self.hostState = hostState
+        self.pendingPeerName = pendingPeerName
+        self.pendingSafetyCode = pendingSafetyCode
+        self.controllerState = controllerState
+        self.controllerTarget = controllerTarget
+        self.auditCount = auditCount
+    }
+
+    public init(raw: JSONValue) {
+        publicId = raw["publicId"]?.stringValue ?? ""
+        relayUrl = raw["relayUrl"]?.stringValue
+        aliasStarted = raw["aliasStarted"]?.boolValue ?? false
+        aliasConnected = raw["aliasConnected"]?.boolValue ?? false
+        codeIssued = raw["codeIssued"]?.boolValue ?? false
+        codeExpiresMs = raw["codeExpiresMs"]?.intValue.map { Int64($0) }
+        requireClickConfirm = raw["requireClickConfirm"]?.boolValue ?? true
+        hostState = raw["hostState"]?.stringValue ?? "idle"
+        let pending = raw["pendingRequest"] ?? .null
+        pendingPeerName = pending["peerName"]?.stringValue
+        pendingSafetyCode = pending["safetyCode"]?.stringValue
+        controllerState = raw["controllerState"]?.stringValue ?? "idle"
+        controllerTarget = raw["controllerTarget"]?.stringValue
+        auditCount = raw["auditCount"]?.intValue ?? 0
+    }
+}
+
+extension LittleLawEngine {
+    /// 上报本机能力/显示器/权限上限（remote.configure）。
+    /// 引擎启动后必须调一次：不调则内核 displays 为空，
+    /// 对方申请时拿不到本机屏幕信息、授权弹窗能力口径
+    /// 也只是 platform 缺省推断。capability:
+    /// "viewOnly"（iOS）/ "fullControl"（macOS）。
+    public func remoteConfigure(
+        capability: String, displays: [RemoteDisplay],
+        allowedPermissions: RemotePermissions
+    ) async throws {
+        _ = try await call(
+            method: "remote.configure",
+            params: [
+                "capability": .string(capability),
+                "displays": .array(displays.map { $0.jsonObject }),
+                "allowedPermissions": allowedPermissions.jsonObject,
+            ])
+    }
+
+    /// 主控输入事件（remote.sendInput{peerId,event}；event 形状
+    /// 见 llcore.h：kind=pointerDown/pointerUp/pointerMove/
+    /// wheel/keyDown/keyUp/textInput/clipboard/annotation，
+    /// x/y 0..1 归一化）。未授权/ViewOnly 时内核报错、
+    /// 零字节上线，调用方如实提示。
+    @discardableResult
+    public func remoteSendInput(
+        peerId: String, event: [String: JSONValue]
+    ) async throws -> JSONValue {
+        try await call(
+            method: "remote.sendInput",
+            params: ["peerId": .string(peerId), "event": .object(event)])
+    }
+
+    /// 冲刷被节流合并的移动/滚轮输入（remote.flushInput）。
+    public func remoteFlushInput() async throws {
+        _ = try await call(method: "remote.flushInput")
+    }
+
+    /// 公网远控状态（remote.publicState -> {public}）。
+    public func remotePublicState() async throws -> PublicRemoteState {
+        let outcome = try await call(method: "remote.publicState")
+        return PublicRemoteState(raw: outcome["public"] ?? .null)
+    }
+
+    /// 开启公网远控被控：发一次性验证码 + 以 9 位 ID 别名
+    /// 注册中继（remote.publicEnable）。返回 outcome，
+    /// 含 publicId/code/codeExpiresMs/aliasConnected/public。
+    /// requireClickConfirm=false 是纯验证码单因子，UI 须明示风险。
+    @discardableResult
+    public func remotePublicEnable(
+        requireClickConfirm: Bool,
+        permissions: RemotePermissions
+    ) async throws -> JSONValue {
+        try await call(
+            method: "remote.publicEnable",
+            params: [
+                "requireClickConfirm": .bool(requireClickConfirm),
+                "permissions": permissions.jsonObject,
+            ])
+    }
+
+    /// 关闭公网远控被控：断会话 + 撤销验证码 + 停别名
+    /// （remote.publicDisable）。
+    @discardableResult
+    public func remotePublicDisable() async throws -> JSONValue {
+        try await call(method: "remote.publicDisable")
+    }
+
+    /// 刷新验证码，旧码立即失效（remote.publicIssueCode
+    /// -> {code,codeExpiresMs,public}）。
+    @discardableResult
+    public func remotePublicIssueCode() async throws -> JSONValue {
+        try await call(method: "remote.publicIssueCode")
+    }
+
+    /// 切换是否需要本机点按确认（remote.publicSetClickConfirm）。
+    public func remotePublicSetClickConfirm(_ require: Bool) async throws {
+        _ = try await call(
+            method: "remote.publicSetClickConfirm",
+            params: ["requireClickConfirm": .bool(require)])
+    }
+
+    /// 订阅 9 位 ID 查在线（remote.publicResolve{deviceId}；
+    /// transport 模式 online 为 null，presence 经事件回报）。
+    @discardableResult
+    public func remotePublicResolve(deviceId: String) async throws -> JSONValue {
+        try await call(
+            method: "remote.publicResolve",
+            params: ["deviceId": .string(deviceId)])
+    }
+
+    /// 拨号公网远控（remote.publicRequest{deviceId,code,
+    /// permissions}；deviceId 可带空格 "XXX XXX XXX"）。
+    @discardableResult
+    public func remotePublicRequest(
+        deviceId: String, code: String,
+        permissions: RemotePermissions
+    ) async throws -> JSONValue {
+        try await call(
+            method: "remote.publicRequest",
+            params: [
+                "deviceId": .string(deviceId),
+                "code": .string(code),
+                "permissions": permissions.jsonObject,
+            ])
+    }
+
+    /// 被控弹窗确认/拒绝公网远控申请
+    /// （remote.publicRespond{accept,permissions}）。
+    @discardableResult
+    public func remotePublicRespond(
+        accept: Bool, permissions: RemotePermissions
+    ) async throws -> JSONValue {
+        try await call(
+            method: "remote.publicRespond",
+            params: [
+                "accept": .bool(accept),
+                "permissions": permissions.jsonObject,
+            ])
+    }
+
+    /// 公网远控主控输入（remote.publicSendInput{event}，
+    /// event 形状同 remote.sendInput）。
+    @discardableResult
+    public func remotePublicSendInput(
+        event: [String: JSONValue]
+    ) async throws -> JSONValue {
+        try await call(
+            method: "remote.publicSendInput",
+            params: ["event": .object(event)])
+    }
+
+    /// 断开公网远控（remote.publicEnd：主控取消/断开或
+    /// 被控熔断，幂等）。
+    @discardableResult
+    public func remotePublicEnd() async throws -> JSONValue {
+        try await call(method: "remote.publicEnd")
+    }
+
+    /// 公网远控审计记录（remote.publicAudit -> {audit[]}）。
+    public func remotePublicAudit() async throws -> [JSONValue] {
+        let outcome = try await call(method: "remote.publicAudit")
+        return outcome["audit"]?.arrayValue ?? []
+    }
+}
+
+// MARK: - 通话 / 远控画面帧（与内核侧并行开发的约定方法名）
+//
+// 约定名与内核并行实现已对齐（facade_ffi.rs dispatch_call /
+// dispatch_remote_media 同名同形，含 dataBase64/startedAtMs
+// 别名）；以下包装按约定形状解析：
+//   call.request{peerId,video} -> {call{...},transportRouted?}
+//   call.respond{peerId,accept} / call.end{peerId}
+//   call.state -> {call{state,peerId,video,startedAtMs}}
+//   事件（module=call）：callRequested{peerId,peerName,video}/
+//     callAccepted/callRejected/callEnded{message}
+//     （另兼容 sync 层已有的 callOfferReceived/
+//     callAnswerReceived/callEndReceived 事件名）
+//   remote.frameLatest{peerId} -> {frame{width,height,
+//     format:"jpeg"|"png",dataBase64,atMs}|null}
+//   remote.frameStop{peerId}
+// 调用失败时 UI 必须如实报错并保留完整界面，
+// 不得假装已接通/有画面。
+
+/// 通话状态（call.state 的 call 子对象；state:
+/// idle|outgoing|incoming|active）。
+public struct CallStateInfo: Equatable, Sendable {
+    public var state: String
+    public var peerId: String?
+    public var video: Bool
+    public var startedAtMs: Int64?
+
+    public static let idle = CallStateInfo(
+        state: "idle", peerId: nil, video: false, startedAtMs: nil)
+
+    public init(state: String, peerId: String?,
+                video: Bool, startedAtMs: Int64?) {
+        self.state = state
+        self.peerId = peerId
+        self.video = video
+        self.startedAtMs = startedAtMs
+    }
+
+    public init(raw: JSONValue) {
+        state = raw["state"]?.stringValue ?? "idle"
+        peerId = raw["peerId"]?.stringValue
+        video = raw["video"]?.boolValue ?? false
+        startedAtMs = raw["startedAtMs"]?.intValue.map { Int64($0) }
+    }
+}
+
+/// 一帧远控画面（remote.frameLatest 的 frame 子对象）。
+public struct RemoteFrame: Equatable, Sendable {
+    public var width: Int
+    public var height: Int
+    public var format: String
+    public var dataBase64: String
+    public var atMs: Int64?
+
+    public init?(raw: JSONValue) {
+        guard let data = raw["dataBase64"]?.stringValue, !data.isEmpty else {
+            return nil
+        }
+        width = raw["width"]?.intValue ?? 0
+        height = raw["height"]?.intValue ?? 0
+        format = raw["format"]?.stringValue ?? "jpeg"
+        dataBase64 = data
+        atMs = raw["atMs"]?.intValue.map { Int64($0) }
+    }
+}
+
+extension LittleLawEngine {
+    /// 发起通话（约定 call.request{peerId,video}）。
+    @discardableResult
+    public func callRequest(peerId: String, video: Bool) async throws -> JSONValue {
+        try await call(
+            method: "call.request",
+            params: ["peerId": .string(peerId), "video": .bool(video)])
+    }
+
+    /// 接听/拒绝通话（约定 call.respond{peerId,accept}）。
+    @discardableResult
+    public func callRespond(peerId: String, accept: Bool) async throws -> JSONValue {
+        try await call(
+            method: "call.respond",
+            params: ["peerId": .string(peerId), "accept": .bool(accept)])
+    }
+
+    /// 挂断/取消通话（约定 call.end{peerId}，幂等）。
+    @discardableResult
+    public func callEnd(peerId: String) async throws -> JSONValue {
+        try await call(
+            method: "call.end", params: ["peerId": .string(peerId)])
+    }
+
+    /// 通话状态（约定 call.state -> {call{...}}）。
+    public func callState() async throws -> CallStateInfo {
+        let outcome = try await call(method: "call.state")
+        return CallStateInfo(raw: outcome["call"] ?? .null)
+    }
+
+    /// 静音开关同步内核（call.setMuted{muted}；内核据此
+    /// 丢弃上行音频帧，壳本地开关与内核状态一致）。
+    public func callSetMuted(_ muted: Bool) async throws {
+        _ = try await call(
+            method: "call.setMuted", params: ["muted": .bool(muted)])
+    }
+
+    /// 摄像头开关同步内核（call.setCameraOff{cameraOff}）。
+    public func callSetCameraOff(_ cameraOff: Bool) async throws {
+        _ = try await call(
+            method: "call.setCameraOff",
+            params: ["cameraOff": .bool(cameraOff)])
+    }
+
+    /// 拉取最新一帧远控画面（约定 remote.frameLatest{peerId}
+    /// -> {frame|null}；无新帧返回 nil，不是错误）。
+    public func remoteFrameLatest(peerId: String) async throws -> RemoteFrame? {
+        let outcome = try await call(
+            method: "remote.frameLatest",
+            params: ["peerId": .string(peerId)])
+        guard let frame = outcome["frame"], frame != .null else {
+            return nil
+        }
+        return RemoteFrame(raw: frame)
+    }
+
+    /// 停止画面帧推送（约定 remote.frameStop{peerId}）。
+    public func remoteFrameStop(peerId: String) async throws {
+        _ = try await call(
+            method: "remote.frameStop",
+            params: ["peerId": .string(peerId)])
     }
 }

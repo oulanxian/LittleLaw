@@ -6,7 +6,10 @@ import SwiftUI
 /// 空库真实空状态。协助入口在这里（与设备页双入口）。
 struct WorkbenchView: View {
     @EnvironmentObject private var state: AppState
-    @State private var showingScanPlaceholder = false
+    @State private var showingScan = false
+    @State private var showingPairGuide = false
+    @State private var showingFilePicker = false
+    @State private var showingClipboardPicker = false
 
     var body: some View {
         List {
@@ -65,13 +68,59 @@ struct WorkbenchView: View {
             }
         }
         .refreshable { await state.refresh() }
-        .sheet(isPresented: $showingScanPlaceholder) {
-            // 扫码配对未接相机/OOB 解码，如实占位，不假装能扫；
-            // 局域网发现配对在设备页已可用。
-            EmptyStateView(
-                title: "扫码配对未实现",
-                message: "待接入相机扫码与 OOB 解码；同一网络内可在设备页用局域网发现配对")
-                .presentationDetents([.medium])
+        .sheet(isPresented: $showingScan) {
+            ScanPairView()
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showingPairGuide) {
+            PairGuideView()
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showingFilePicker) {
+            // 已配对时发文件先选会话，进聊天页用附件发送。
+            NavigationStack {
+                List {
+                    if state.conversations.isEmpty {
+                        EmptyStateView(
+                            title: "还没有会话",
+                            message: "先配对一台设备，再发文件")
+                    } else {
+                        ForEach(state.conversations) { item in
+                            ConversationRow(item: item)
+                        }
+                    }
+                }
+                .navigationTitle("发文件给")
+            }
+            .environmentObject(state)
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            #endif
+        }
+        .sheet(isPresented: $showingClipboardPicker) {
+            NavigationStack {
+                List {
+                    ForEach(state.peers) { peer in
+                        Button {
+                            showingClipboardPicker = false
+                            Task { await state.sendClipboard(peer: peer) }
+                        } label: {
+                            HStack {
+                                Text(peer.displayName)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(state.linkText(peerId: peer.deviceId))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("同步剪贴板到")
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            #endif
         }
     }
 
@@ -104,9 +153,15 @@ struct WorkbenchView: View {
                 }
             }
             ForEach(activeFiles.prefix(3)) { message in
-                pendingRow(
-                    title: "\(Format.fileStateText(message.fileState)) · \(message.fileName ?? Format.kindTag(message.kind))",
-                    detail: "\(Format.size(message.fileSize)) · \(Format.timeMs(message.createdAtMs))")
+                NavigationLink {
+                    FileDetailView(
+                        message: message,
+                        peerLabel: state.peerName(message.senderId))
+                } label: {
+                    pendingRow(
+                        title: "\(Format.fileStateText(message.fileState)) · \(message.fileName ?? Format.kindTag(message.kind))",
+                        detail: "\(Format.size(message.fileSize)) · \(Format.timeMs(message.createdAtMs))")
+                }
             }
             if !state.unpairedDiscovered.isEmpty {
                 NavigationLink {
@@ -145,11 +200,14 @@ struct WorkbenchView: View {
             }
             Spacer()
             Button {
-                showingScanPlaceholder = true
+                showingScan = true
             } label: {
                 Image(systemName: "qrcode.viewfinder")
                     .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("扫一扫")
         }
         .padding(12)
@@ -164,8 +222,8 @@ struct WorkbenchView: View {
         let status = state.transportStatus
         guard status.running else { return "传输未运行" }
         let relay = state.transportSettings.normalizedRendezvousUrl.isEmpty
-            ? "未配置中转"
-            : (status.rendezvousConnected ? "中继已连接" : "中继未连接")
+            ? "未配置中转（仅局域网）"
+            : (status.rendezvousConnected ? "中继已连接" : "中继连接中")
         let online = state.peers.filter { state.isOnline(peerId: $0.deviceId) }.count
         return "\(state.peers.count) 台已配对 · \(online) 台在线 · \(relay)"
     }
@@ -178,25 +236,37 @@ struct WorkbenchView: View {
     }
 
     /// 快捷动作只排一排小按钮（减法定版），不重复底部 tab 已有入口。
+    /// 未配对时发文件/剪贴板/协助不跳空页无反应，给配对
+    /// 引导弹层；已配对时发文件选会话、剪贴板选设备同步。
     private var quickActions: some View {
         HStack(spacing: 8) {
             quickAction("扫码配对", "qrcode.viewfinder") {
-                showingScanPlaceholder = true
+                showingScan = true
             }
-            NavigationLink {
-                FilesView()
-            } label: {
-                quickActionLabel("发文件", "doc.badge.plus")
+            quickAction("发文件", "doc.badge.plus") {
+                if state.peers.isEmpty {
+                    showingPairGuide = true
+                } else {
+                    showingFilePicker = true
+                }
             }
-            NavigationLink {
-                DevicesView()
-            } label: {
-                quickActionLabel("剪贴板", "doc.on.clipboard")
+            quickAction("剪贴板", "doc.on.clipboard") {
+                if state.peers.isEmpty {
+                    showingPairGuide = true
+                } else {
+                    showingClipboardPicker = true
+                }
             }
-            NavigationLink {
-                AssistView()
-            } label: {
-                quickActionLabel("申请协助", "person.wave.2")
+            if state.peers.isEmpty {
+                quickAction("申请协助", "person.wave.2") {
+                    showingPairGuide = true
+                }
+            } else {
+                NavigationLink {
+                    AssistView()
+                } label: {
+                    quickActionLabel("申请协助", "person.wave.2")
+                }
             }
         }
         .listRowInsets(EdgeInsets())
@@ -278,18 +348,26 @@ struct DeviceRow: View {
     }
 }
 
-/// 设备页：已配对（我的/好友分组）+ 局域网发现未配对（可发起配对）。
+/// 设备页：已配对（我的/好友分组）+ 局域网发现未配对 +
+/// 配对新设备三入口（扫码/重新发现/手动 IP）整合一处。
+/// 发现不到时给排查清单，不只留一句空状态。
 struct DevicesView: View {
     @EnvironmentObject private var state: AppState
+    @State private var showingScan = false
+    @State private var showingMyCode = false
+    @State private var showingManual = false
 
     var body: some View {
         List {
             if state.peers.isEmpty && state.unpairedDiscovered.isEmpty {
-                EmptyStateView(
-                    title: "还没有配对设备",
-                    message: state.engineReady
-                        ? "在同一网络打开另一台设备的 LittleLaw，局域网发现后可直接配对"
-                        : "内核未连接，无法读取设备")
+                Section {
+                    EmptyStateView(
+                        title: "还没有配对设备",
+                        message: state.engineReady
+                            ? "用下面任一方式配对第一台设备"
+                            : "内核未连接，无法读取设备")
+                    discoveryChecklist
+                }
             }
             if !state.myDevices.isEmpty {
                 Section("我的设备") {
@@ -318,23 +396,221 @@ struct DevicesView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("配对") {
-                                Task { await state.requestPair(device: device) }
+                            if state.pairingInFlight.contains(device.deviceId) {
+                                Button("取消") {
+                                    Task {
+                                        await state.cancelPairRequest(
+                                            device: device)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                            } else {
+                                Button("配对") {
+                                    Task {
+                                        await state.requestPair(device: device)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
                             }
-                            .buttonStyle(.borderedProminent)
                         }
                     }
                 }
             }
-            Section {
-                Button("＋ 配对新设备（重新发现）") {
+            Section("配对新设备") {
+                Button {
+                    showingScan = true
+                } label: {
+                    IconLabel(title: "扫码配对", systemImage: "qrcode.viewfinder")
+                }
+                Button {
+                    showingMyCode = true
+                } label: {
+                    IconLabel(title: "我的二维码", systemImage: "qrcode")
+                }
+                Button {
                     Task { await state.rescanDiscovery() }
+                } label: {
+                    IconLabel(
+                        title: "重新发现局域网设备",
+                        systemImage: "antenna.radiowaves.left.and.right")
                 }
                 .disabled(!state.engineReady)
+                Button {
+                    showingManual = true
+                } label: {
+                    IconLabel(title: "手动输入 IP 配对", systemImage: "network")
+                }
+                .disabled(!state.engineReady)
+                if !state.unpairedDiscovered.isEmpty || !state.peers.isEmpty {
+                    discoveryChecklist
+                }
             }
         }
         .navigationTitle("设备")
         .refreshable { await state.refresh() }
+        .sheet(isPresented: $showingScan) {
+            ScanPairView()
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showingMyCode) {
+            ScanPairView(initialSegment: .myCode)
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showingManual) {
+            ManualPairView()
+                .environmentObject(state)
+        }
+    }
+
+    /// 发现不到设备的排查清单（真机反馈：只给空状态
+    /// 用户无从下手）。中转已配时扫码不受局域网限制。
+    private var discoveryChecklist: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("发现不到设备时检查：")
+                .font(.subheadline.weight(.semibold))
+            Text("1. 两台设备连同一 WiFi（访客网络/隔离模式会挡住互访）")
+            Text("2. 对方 LittleLaw 已打开并停留在前台")
+            #if os(iOS)
+            Text("3. 系统设置里 LittleLaw 的「本地网络」权限已开启")
+            #endif
+            Text(state.transportSettings.normalizedRendezvousUrl.isEmpty
+                ? "4. 当前未配置中转，扫码配对需同一网络；设置页可恢复默认中转"
+                : "4. 中转已配置：扫码配对不受同一网络限制，可直接扫对方二维码")
+            Text("5. 仍不行可用「手动输入 IP 配对」直连对方地址")
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 4)
+    }
+}
+
+/// 未配对引导弹层：发文件/剪贴板/协助在无设备时点开，
+/// 明确先配对并给扫码/手动 IP 入口，不跳空页。
+struct PairGuideView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingScan = false
+    @State private var showingManual = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    EmptyStateView(
+                        title: "先配对一台设备",
+                        message: "发文件、剪贴板同步和协助都需要已配对设备。扫码最快，不在同一网络也能经中转配对")
+                }
+                Section {
+                    Button {
+                        showingScan = true
+                    } label: {
+                        IconLabel(title: "扫码配对", systemImage: "qrcode.viewfinder")
+                    }
+                    Button {
+                        showingManual = true
+                    } label: {
+                        IconLabel(title: "手动输入 IP 配对", systemImage: "network")
+                    }
+                    Button {
+                        dismiss()
+                        Task { await state.rescanDiscovery() }
+                    } label: {
+                        IconLabel(
+                            title: "重新发现局域网设备",
+                            systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                }
+            }
+            .navigationTitle("配对设备")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #else
+        .frame(minWidth: 400, minHeight: 420)
+        #endif
+        .sheet(isPresented: $showingScan) {
+            ScanPairView()
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showingManual) {
+            ManualPairView()
+                .environmentObject(state)
+        }
+    }
+}
+
+/// 手动 IP 配对：输入对方局域网 IP（端口默认 47520），
+/// 直连发起配对。发现被网络/权限挡住时的兜底。
+struct ManualPairView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var host = ""
+    @State private var portText = "47520"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("对方 IP，如 192.168.1.20", text: $host)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.numbersAndPunctuation)
+                        #endif
+                    TextField("端口", text: $portText)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                } footer: {
+                    Text("在对方设备页/设置里可看到其局域网地址；端口一般不用改。发起后对方会弹窗核对安全码。")
+                }
+                Section {
+                    Button("发起配对") {
+                        let port = Int(portText) ?? 47520
+                        dismiss()
+                        Task {
+                            await state.requestPairAt(host: host, port: port)
+                        }
+                    }
+                    .disabled(host.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                }
+                Section {
+                    Text("本机地址：\(localAddressText)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("手动输入 IP")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #else
+        .frame(minWidth: 400, minHeight: 420)
+        #endif
+    }
+
+    private var localAddressText: String {
+        let addresses = AppState.localIPv4Addresses()
+        return addresses.isEmpty
+            ? "未取到（检查 WiFi 与本地网络权限）"
+            : addresses.joined(separator: "、")
     }
 }
 
@@ -374,12 +650,32 @@ struct DeviceDetailView: View {
                 } label: {
                     IconLabel(title: "远程协助", systemImage: "person.wave.2")
                 }
-                HStack {
+                Button {
+                    Task { await state.startCall(peer: peer, video: false) }
+                } label: {
                     IconLabel(title: "语音通话", systemImage: "phone")
-                    Spacer()
-                    Text("媒体未接")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await state.startCall(peer: peer, video: true) }
+                } label: {
+                    IconLabel(title: "视频通话", systemImage: "video")
+                }
+                Text("通话需对方在线；媒体管线联调中，接通状态以通话界面为准")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Section("连接操作") {
+                Button {
+                    Task { await state.ensureSession(peer: peer) }
+                } label: {
+                    IconLabel(title: "立即连接（补投排队消息）",
+                              systemImage: "antenna.radiowaves.left.and.right")
+                }
+                Button {
+                    Task { await state.forceDisconnect(peer: peer) }
+                } label: {
+                    IconLabel(title: "断开直连（不解绑）",
+                              systemImage: "xmark.circle")
                 }
             }
             Section("连接") {

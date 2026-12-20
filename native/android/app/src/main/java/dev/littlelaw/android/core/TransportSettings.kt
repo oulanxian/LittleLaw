@@ -29,7 +29,7 @@ data class TransportSettings(
      * 空 = 不连中转,只走局域网直连;config 里省略该字段,
      * 不传空字符串(内核对空串的语义未在头文件定义)。
      */
-    val rendezvousUrl: String = "",
+    val rendezvousUrl: String = DEFAULT_RENDEZVOUS_URL,
     /**
      * 壳侧策略(不进内核 config):后台是否用前台服务 + 组播锁保活。
      * 默认关(常驻通知与耗电要用户明示同意);关时仅前台持有组播锁,
@@ -85,6 +85,7 @@ data class TransportSettings(
             .putBoolean(KEY_ENABLED, enabled)
             .putBoolean(KEY_DISCOVERY_ENABLED, discoveryEnabled)
             .putString(KEY_RENDEZVOUS_URL, normalizedRendezvousUrl)
+            .putBoolean(KEY_RENDEZVOUS_INITIALIZED, true)
             .putBoolean(KEY_KEEP_ALIVE, keepAliveInBackground)
             .apply()
     }
@@ -93,20 +94,39 @@ data class TransportSettings(
         const val DEFAULT_GRPC_PORT = 47520
         const val DEFAULT_DISCOVERY_PORT = 47521
         const val DEFAULT_BIND_IP = "0.0.0.0"
+        /** 官方默认中转（与 Apple 壳一致，开箱预填）。 */
+        const val DEFAULT_RENDEZVOUS_URL = "wss://littlelaw.joywiki.cc:9443/ws"
 
         private const val PREFS_NAME = "transport"
         private const val KEY_ENABLED = "transport.enabled"
         private const val KEY_DISCOVERY_ENABLED = "transport.discoveryEnabled"
         private const val KEY_RENDEZVOUS_URL = "transport.rendezvousUrl"
         private const val KEY_KEEP_ALIVE = "transport.keepAliveInBackground"
+        private const val KEY_RENDEZVOUS_INITIALIZED =
+            "transport.rendezvousInitialized"
 
-        /** 从 SharedPreferences 读;从未写过时取默认值(启用+发现开)。 */
+        /**
+         * 从 SharedPreferences 读;从未写过时取默认值(启用+
+         * 发现开+预填官方中转)。中转口径与 Apple 壳一致:
+         * 已初始化或旧版写过 URL(含主动清空)尊重已存值,
+         * 否则预填默认,不把用户清空又填回。
+         */
         fun load(context: Context): TransportSettings {
             val prefs = prefs(context)
+            val storedUrl = if (prefs.contains(KEY_RENDEZVOUS_URL)) {
+                prefs.getString(KEY_RENDEZVOUS_URL, "") ?: ""
+            } else {
+                null
+            }
+            val initialized = prefs.getBoolean(KEY_RENDEZVOUS_INITIALIZED, false)
             return TransportSettings(
                 enabled = prefs.getBoolean(KEY_ENABLED, true),
                 discoveryEnabled = prefs.getBoolean(KEY_DISCOVERY_ENABLED, true),
-                rendezvousUrl = prefs.getString(KEY_RENDEZVOUS_URL, "") ?: "",
+                rendezvousUrl = if (initialized || storedUrl != null) {
+                    storedUrl ?: ""
+                } else {
+                    DEFAULT_RENDEZVOUS_URL
+                },
                 keepAliveInBackground = prefs.getBoolean(KEY_KEEP_ALIVE, false),
             )
         }

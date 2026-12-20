@@ -33,14 +33,15 @@ native/apple/
 │   │   ├── JSONValue.swift       # JSON 透传值 + EngineEvent
 │   │   ├── Models.swift          # EngineInfo/Peer/会话摘要 + 强类型方法
 │   │   ├── TransportSettings.swift # transport 配置/UserDefaults/状态
-│   │   └── ScreenShare.swift     # 协助能力上限 + 主控接收端接口（桩）
+│   │   └── ScreenShare.swift     # 协助能力上限 + 标注模型
 │   ├── LittleLawUI/              # SwiftUI 界面（双平台共用）
-│   │   ├── RootView.swift        # iOS 五 tab / macOS 三栏，条件编译
+│   │   ├── RootView.swift        # iOS 五 tab / macOS 两栏，条件编译
 │   │   ├── AppState.swift        # 全局状态、引擎启动、事件/tick 循环
 │   │   ├── Theme.swift           # 皮肤（只染氛围）、液态玻璃守卫、空状态
 │   │   ├── WorkbenchDevicesViews.swift   # 工作台 + 设备 + 设备详情
-│   │   ├── MessagesFilesViews.swift      # 消息 + 聊天占位 + 文件
-│   │   └── AssistSettingsViews.swift     # 协助 + 设置
+│   │   ├── MessagesFilesViews.swift      # 消息 + 聊天（媒体/语音）+ 文件
+│   │   └── AssistSettingsViews.swift     # 协助（含公网远控）+ 设置（备份/恢复）
+│   │   └── CallViews.swift       # 通话界面 + 远控画面/输入区
 │   ├── LittleLawApp/LittleLawApp.swift   # @main 入口（macOS 可 swift run）
 │   └── LittleLawBroadcast/SampleHandler.swift  # ReplayKit 扩展占位（仅 iOS 编译）
 ├── Support/
@@ -67,7 +68,8 @@ native/apple/
   AsyncStream 订阅者与闭包回调；配对请求另有
   `pairing.pendingRequests` 回放，启动/回前台主动拉，
   防「订阅晚到丢弹窗」。
-- **transport**：默认启用内核真节点（局域网发现开、中转 URL 空），
+- **transport**：默认启用内核真节点（局域网发现开、中转预填官方
+  `wss://littlelaw.joywiki.cc:9443/ws`，主动清空后尊重空值），
   设置页「网络与中转」可改启用/发现/中转 URL，保存即持久化并重建
   引擎生效；工作台与设置页展示在线台数与中继连接（数据源
   engine.info，不拿配置值冒充）。iOS 后台停 tick drain、回前台
@@ -77,8 +79,8 @@ native/apple/
   整段在串行队列内完成，期间不插入其他请求。
 - **iOS 看屏指导上限**：iOS 系统禁止注入触控/按键，被控只能
   ReplayKit 共享画面 + 主控方标注/语音指导，操作由机主本人完成。
-  UI 文案已如实标注；macOS 真控制（ScreenCaptureKit + CGEvent
-  双权限）仅占位，未实现。
+  UI 文案已如实标注；macOS 被控键鼠注入已接 CGEvent
+  （需辅助功能权限），截屏帧源待内核帧管线。
 
 ## 构建（Mac 上）
 
@@ -131,9 +133,16 @@ cd native/apple
 | XCFramework 打包与 Xcode 嵌入 | 未跑 | `./build.sh xcframework` + 真机工程 |
 | 引擎本地链路（info/allPeers/pending） | 代码已接，未运行 | `swift test` + macOS 预览看首屏 |
 | transport 配置/状态/前后台 | 代码已接，未编译未联网 | 真机看发现/中继状态/消息投递，改中转 URL 后重启引擎是否生效 |
-| 扫码配对、发文件、剪贴板、通话 | UI 占位，未实现 | 逐项接 AVFoundation/transfer/sync |
+| 扫码配对 | 已接：AVFoundation 相机 + LLQ3 分片收集/重组 + 粘贴兜底 + 我的二维码轮播；offer 入账后中转/直连回传 answer，应答码兜底。未真机验证 | 真机双机扫码（含分片帧）+ 粘贴引导码 |
+| 聊天富文本/反应/编辑/删除/搜索/收藏/置顶 | 已接 facade（entities 与 Dart 互通）；本地收藏/置顶存 UserDefaults。未编译验证 | 真机与现版互发富文本/反应/编辑 |
+| 群聊建群/成员/改名/退群/解散 | 已接 engine.*Group。未编译验证 | 真机建群与现版互通 |
+| 发文件/接收/进度/打开分享 | 已接 transfer + ShareLink。未真机验证 | 真机互传大文件看进度 |
+| 剪贴板同步 | 已接发送+接收落本机剪贴板+本地历史。未真机验证 | 双机互同步 |
+| 语音/视频通话 | UI 完整（来电/呼叫/静音/扬声器/摄像头/计时），信令按约定 call.request/respond/end/state 接；内核未上线时发起如实失败 | 待内核 call facade + WebRTC 媒体 |
+| 协助远控 | 信令/授权/断开/输入/标注已接真 facade；公网远控（ID+验证码）全接；画面帧按约定 remote.frameLatest 轮询，内核未上线时如实标注等待帧 | 待帧管线联调 |
+| App 图标 | 现版 base64 源解码生成 AppIcon/AppIconMac，package.sh 自动解码 | 打包后看主屏/Dock 图标 |
 | ReplayKit 扩展安装与推流 | 占位计数丢帧，未推流 | 真机建扩展 target 后实测内存与帧率 |
-| 主控接收端 WebRTC 媒体管线 | 接口 + 未实现桩 | 内核 remote 信令联调后接 |
+| 备份/恢复 | 壳侧数据目录导出/导入（停引擎拷贝、恢复留底回滚）已接，未真机验证 | 真机导出后删数据再恢复核对身份 |
 | macOS 托盘/自启/快捷键/真控制双权限 | 未实现 | 桌面联调阶段 |
 | 组播 entitlement 与本地网络权限 | 模板，未申请未实测 | Apple 申请 + 真机发现测试 |
 

@@ -59,8 +59,15 @@ enum class Destination(val label: String, val icon: ImageVector?, val inBottomBa
 
 @Composable
 fun LittleLawApp(repository: EngineRepository) {
-    var skinName by rememberSaveable { mutableStateOf(Skin.ORIGINAL.name) }
-    val skin = Skin.valueOf(skinName)
+    val context = androidx.compose.ui.platform.LocalContext.current
+    // 皮肤选择持久化(SharedPreferences),重启不丢。
+    var skinName by rememberSaveable {
+        mutableStateOf(
+            context.getSharedPreferences("littlelaw_ui", android.content.Context.MODE_PRIVATE)
+                .getString("skin", Skin.ORIGINAL.name) ?: Skin.ORIGINAL.name,
+        )
+    }
+    val skin = runCatching { Skin.valueOf(skinName) }.getOrDefault(Skin.ORIGINAL)
 
     LittleLawTheme(skin = skin) {
         val state by repository.state.collectAsState()
@@ -72,14 +79,13 @@ fun LittleLawApp(repository: EngineRepository) {
         var openChat by remember { mutableStateOf<ConversationItem?>(null) }
         var openPeer by remember { mutableStateOf<PeerInfo?>(null) }
         var assistTarget by remember { mutableStateOf<PeerInfo?>(null) }
+        var showScanPair by remember { mutableStateOf(false) }
+        var scanPairMyCode by remember { mutableStateOf(false) }
+        val callAlert by repository.callAlert.collectAsState()
         val snackbar = remember { SnackbarHostState() }
         val scope = rememberCoroutineScope()
         val showNotice: (String) -> Unit = { text ->
             scope.launch { snackbar.showSnackbar(text) }
-        }
-        // 未接功能统一明确提示,不做假装可用的死按钮。
-        val stub: (String) -> Unit = { feature ->
-            showNotice("「$feature」未接,见 native/android/README")
         }
         LaunchedEffect(notice) {
             val text = notice ?: return@LaunchedEffect
@@ -101,6 +107,7 @@ fun LittleLawApp(repository: EngineRepository) {
                                 destination = dest
                                 openChat = null
                                 openPeer = null
+                                showScanPair = false
                             },
                             icon = {
                                 dest.icon?.let { icon ->
@@ -130,6 +137,12 @@ fun LittleLawApp(repository: EngineRepository) {
                 val chat = openChat
                 val peer = openPeer
                 when {
+                    showScanPair -> ScanPairScreen(
+                        repository = repository,
+                        initialMyCode = scanPairMyCode,
+                        onBack = { showScanPair = false },
+                        onNotice = showNotice,
+                    )
                     chat != null -> ChatScreen(
                         conversation = chat,
                         state = state,
@@ -165,7 +178,10 @@ fun LittleLawApp(repository: EngineRepository) {
                             onOpenFiles = { destination = Destination.FILES },
                             onOpenChat = { openChat = it },
                             onOpenDevice = { openPeer = it },
-                            onStubAction = stub,
+                            onScanPair = { myCode ->
+                                scanPairMyCode = myCode
+                                showScanPair = true
+                            },
                         )
                         Destination.DEVICES -> DevicesScreen(
                             state = state,
@@ -175,12 +191,22 @@ fun LittleLawApp(repository: EngineRepository) {
                                 assistTarget = null
                                 destination = Destination.ASSIST
                             },
+                            onScanPair = { myCode ->
+                                scanPairMyCode = myCode
+                                showScanPair = true
+                            },
                         )
                         Destination.MESSAGES -> MessagesScreen(
                             state = state,
+                            repository = repository,
                             onOpenChat = { openChat = it },
+                            onNotice = showNotice,
                         )
-                        Destination.FILES -> FilesScreen(state = state)
+                        Destination.FILES -> FilesScreen(
+                            state = state,
+                            repository = repository,
+                            onNotice = showNotice,
+                        )
                         Destination.ASSIST -> AssistScreen(
                             state = state,
                             repository = repository,
@@ -191,8 +217,14 @@ fun LittleLawApp(repository: EngineRepository) {
                             state = state,
                             repository = repository,
                             skin = skin,
-                            onSkinChange = { skinName = it.name },
-                            onStubAction = stub,
+                            onSkinChange = {
+                                skinName = it.name
+                                context.getSharedPreferences(
+                                    "littlelaw_ui",
+                                    android.content.Context.MODE_PRIVATE,
+                                ).edit().putString("skin", it.name).apply()
+                            },
+                            onNotice = showNotice,
                         )
                     }
                 }
@@ -258,6 +290,26 @@ fun LittleLawApp(repository: EngineRepository) {
                 dismissButton = {
                     TextButton(onClick = {
                         repository.remoteRespond(incoming.peerId, accept = false)
+                    }) { Text("拒绝") }
+                },
+            )
+        }
+
+        // 来电弹窗(callRequested 事件;接听/拒绝走 call.respond)。
+        callAlert?.let { peerId ->
+            val callerName = ready?.peerName(peerId) ?: peerId.take(8) + "…"
+            AlertDialog(
+                onDismissRequest = { repository.dismissCallAlert() },
+                title = { Text("来电") },
+                text = { Text("「$callerName」请求与你通话") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        repository.callRespond(peerId, accept = true)
+                    }) { Text("接听") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        repository.callRespond(peerId, accept = false)
                     }) { Text("拒绝") }
                 },
             )

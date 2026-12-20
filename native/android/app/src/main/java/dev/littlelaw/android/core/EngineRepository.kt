@@ -165,6 +165,44 @@ data class RemoteIncoming(
     val reason: String = "",
 )
 
+/** 公网临时协助状态(remote.publicInfo 的 public 对象子集)。 */
+data class PublicRemoteInfo(
+    val publicId: String = "",
+    val aliasConnected: Boolean = false,
+    val codeIssued: Boolean = false,
+    val codeExpiresMs: Long = 0,
+    val requireClickConfirm: Boolean = true,
+    val hostState: String = "idle",
+)
+
+/**
+ * 通话状态(约定 facade call.state -> {call{...}},与 Apple 壳
+ * 同名同形;内核尚未提供 call.* 时 state 恒 idle 且 [unavailable]
+ * 带内核报错原文,界面如实展示,不假装已拨通)。
+ */
+data class CallStateInfo(
+    val state: String = "idle",
+    val peerId: String = "",
+    val video: Boolean = false,
+    val startedAtMs: Long = 0,
+    val unavailable: String? = null,
+)
+
+/** 一帧远控画面(约定 remote.frameLatest -> {frame|null})。 */
+data class RemoteFrameInfo(
+    val width: Int,
+    val height: Int,
+    val format: String,
+    val dataBase64: String,
+    val atMs: Long = 0,
+)
+
+/** 扫码/粘贴引导码处理结果;answerBlob 非空表示需对方扫应答码兜底。 */
+data class ScanPairOutcome(
+    val message: String,
+    val answerBlob: String? = null,
+)
+
 sealed interface EngineState {
     data object Loading : EngineState
     data class Ready(
@@ -180,6 +218,7 @@ sealed interface EngineState {
         /** fileId -> [doneBytes,totalBytes](transfer progress 事件)。 */
         val transferProgress: Map<String, List<Long>> = emptyMap(),
         val remote: RemoteStateInfo = RemoteStateInfo(),
+        val publicRemote: PublicRemoteInfo = PublicRemoteInfo(),
         val remoteLog: List<String> = emptyList(),
         /** 单项拉取失败原因拼接(逐项如实标注,不静默)。 */
         val loadError: String? = null,
@@ -253,6 +292,14 @@ class EngineRepository(context: Context) {
     /** 一次性提示(配对/发送结果与失败原因),App 层 Snackbar 展示。 */
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    /** 通话状态(call.state 约定;内核未提供时带 unavailable 原因)。 */
+    private val _callState = MutableStateFlow(CallStateInfo())
+    val callState: StateFlow<CallStateInfo> = _callState.asStateFlow()
+
+    /** 来电弹窗(callRequested 事件的 peerId;接听/拒绝后清)。 */
+    private val _callAlert = MutableStateFlow<String?>(null)
+    val callAlert: StateFlow<String?> = _callAlert.asStateFlow()
 
     /** 协助权限开关(随 remote.request/respond 的 permissions 发出,
      *  与 Qt 壳默认一致:操作关、剪贴板/文件开)。 */
@@ -412,7 +459,28 @@ class EngineRepository(context: Context) {
         for (i in 0 until events.length()) {
             val event = events.optJSONObject(i) ?: continue
             when (event.optString("type")) {
-                "pairRequested" -> relevant = true
+                "pairRequested" -> {
+                    if (!foreground) {
+                        val pending = event.optJSONObject("pending")
+                        val name = pending?.optJSONObject("requester")
+                            ?.optString("deviceName")?.ifEmpty { null }
+                            ?: "未知设备"
+                        notifyIfEnabled(
+                            NotificationPrefs.KEY_PAIR,
+                            "配对请求", "「$name」请求与你配对,打开 LittleLaw 核对安全码",
+                        )
+                    }
+                    relevant = true
+                }
+                "messageAdded" -> {
+                    if (!foreground) {
+                        notifyIfEnabled(
+                            NotificationPrefs.KEY_MESSAGE,
+                            "新消息", "你有一条新消息,打开 LittleLaw 查看",
+                        )
+                    }
+                    relevant = true
+                }
                 "pairCompleted" -> {
                     val accepted = event.optBoolean("accepted")
                     showNotice(
@@ -428,11 +496,52 @@ class EngineRepository(context: Context) {
                     )
                     relevant = true
                 }
+                "answerDeliveryResult" -> {
+                    // 扫码配对直连回传应答的结果(异步拨号回报)。
+                    showNotice(
+                        if (event.optBoolean("ok")) {
+                            "配对应答已直连回传对方"
+                        } else {
+                            "应答直连回传失败:${event.optString("message")};" +
+                                "请让对方扫应答码完成双向配对"
+                        },
+                    )
+                    relevant = true
+                }
+                "callRequested", "callAccepted", "callRejected",
+                "callEnded", "callStateChanged" -> {
+                    // 约定 call.* 事件(内核接入后推送);状态以
+                    // call.state 拉取为准,这里只触发刷新+提示。
+                    val peerId = event.optString("peerId")
+                    when (event.optString("type")) {
+                        "callRequested" -> {
+                            _callAlert.value = peerId
+                            showNotice("${peerNameOf(peerId)} 请求通话")
+                        }
+                        "callAccepted" -> showNotice("对方已接听")
+                        "callRejected" -> {
+                            _callAlert.value = null
+                            showNotice("对方拒绝了通话")
+                        }
+                        "callEnded" -> {
+                            _callAlert.value = null
+                            showNotice("通话已结束")
+                        }
+                    }
+                    refreshCallState()
+                    relevant = true
+                }
                 "remoteRequested" -> {
                     val peerId = event.optString("peerId")
                     val name = event.optString("peerName")
                         .ifEmpty { peerNameOf(peerId) }
                     appendRemoteLog("收到 $name 的协助请求,等待你授权")
+                    if (!foreground) {
+                        notifyIfEnabled(
+                            NotificationPrefs.KEY_REMOTE,
+                            "协助请求", "「$name」请求查看你的屏幕,打开 LittleLaw 授权",
+                        )
+                    }
                     _remoteAlert.value = RemoteIncoming(
                         peerId = peerId,
                         peerName = name,
@@ -473,12 +582,9 @@ class EngineRepository(context: Context) {
                     relevant = true
                 }
                 "remoteInput" -> {
-                    // 门控通过的键鼠事件交平台注入层;注入接线未完成,
-                    // 只记一次日志如实标注,不假装已操作。
-                    if (!remoteInputLogged) {
-                        remoteInputLogged = true
-                        appendRemoteLog("收到对方操作事件(本机注入未接,未执行)")
-                    }
+                    // 内核门控通过的键鼠事件交壳侧注入:再过
+                    // RemoteGate(Active sessionId)后无障碍注入。
+                    injectRemoteInput(event.optJSONObject("event"))
                 }
                 "progress" -> {
                     val fileId = event.optString("fileId")
@@ -498,7 +604,7 @@ class EngineRepository(context: Context) {
                     if (!deviceId.isNullOrEmpty() && !known) relevant = true
                 }
                 "peersChanged", "peerPaired", "peerRemoved",
-                "messageAdded", "messagesDeleted", "receiptsUpdated",
+                "messagesDeleted", "receiptsUpdated",
                 "reactionsChanged", "messageStateChanged", "profileReceived",
                 "groupSynced", "groupAvatarReceived", "unpairNoticeReceived",
                 "fileMessageArrived", "fileCancelled", "fileStateChanged",
@@ -617,6 +723,9 @@ class EngineRepository(context: Context) {
             val remote = fetch("remote.state", RemoteStateInfo()) {
                 parseRemoteState(current.call("remote.state"))
             }
+            val publicRemote = fetch("remote.publicInfo", PublicRemoteInfo()) {
+                parsePublicRemote(current.call("remote.publicInfo"))
+            }
             _state.value = EngineState.Ready(
                 self = self,
                 peers = peers,
@@ -629,6 +738,7 @@ class EngineRepository(context: Context) {
                 fileStatsBytes = stats.optLong("bytes"),
                 transferProgress = transferProgress.toMap(),
                 remote = remote,
+                publicRemote = publicRemote,
                 remoteLog = synchronized(remoteLogLines) { remoteLogLines.toList() },
                 loadError = errors.takeIf { it.isNotEmpty() }?.joinToString(";"),
                 transport = TransportStatus.fromInfo(info),
@@ -1020,6 +1130,13 @@ class EngineRepository(context: Context) {
             }.fold(
                 onSuccess = {
                     _remoteAlert.value = null
+                    // 壳侧门控与内核授权同步:接受即批准 Pending
+                    // (注入通道开启),拒绝即清门控。
+                    if (accept) {
+                        RemoteSessionController.approve()
+                    } else {
+                        RemoteSessionController.deny()
+                    }
                     appendRemoteLog(
                         if (accept) "已接受 ${peerNameOf(peerId)} 的协助请求"
                         else "已拒绝 ${peerNameOf(peerId)} 的协助请求",
@@ -1057,6 +1174,817 @@ class EngineRepository(context: Context) {
             _remoteAlert.value = null
             refreshInternal()
             showNotice("协助会话已结束")
+        }
+    }
+
+    // ---- 扫码/引导码配对(OOB,与 Apple 壳同流程) ----
+
+    private fun dataDirFile(): File =
+        File(appContext.filesDir, "littlelaw").apply { mkdirs() }
+
+    /** 本机局域网 IPv4(非回环/非链路本地);取不到返回空靠中转兜底。 */
+    private fun localIPv4Addresses(): List<String> {
+        val result = mutableListOf<String>()
+        runCatching {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addresses = iface.inetAddresses
+                while (addresses.hasMoreElements()) {
+                    val addr = addresses.nextElement()
+                    if (addr is java.net.Inet4Address &&
+                        !addr.isLoopbackAddress && !addr.isLinkLocalAddress
+                    ) {
+                        addr.hostAddress?.let {
+                            if (it !in result) result.add(it)
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /** 组装本机 OOB 引导包(offer/answer);字段与 Apple/Dart 一致。 */
+    private fun makeOobBlob(
+        current: LlCore.Engine, type: String, token: String,
+    ): String {
+        val info = current.call("pairing.myInfo").optJSONObject("info")
+            ?: throw LlCoreException(-103, "pairing.myInfo", "内核未返回 info")
+        val port = info.optInt("port", TransportSettings.DEFAULT_GRPC_PORT)
+        val relay = _transportSettings.value.normalizedRendezvousUrl
+        val apiJson = JSONObject()
+            .put("type", type)
+            .put("deviceId", info.optString("deviceId"))
+            .put("deviceName", info.optString("deviceName"))
+            .put("platform", info.optString("platform"))
+            .put("fingerprint", info.optString("certFingerprint"))
+            .put("deviceModel", info.optString("deviceModel"))
+            .put("certDer", info.optString("certDerBase64"))
+            .put("token", token)
+            .put("sdp", JSONObject.NULL)
+            .put("candidates", JSONArray())
+            .put(
+                "rendezvousUrl",
+                if (relay.isEmpty()) JSONObject.NULL else relay,
+            )
+            .put(
+                "addresses",
+                JSONArray(localIPv4Addresses().map { "$it:$port" }),
+            )
+            .put("createdAtMs", System.currentTimeMillis())
+        return LlCore.oobEncode(apiJson)
+    }
+
+    /**
+     * 生成本机配对引导码(pairing.beginRemoteOffer + myInfo 组装
+     * offer)。10 分钟有效;重复生成使上一份失效(内核只保留一份)。
+     */
+    fun makeOfferBlob(onResult: (String?, String?) -> Unit) {
+        val current = engineOrNotice()
+            ?: return onResult(null, "内核未连接,无法生成配对二维码")
+        scope.launch {
+            val result = runCatching {
+                val token = current.call("pairing.beginRemoteOffer")
+                    .optString("offerToken")
+                check(token.isNotEmpty()) { "pairing.beginRemoteOffer 未返回 offerToken" }
+                makeOobBlob(current, "offer", token)
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it, null) },
+                    onFailure = { onResult(null, "生成配对二维码失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    /** 放弃进行中的邀请(pairing.cancelRemoteOffer)。 */
+    fun cancelRemoteOffer() {
+        val current = engine ?: return
+        scope.launch { runCatching { current.call("pairing.cancelRemoteOffer") } }
+    }
+
+    /**
+     * 处理扫到/粘贴的引导码:offer 入账后组 answer,优先经中转
+     * 推回(对方声明的中转与本机一致且已连接),否则直连回传其
+     * addresses(异步,结果经 answerDeliveryResult 事件);自动
+     * 回传未确认时返回 answerBlob 供界面展示应答码兜底。
+     * answer 直接入账(令牌回显校验在内核)。
+     */
+    fun acceptScannedBlob(
+        text: String,
+        onResult: (ScanPairOutcome?, String?) -> Unit,
+    ) {
+        val current = engineOrNotice()
+            ?: return onResult(null, "内核未连接,无法配对")
+        scope.launch {
+            val result = runCatching {
+                // base45 字母表含空格,只剥换行类空白,不 trim 空格。
+                val blob = text.replace("\r", "").replace("\n", "")
+                    .replace("\t", "")
+                check(blob.isNotEmpty()) { "引导码为空" }
+                val decoded = LlCore.oobDecode(blob)
+                val type = decoded.optString("type")
+                val peerName = decoded.optString("deviceName")
+                    .ifEmpty { "对方设备" }
+                when (type) {
+                    "answer" -> {
+                        current.call(
+                            "pairing.acceptRemoteAnswer",
+                            JSONObject().put("blob", blob),
+                        )
+                        refreshInternal()
+                        ScanPairOutcome("已与「$peerName」配对成功")
+                    }
+                    "offer" -> {
+                        current.call(
+                            "pairing.acceptRemoteOffer",
+                            JSONObject().put("blob", blob),
+                        )
+                        refreshInternal()
+                        val token = decoded.optString("token")
+                        val answer = makeOobBlob(current, "answer", token)
+                        val offerRelay = decoded.optString("rendezvousUrl")
+                        val myRelay =
+                            _transportSettings.value.normalizedRendezvousUrl
+                        val relayConnected = (_state.value as? EngineState.Ready)
+                            ?.transport?.rendezvousConnected == true
+                        val peerId = decoded.optString("deviceId")
+                        if (offerRelay.isNotEmpty() && offerRelay == myRelay &&
+                            relayConnected && peerId.isNotEmpty()
+                        ) {
+                            val sent = runCatching {
+                                current.call(
+                                    "rendezvous.sendPairAnswer",
+                                    JSONObject().put("to", peerId)
+                                        .put("blob", answer),
+                                )
+                            }
+                            if (sent.isSuccess) {
+                                return@runCatching ScanPairOutcome(
+                                    "已与「$peerName」配对,应答已通过中转回传",
+                                )
+                            }
+                            // 中转回传失败继续直连/人工,不吞原因:
+                            // 最终文案会说明需对方扫应答码。
+                        }
+                        val fingerprint = decoded.optString("fingerprint")
+                        var directAttempts = 0
+                        val addresses = decoded.optJSONArray("addresses")
+                        if (addresses != null) {
+                            for (i in 0 until addresses.length()) {
+                                val address = addresses.optString(i)
+                                val split = address.lastIndexOf(':')
+                                if (split <= 0) continue
+                                val host = address.substring(0, split)
+                                val port = address.substring(split + 1)
+                                    .toIntOrNull() ?: continue
+                                val started = runCatching {
+                                    current.call(
+                                        "pairing.deliverAnswerAt",
+                                        JSONObject()
+                                            .put("host", host)
+                                            .put("port", port)
+                                            .put("answerBlob", answer)
+                                            .put(
+                                                "expectedFingerprint",
+                                                fingerprint,
+                                            ),
+                                    )
+                                }
+                                if (started.isSuccess) directAttempts++
+                            }
+                        }
+                        ScanPairOutcome(
+                            message = if (directAttempts > 0) {
+                                "已与「$peerName」配对,正在自动回传应答;" +
+                                    "若对方未收到,让对方扫下面的应答码"
+                            } else {
+                                "已与「$peerName」配对,请让对方扫下面的应答码完成双向配对"
+                            },
+                            answerBlob = answer,
+                        )
+                    }
+                    else -> throw IllegalStateException(
+                        "引导码类型未知(type=${type.ifEmpty { "空" }})," +
+                            "请确认扫的是 LittleLaw 配对码",
+                    )
+                }
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it, null) },
+                    onFailure = { onResult(null, "配对失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    /** 手动 IP 配对(发现不到时兜底):先探测再直连发起配对。 */
+    fun requestPairAt(host: String, port: Int) {
+        val current = engineOrNotice() ?: return
+        val trimmed = host.trim()
+        if (trimmed.isEmpty() || port !in 1..65535) {
+            showNotice("请输入对方的局域网 IP 和端口(默认 47520)")
+            return
+        }
+        scope.launch {
+            runCatching { current.call("engine.probeDevice", JSONObject().put("host", trimmed)) }
+            runCatching {
+                current.call(
+                    "pairing.requestPair",
+                    JSONObject().put("host", trimmed).put("port", port),
+                )
+            }.fold(
+                onSuccess = {
+                    showNotice("已向 $trimmed:$port 发起配对,等对方确认安全码")
+                },
+                onFailure = {
+                    showNotice(
+                        "手动 IP 配对失败:${it.message}。" +
+                            "请确认对方 LittleLaw 已打开、IP/端口正确、同一网络",
+                    )
+                },
+            )
+        }
+    }
+
+    // ---- 群组(engine.createGroup 等 live facade) ----
+
+    fun createGroup(name: String, memberIds: List<String>) {
+        val current = engineOrNotice() ?: return
+        if (name.isBlank()) {
+            showNotice("群名不能为空")
+            return
+        }
+        scope.launch {
+            runCatching {
+                current.call(
+                    "engine.createGroup",
+                    JSONObject().put("name", name.trim())
+                        .put("memberDeviceIds", JSONArray(memberIds)),
+                )
+            }.fold(
+                onSuccess = {
+                    refreshInternal()
+                    showNotice("群「${name.trim()}」已创建")
+                },
+                onFailure = { showNotice("创建群失败:${it.message}") },
+            )
+        }
+    }
+
+    fun renameGroup(groupId: String, name: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "engine.renameGroup",
+                    JSONObject().put("groupId", groupId).put("name", name.trim()),
+                )
+            }.fold(
+                onSuccess = { refreshInternal(); showNotice("群已改名") },
+                onFailure = { showNotice("群改名失败:${it.message}") },
+            )
+        }
+    }
+
+    fun leaveGroup(groupId: String, dissolve: Boolean) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    if (dissolve) "engine.dissolveGroup" else "engine.leaveGroup",
+                    JSONObject().put("groupId", groupId),
+                )
+            }.fold(
+                onSuccess = {
+                    refreshInternal()
+                    showNotice(if (dissolve) "群已解散" else "已退出群")
+                },
+                onFailure = {
+                    showNotice("${if (dissolve) "解散群" else "退群"}失败:${it.message}")
+                },
+            )
+        }
+    }
+
+    // ---- 消息操作与搜索 ----
+
+    /** 全文搜索(store.searchMessages);结果回调消息列表。 */
+    fun searchMessages(
+        query: String,
+        onResult: (List<ChatMessage>, String?) -> Unit,
+    ) {
+        val current = engine
+            ?: return onResult(emptyList(), "内核未连接,无法搜索")
+        if (query.isBlank()) return onResult(emptyList(), null)
+        scope.launch {
+            val result = runCatching {
+                parseMessages(
+                    current.call(
+                        "store.searchMessages",
+                        JSONObject().put("query", query.trim())
+                            .put("limit", 100),
+                    ),
+                )
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it, null) },
+                    onFailure = { onResult(emptyList(), "搜索失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    fun editMessage(msgId: String, text: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "sync.editMessage",
+                    JSONObject().put("msgId", msgId).put("text", text),
+                )
+            }.fold(
+                onSuccess = { refreshInternal() },
+                onFailure = { showNotice("编辑消息失败:${it.message}") },
+            )
+        }
+    }
+
+    fun deleteMessage(conversation: ConversationItem, msgId: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                if (conversation.isGroup) {
+                    current.call(
+                        "sync.deleteGroupMessages",
+                        JSONObject().put("groupId", conversation.groupId)
+                            .put("msgIds", JSONArray(listOf(msgId))),
+                    )
+                } else {
+                    current.call(
+                        "sync.deleteMessages",
+                        JSONObject().put("peerId", conversation.peerId)
+                            .put("msgIds", JSONArray(listOf(msgId))),
+                    )
+                }
+            }.fold(
+                onSuccess = { refreshInternal(); showNotice("消息已删除") },
+                onFailure = { showNotice("删除消息失败:${it.message}") },
+            )
+        }
+    }
+
+    fun setReaction(conversation: ConversationItem, msgId: String, emoji: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "sync.setReaction",
+                    JSONObject().put("convKey", conversation.convKey)
+                        .put("msgId", msgId).put("emoji", emoji),
+                )
+            }.onFailure { showNotice("回应失败:${it.message}") }
+        }
+    }
+
+    fun resendMessage(msgId: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "sync.resendMessage",
+                    JSONObject().put("msgId", msgId),
+                )
+            }.fold(
+                onSuccess = { refreshInternal(); showNotice("已重新发送") },
+                onFailure = { showNotice("重发失败:${it.message}") },
+            )
+        }
+    }
+
+    /** 群剪贴板同步(sync.sendGroupClipboard)。 */
+    fun sendGroupClipboard(groupId: String, text: String) {
+        val current = engineOrNotice() ?: return
+        if (text.isEmpty()) {
+            showNotice("本机剪贴板没有文本,未同步")
+            return
+        }
+        scope.launch {
+            runCatching {
+                current.call(
+                    "sync.sendGroupClipboard",
+                    JSONObject().put("groupId", groupId).put("text", text),
+                )
+            }.fold(
+                onSuccess = { showNotice("剪贴板已同步到群成员") },
+                onFailure = { showNotice("同步剪贴板失败:${it.message}") },
+            )
+        }
+    }
+
+    // ---- 文件接收/取消 ----
+
+    /** 手动拉取文件(transfer.receiveFile;自动接收关时用)。 */
+    fun receiveFile(peerId: String, msgId: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "transfer.receiveFile",
+                    JSONObject().put("peerId", peerId).put("msgId", msgId),
+                )
+            }.fold(
+                onSuccess = { showNotice("已开始接收文件") },
+                onFailure = { showNotice("接收文件失败:${it.message}") },
+            )
+        }
+    }
+
+    fun cancelReceive(fileId: String) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "transfer.cancelReceive",
+                    JSONObject().put("fileId", fileId),
+                )
+            }.fold(
+                onSuccess = { refreshInternal(); showNotice("已取消接收") },
+                onFailure = { showNotice("取消接收失败:${it.message}") },
+            )
+        }
+    }
+
+    // ---- 通话(约定 call.*;内核未提供时如实报错) ----
+
+    fun refreshCallState() {
+        val current = engine ?: return
+        scope.launch {
+            runCatching { current.call("call.state") }.fold(
+                onSuccess = { outcome ->
+                    val call = outcome.optJSONObject("call")
+                    _callState.value = CallStateInfo(
+                        state = call?.optString("state", "idle") ?: "idle",
+                        peerId = call?.optString("peerId") ?: "",
+                        video = call?.optBoolean("video") ?: false,
+                        startedAtMs = call?.optLong("startedAtMs") ?: 0,
+                    )
+                },
+                onFailure = {
+                    _callState.value = CallStateInfo(unavailable = it.message)
+                },
+            )
+        }
+    }
+
+    fun callRequest(peer: PeerInfo, video: Boolean) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "call.request",
+                    JSONObject().put("peerId", peer.deviceId)
+                        .put("video", video),
+                )
+            }.fold(
+                onSuccess = {
+                    _callState.value = CallStateInfo(
+                        state = "requesting", peerId = peer.deviceId,
+                        video = video,
+                    )
+                    showNotice("正在呼叫 ${peer.displayName}…")
+                },
+                onFailure = {
+                    _callState.value = CallStateInfo(unavailable = it.message)
+                    showNotice("通话未发出:${it.message}")
+                },
+            )
+        }
+    }
+
+    fun callRespond(peerId: String, accept: Boolean) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "call.respond",
+                    JSONObject().put("peerId", peerId).put("accept", accept),
+                )
+            }.fold(
+                onSuccess = {
+                    _callAlert.value = null
+                    refreshCallState()
+                },
+                onFailure = { showNotice("通话回应未发出:${it.message}") },
+            )
+        }
+    }
+
+    fun callEnd(peerId: String) {
+        val current = engine ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "call.end",
+                    JSONObject().put("peerId", peerId),
+                )
+            }
+            _callAlert.value = null
+            _callState.value = CallStateInfo()
+        }
+    }
+
+    fun dismissCallAlert() {
+        _callAlert.value = null
+    }
+
+    // ---- 远控画面帧(约定 remote.frameLatest/frameStop) ----
+
+    /** 拉最新一帧;无新帧返回 null 不是错误,内核未提供抛错带原因。 */
+    suspend fun remoteFrameLatest(peerId: String): RemoteFrameInfo? {
+        val current = engine
+            ?: throw LlCoreException(-102, "remote.frameLatest", "引擎未启动")
+        return withContext(Dispatchers.IO) {
+            val outcome = current.call(
+                "remote.frameLatest",
+                JSONObject().put("peerId", peerId),
+            )
+            val frame = outcome.optJSONObject("frame") ?: return@withContext null
+            val data = frame.optString("dataBase64")
+            if (data.isEmpty()) return@withContext null
+            RemoteFrameInfo(
+                width = frame.optInt("width"),
+                height = frame.optInt("height"),
+                format = frame.optString("format", "jpeg"),
+                dataBase64 = data,
+                atMs = frame.optLong("atMs"),
+            )
+        }
+    }
+
+    fun remoteFrameStop(peerId: String) {
+        val current = engine ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "remote.frameStop",
+                    JSONObject().put("peerId", peerId),
+                )
+            }
+        }
+    }
+
+    // ---- 公网临时协助(remote.public*) ----
+
+    /** 开启临时协助并签发一次性验证码;回调 (publicId, code, error)。 */
+    fun publicEnable(onResult: (String?, String?, String?) -> Unit) {
+        val current = engineOrNotice()
+            ?: return onResult(null, null, "内核未连接")
+        scope.launch {
+            val result = runCatching {
+                current.call(
+                    "remote.publicEnable",
+                    JSONObject().put("requireClickConfirm", true)
+                        .put("permissions", permissionsJson()),
+                )
+            }
+            refreshInternal()
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = {
+                        onResult(
+                            it.optString("publicId"), it.optString("code"), null,
+                        )
+                    },
+                    onFailure = { onResult(null, null, "开启临时协助失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    fun publicIssueCode(onResult: (String?, String?) -> Unit) {
+        val current = engineOrNotice() ?: return onResult(null, "内核未连接")
+        scope.launch {
+            val result = runCatching { current.call("remote.publicIssueCode") }
+            refreshInternal()
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it.optString("code"), null) },
+                    onFailure = { onResult(null, "签发验证码失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    fun publicDisable() {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching { current.call("remote.publicDisable") }.fold(
+                onSuccess = {
+                    refreshInternal()
+                    showNotice("临时协助已关闭,验证码已作废")
+                },
+                onFailure = { showNotice("关闭临时协助失败:${it.message}") },
+            )
+        }
+    }
+
+    /** 用对方 9 位 ID + 一次性验证码申请临时协助。 */
+    fun publicRequest(deviceId: String, code: String) {
+        val current = engineOrNotice() ?: return
+        if (deviceId.isBlank() || code.isBlank()) {
+            showNotice("请输入对方的 9 位协助 ID 和一次性验证码")
+            return
+        }
+        scope.launch {
+            runCatching {
+                current.call(
+                    "remote.publicRequest",
+                    JSONObject().put("deviceId", deviceId.trim())
+                        .put("code", code.trim())
+                        .put("permissions", permissionsJson()),
+                )
+            }.fold(
+                onSuccess = {
+                    appendRemoteLog("已向临时协助 ID $deviceId 发出申请")
+                    refreshInternal()
+                    showNotice("临时协助申请已发出,等待对方确认")
+                },
+                onFailure = { showNotice("临时协助申请未发出:${it.message}") },
+            )
+        }
+    }
+
+    fun publicRespond(accept: Boolean) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "remote.publicRespond",
+                    JSONObject().put("accept", accept)
+                        .put("permissions", permissionsJson()),
+                )
+            }.fold(
+                onSuccess = {
+                    refreshInternal()
+                    showNotice(if (accept) "已接受临时协助" else "已拒绝临时协助")
+                },
+                onFailure = { showNotice("临时协助回应未发出:${it.message}") },
+            )
+        }
+    }
+
+    fun publicEnd() {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching { current.call("remote.publicEnd") }.fold(
+                onSuccess = { refreshInternal(); showNotice("临时协助已结束") },
+                onFailure = { showNotice("结束临时协助失败:${it.message}") },
+            )
+        }
+    }
+
+    // ---- 备份与恢复(停引擎 -> 打包/换文件 -> 重启引擎) ----
+
+    /**
+     * 导出加密备份。备份期间引擎短暂停机(连接中断数秒),
+     * 完成后自动重启。回调 (LLBK 字节, error)。
+     */
+    fun exportBackup(passphrase: String, onResult: (ByteArray?, String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                stopEngineForBackup()
+                try {
+                    BackupManager.createBackup(dataDirFile(), passphrase)
+                } finally {
+                    restartEngine()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it, null) },
+                    onFailure = { onResult(null, "备份失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    /**
+     * 恢复加密备份:先解密校验(不动数据),通过后停引擎换文件
+     * (带回滚)再重启。恢复会覆盖本机身份与消息库。
+     */
+    fun restoreBackup(
+        packed: ByteArray, passphrase: String,
+        onResult: (String?) -> Unit,
+    ) {
+        scope.launch {
+            val result = runCatching {
+                val contents = BackupManager.decodeBackup(packed, passphrase)
+                stopEngineForBackup()
+                try {
+                    BackupManager.applyRestore(dataDirFile(), contents)
+                } finally {
+                    restartEngine()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(null) },
+                    onFailure = { onResult("恢复失败:${it.message}") },
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    private fun stopEngineForBackup() {
+        pollJob?.cancel()
+        pollJob = null
+        engine?.close()
+        engine = null
+    }
+
+    /**
+     * 远控输入注入:mouse_button 按下=点按,wheel=滑动,
+     * text_input=文本注入,clipboard=写本机剪贴板(权限开时)。
+     * 全部先过 RemoteGate Active 会话;无障碍未开/门控拒绝只
+     * 记一次日志如实标注,不假装已操作。
+     */
+    private fun injectRemoteInput(event: JSONObject?) {
+        if (event == null) return
+        val sessionId = RemoteSessionController.gate.activeSessionId()
+        if (sessionId == null) {
+            if (!remoteInputLogged) {
+                remoteInputLogged = true
+                appendRemoteLog("收到对方操作事件,但本机门控未批准,未执行")
+            }
+            return
+        }
+        val kind = event.optString("kind")
+        val x = event.optDouble("x", -1.0).toFloat()
+        val y = event.optDouble("y", -1.0).toFloat()
+        val result: RemoteGate.Result? = when (kind) {
+            "mouse_button" -> if (event.optBoolean("pressed")) {
+                RemoteSessionController.injectTap(sessionId, x, y)
+            } else {
+                null
+            }
+            "wheel" -> {
+                val dy = event.optLong("deltaYMilli") / 1000f
+                val toY = (y - dy * 0.1f).coerceIn(0f, 1f)
+                RemoteSessionController.injectSwipe(
+                    sessionId, x, y, x, toY, 300,
+                )
+            }
+            "text_input" -> RemoteSessionController.injectText(
+                sessionId, event.optString("text"),
+            )
+            "clipboard" -> {
+                if (permClipboard) {
+                    val data = android.util.Base64.decode(
+                        event.optString("dataBase64"),
+                        android.util.Base64.DEFAULT,
+                    )
+                    val clipboard = appContext.getSystemService(
+                        android.content.ClipboardManager::class.java,
+                    )
+                    clipboard?.setPrimaryClip(
+                        android.content.ClipData.newPlainText(
+                            "LittleLaw", String(data, Charsets.UTF_8),
+                        ),
+                    )
+                    appendRemoteLog("已同步对方剪贴板到本机")
+                }
+                null
+            }
+            "key" -> {
+                // code 为 Qt::Key 语义;只映射全局键,其余如实标注。
+                when (event.optInt("code")) {
+                    0x01000000 -> RemoteSessionController.injectGlobalAction(
+                        sessionId,
+                        dev.littlelaw.android.remote.RemoteAccessibilityService
+                            .GlobalAction.BACK,
+                    )
+                    else -> null
+                }
+            }
+            else -> null
+        }
+        if (result is RemoteGate.Result.Rejected && !remoteInputLogged) {
+            remoteInputLogged = true
+            appendRemoteLog("对方操作未执行:${result.detail}")
+        }
+    }
+
+    private fun notifyIfEnabled(key: String, title: String, text: String) {
+        if (NotificationPrefs.isEnabled(appContext, key)) {
+            dev.littlelaw.android.remote.RemoteNotifications
+                .postAlert(appContext, title, text)
         }
     }
 
@@ -1301,6 +2229,18 @@ class EngineRepository(context: Context) {
             pendingSafetyCode = pending?.optString("safetyCode") ?: "",
             queuedSignals = remote.optInt("queuedSignals"),
             transportRouted = remote.optBoolean("transportRouted", true),
+        )
+    }
+
+    private fun parsePublicRemote(outcome: JSONObject): PublicRemoteInfo {
+        val pub = outcome.optJSONObject("public") ?: return PublicRemoteInfo()
+        return PublicRemoteInfo(
+            publicId = pub.optString("publicId"),
+            aliasConnected = pub.optBoolean("aliasConnected"),
+            codeIssued = pub.optBoolean("codeIssued"),
+            codeExpiresMs = pub.optLong("codeExpiresMs"),
+            requireClickConfirm = pub.optBoolean("requireClickConfirm", true),
+            hostState = pub.optString("hostState", "idle"),
         )
     }
 

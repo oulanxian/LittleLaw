@@ -2,6 +2,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFont>
+#include <QIcon>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -24,6 +25,9 @@ int main(int argc, char *argv[]) {
   QApplication app(argc, argv);
   QApplication::setOrganizationName(QStringLiteral("LittleLaw"));
   QApplication::setApplicationName(QStringLiteral("LittleLaw"));
+  // 窗口/任务栏图标:现版二次元图标,经 resources.qrc 内嵌
+  // (PNG 由 decode_icons.sh 从 base64 源解码生成)。
+  QApplication::setWindowIcon(QIcon(QStringLiteral(":/icon.png")));
 
   QFont font(QStringLiteral("Noto Sans CJK SC"));
   font.setPixelSize(13);
@@ -114,8 +118,19 @@ int main(int argc, char *argv[]) {
   transport.discoveryPort = parser.value(discOpt).toInt();
   transport.discoveryTargets = parser.values(targetOpt);
   // 中转 URL:设置页保存值(QSettings)为默认,命令行可覆盖。
-  transport.rendezvousUrl =
-      QSettings().value(QStringLiteral("rendezvous/url")).toString();
+  // 从未保存过时预填官方中转(与移动壳一致);用户主动清空
+  // 保存后尊重空值(rendezvous/initialized 标记区分)。
+  {
+    QSettings settings;
+    if (settings.value(QStringLiteral("rendezvous/initialized")).toBool() ||
+        settings.contains(QStringLiteral("rendezvous/url"))) {
+      transport.rendezvousUrl =
+          settings.value(QStringLiteral("rendezvous/url")).toString();
+    } else {
+      transport.rendezvousUrl =
+          QStringLiteral("wss://littlelaw.joywiki.cc:9443/ws");
+    }
+  }
   if (parser.isSet(rvOpt))
     transport.rendezvousUrl = parser.value(rvOpt);
   const bool ok = engine.open(dataDir, parser.value(nameOpt),

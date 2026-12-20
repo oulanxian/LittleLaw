@@ -80,6 +80,12 @@ dependencies {
     // 线性图标集(Outlined);R8 会裁掉未用图标。
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // 扫码配对 QR 编解码:只用 ZXing core(纯 Java,约 0.5MB,
+    // 无 native 库)。不用 CameraX(多 AAR + lifecycle 传递依赖,
+    // 体积数 MB)也不用 zxing-android-embedded(自带 Activity 与
+    // 资源,与 Compose 单 Activity 架构冲突);相机预览/取帧走
+    // 框架 Camera2 API,帧解码与「我的二维码」生成走 ZXing core。
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
 }

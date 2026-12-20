@@ -16,7 +16,11 @@ struct LittleLawApp: App {
             RootView()
                 .environmentObject(state)
                 .task {
-                    await state.start(dataDirectory: Self.dataDirectory)
+                    // 传真设备名（iOS 通用名也优于内核自动名
+                    // 「苹果-Unknown」）；AppState 内还有兜底。
+                    await state.start(
+                        dataDirectory: Self.dataDirectory,
+                        deviceName: DeviceIdentity.name)
                 }
                 // transport 前后台策略在 AppState.handleScenePhase：
                 // iOS 后台停 tick drain、回前台 pollEvents+重扫+刷新。

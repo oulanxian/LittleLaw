@@ -724,7 +724,10 @@ impl Identity {
                     meta
                 }
             };
-            if model.is_empty() {
+            // 型号为空或自动生成的 "Unknown"(壳没传型号时
+            // fallback_model 在 iOS 上取不到 HOSTNAME 的产物)
+            // 时,壳后来传的真型号要能补上并落盘;真型号不覆盖。
+            if model.is_empty() || model == "Unknown" {
                 if let Some(m) = device_model.filter(|m| !m.is_empty()) {
                     model = m.to_string();
                     atomic_write(
@@ -733,8 +736,25 @@ impl Identity {
                     )?;
                 }
             }
-            // device_id/name 仅为恢复路径的可变绑定,加载后不再改。
-            let _ = (&mut device_id, &mut name);
+            // 名称同理:已有身份的名称是自动生成的
+            // (空 / "<平台>-Unknown" / default_name(model),
+            // 如真机「苹果-Unknown」)时,壳传的真设备名
+            // (UIDevice/Host 名)补上并落盘,否则壳修好传名
+            // 后老安装永远顶着 Unknown。用户改过的真名
+            // 不在此列,绝不覆盖。
+            let name_is_auto = name.is_empty()
+                || name.ends_with("-Unknown")
+                || name == default_name(&model);
+            if name_is_auto {
+                if let Some(n) = device_name.filter(|n| !n.is_empty() && *n != name) {
+                    name = n.to_string();
+                    atomic_write(
+                        &meta_file,
+                        meta_json(&device_id, &name, &model).as_bytes(),
+                    )?;
+                }
+            }
+            let _ = &mut device_id;
             return Ok(Identity {
                 fingerprint: fingerprint_of_cert_pem(&cert_pem)?,
                 device_id,

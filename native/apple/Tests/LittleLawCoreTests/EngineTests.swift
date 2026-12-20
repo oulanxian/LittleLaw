@@ -32,7 +32,10 @@ final class EngineTests: XCTestCase {
             at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let engine = try LittleLawEngine(dataDirectory: directory)
+        // 关 transport：单测不绑端口、不起真节点。
+        let engine = try LittleLawEngine(
+            dataDirectory: directory,
+            transport: TransportSettings(enabled: false, rendezvousUrl: ""))
         let info = try await engine.info()
         XCTAssertFalse(info.deviceId.isEmpty)
         XCTAssertEqual(info.fingerprint.count, 64)
@@ -49,14 +52,19 @@ final class EngineTests: XCTestCase {
         }
     }
 
-    /// transport config 字段逐字对 llcore.h：默认启用、空 URL 省略。
+    /// transport config 字段逐字对 llcore.h：默认启用、
+    /// 默认预填官方中转；主动清空时空 URL 省略不传。
     func testTransportConfigObject() {
         let defaults = TransportSettings().configObject()
         XCTAssertEqual(defaults["enabled"], .bool(true))
         XCTAssertEqual(defaults["discoveryEnabled"], .bool(true))
         XCTAssertEqual(defaults["grpcPort"], .number(47520))
         XCTAssertEqual(defaults["discoveryPort"], .number(47521))
-        XCTAssertNil(defaults["rendezvousUrl"])
+        XCTAssertEqual(
+            defaults["rendezvousUrl"],
+            .string(TransportSettings.defaultRendezvousUrl))
+        XCTAssertNil(
+            TransportSettings(rendezvousUrl: "").configObject()["rendezvousUrl"])
 
         let withRelay = TransportSettings(
             enabled: true, discoveryEnabled: false,
@@ -80,8 +88,15 @@ final class EngineTests: XCTestCase {
         let suite = "littlelaw-transport-test-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        // 未写过时默认启用，不能被 bool(forKey:) 读成 false。
+        // 未写过时默认启用，不能被 bool(forKey:) 读成 false；
+        // 中转预填官方默认。
         XCTAssertTrue(TransportSettings.load(from: defaults).enabled)
+        XCTAssertEqual(
+            TransportSettings.load(from: defaults).rendezvousUrl,
+            TransportSettings.defaultRendezvousUrl)
+        // 主动清空保存后尊重空值，不再填回。
+        TransportSettings(rendezvousUrl: "").save(to: defaults)
+        XCTAssertEqual(TransportSettings.load(from: defaults).rendezvousUrl, "")
         TransportSettings(
             enabled: false, discoveryEnabled: false,
             rendezvousUrl: "wss://relay.example.com/ws").save(to: defaults)
@@ -89,6 +104,39 @@ final class EngineTests: XCTestCase {
         XCTAssertFalse(loaded.enabled)
         XCTAssertFalse(loaded.discoveryEnabled)
         XCTAssertEqual(loaded.rendezvousUrl, "wss://relay.example.com/ws")
+    }
+
+    /// 公网远控/通话/帧状态解析（形状对 facade_ffi.rs 与约定段）。
+    func testRemotePublicAndCallParsing() {
+        let publicState = PublicRemoteState(raw: .object([
+            "publicId": .string("123 456 789"),
+            "hostState": .string("waiting"),
+            "codeIssued": .bool(true),
+            "requireClickConfirm": .bool(true),
+            "controllerState": .string("idle"),
+            "auditCount": .number(2),
+        ]))
+        XCTAssertEqual(publicState.publicId, "123 456 789")
+        XCTAssertEqual(publicState.hostState, "waiting")
+        XCTAssertTrue(publicState.codeIssued)
+        XCTAssertEqual(publicState.auditCount, 2)
+
+        let call = CallStateInfo(raw: .object([
+            "state": .string("active"),
+            "peerId": .string("peer-1"),
+            "video": .bool(true),
+        ]))
+        XCTAssertEqual(call.state, "active")
+        XCTAssertTrue(call.video)
+
+        XCTAssertNil(RemoteFrame(raw: .null))
+        let frame = RemoteFrame(raw: .object([
+            "width": .number(1280), "height": .number(720),
+            "format": .string("jpeg"), "dataBase64": .string("AAAA"),
+        ]))
+        XCTAssertEqual(frame?.width, 1280)
+        // 归一化坐标小数不能被 intValue 截断。
+        XCTAssertEqual(JSONValue.number(0.25).doubleValue, 0.25)
     }
 
     func testJSONValueRoundTrip() throws {

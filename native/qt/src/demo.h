@@ -34,6 +34,11 @@ struct ChatMsg {
   QString fileName; // 非空为文件气泡
   QString fileMeta;
   QString senderName; // 群聊里对方昵称(私聊为空)
+  QString msgId;      // 真数据:message.id(编辑/删除/反应/重发)
+  QString senderId;
+  qint64 kind = 0;
+  qint64 sendState = 0;
+  QString fileId, filePath;
   QString stateText;  // 我方发送状态:已送达/发送中/已排队待投递/发送失败
   bool system = false; // kind=5 本地系统提示,居中弱化显示
 };
@@ -43,6 +48,7 @@ struct Transfer {
   int percent = -1; // -1 无进度数据,不画进度条(真数据暂无实时进度)
   QString size, speed, time;
   QString filePath; // 真数据:message.filePath(可空)
+  QString msgId, fileId, peerId; // 接收/取消接收用
   bool received = false; // 接收方向
   bool done = false;     // fileState==3
 };
