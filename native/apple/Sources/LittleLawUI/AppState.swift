@@ -6,7 +6,9 @@ import SwiftUI
 /// 工作台 / 设备 / 消息 / 文件 / 协助 / 设置。
 /// iOS 底部 tab 只放五项（协助从工作台与设备页双入口进），
 /// macOS 左栏六项全放。枚举本身六项共用，平台差异在 RootView。
-public enum Section: String, CaseIterable, Identifiable, Sendable {
+/// 命名 AppSection 而非 Section：同模块内 Section 会遮蔽
+/// SwiftUI.Section，导致各页 List 里的 Section{} 全部解析到枚举。
+public enum AppSection: String, CaseIterable, Identifiable, Sendable {
     case workbench = "工作台"
     case devices = "设备"
     case messages = "消息"
@@ -28,7 +30,7 @@ public enum Section: String, CaseIterable, Identifiable, Sendable {
     }
 
     /// iOS 底部 tab 的五项（不含协助）。
-    static var phoneTabs: [Section] {
+    static var phoneTabs: [AppSection] {
         [.workbench, .devices, .messages, .files, .settings]
     }
 }

@@ -92,7 +92,7 @@ public struct SettingsView: View {
                 LabeledContent("设备名", value: state.info?.deviceName ?? "未加载")
                 if let fingerprint = state.info?.fingerprint {
                     LabeledContent("指纹") {
-                        Text(fingerprint.prefix(16) + "…")
+                        Text(String(fingerprint.prefix(16)) + "…")
                             .monospaced()
                             .font(.footnote)
                     }
@@ -191,8 +191,9 @@ public struct SettingsView: View {
         Binding(
             get: { draft?.enabled ?? state.transportSettings.enabled },
             set: { newValue in
-                if draft == nil { draft = state.transportSettings }
-                draft?.enabled = newValue
+                var current = draft ?? state.transportSettings
+                current.enabled = newValue
+                draft = current
             })
     }
 
@@ -200,8 +201,9 @@ public struct SettingsView: View {
         Binding(
             get: { draft?.discoveryEnabled ?? state.transportSettings.discoveryEnabled },
             set: { newValue in
-                if draft == nil { draft = state.transportSettings }
-                draft?.discoveryEnabled = newValue
+                var current = draft ?? state.transportSettings
+                current.discoveryEnabled = newValue
+                draft = current
             })
     }
 
@@ -209,8 +211,9 @@ public struct SettingsView: View {
         Binding(
             get: { draft?.rendezvousUrl ?? state.transportSettings.rendezvousUrl },
             set: { newValue in
-                if draft == nil { draft = state.transportSettings }
-                draft?.rendezvousUrl = newValue
+                var current = draft ?? state.transportSettings
+                current.rendezvousUrl = newValue
+                draft = current
             })
     }
 
@@ -218,7 +221,7 @@ public struct SettingsView: View {
         guard let draft else { return }
         applying = true
         applyNotice = nil
-        Task {
+        Task { @MainActor in
             let error = await state.applyTransportSettings(draft)
             applying = false
             if let error {

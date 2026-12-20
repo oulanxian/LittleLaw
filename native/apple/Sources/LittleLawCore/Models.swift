@@ -81,7 +81,7 @@ public struct PendingPairRequest: Equatable, Identifiable, Sendable {
         }
         self.pin = raw["pin"]?.stringValue
         self.host = raw["host"]?.stringValue
-        self.deadlineMs = raw["deadlineMs"]?.intValue.map(Int64.init)
+        self.deadlineMs = raw["deadlineMs"]?.intValue.map { Int64($0) }
     }
 }
 
@@ -108,7 +108,8 @@ extension LittleLawEngine {
     /// 避免重演「配对请求不弹窗」类丢事件问题）。
     public func pendingPairRequests() async throws -> [PendingPairRequest] {
         let outcome = try await call(method: "pairing.pendingRequests")
-        return outcome["pending"]?.arrayValue.map(PendingPairRequest.init) ?? []
+        return (outcome["pending"]?.arrayValue ?? [])
+            .map { PendingPairRequest(raw: $0) }
     }
 
     /// 链路类型：direct（直连）/ mailbox（离线邮箱）/ offline。

@@ -254,7 +254,7 @@ struct DeviceDetailView: View {
                 LabeledContent("平台", value: peer.platform ?? "未知")
                 if let fingerprint = peer.certFingerprint {
                     LabeledContent("指纹") {
-                        Text(fingerprint.prefix(16) + "…")
+                        Text(String(fingerprint.prefix(16)) + "…")
                             .monospaced()
                             .font(.footnote)
                     }

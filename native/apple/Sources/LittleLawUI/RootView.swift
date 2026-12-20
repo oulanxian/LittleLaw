@@ -7,7 +7,7 @@ import SwiftUI
 ///   桌面单独设计、不照搬移动首页。
 public struct RootView: View {
     @EnvironmentObject private var state: AppState
-    @State private var selectedSection: Section = .workbench
+    @State private var selectedSection: AppSection = .workbench
 
     public init() {}
 
@@ -23,7 +23,7 @@ public struct RootView: View {
 
     private var phoneRoot: some View {
         TabView(selection: $selectedSection) {
-            ForEach(Section.phoneTabs) { section in
+            ForEach(AppSection.phoneTabs) { section in
                 NavigationStack {
                     sectionContent(section)
                         .ambientBackground(skin: state.skin)
@@ -44,7 +44,12 @@ public struct RootView: View {
 
     private var macRoot: some View {
         NavigationSplitView {
-            List(Section.allCases, selection: $selectedSection) { section in
+            // List 单选 selection 须为 Binding<AppSection?>，
+            // 与 TabView 的非可选绑定不同，故用计算 Binding 桥接。
+            List(AppSection.allCases, selection: Binding(
+                get: { selectedSection },
+                set: { if let newValue = $0 { selectedSection = newValue } }
+            )) { section in
                 Label(section.rawValue, systemImage: section.systemImage)
                     .tag(section)
             }
@@ -66,7 +71,7 @@ public struct RootView: View {
     // MARK: - 分区内容（双平台共用）
 
     @ViewBuilder
-    private func sectionContent(_ section: Section) -> some View {
+    private func sectionContent(_ section: AppSection) -> some View {
         switch section {
         case .workbench: WorkbenchView()
         case .devices: DevicesView()

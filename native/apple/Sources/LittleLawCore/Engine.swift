@@ -126,9 +126,9 @@ public final class LittleLawEngine: @unchecked Sendable {
     public func eventStream() -> AsyncStream<EngineEvent> {
         let id = UUID()
         return AsyncStream { continuation in
-            lock.lock()
-            subscribers[id] = continuation
-            lock.unlock()
+            self.lock.lock()
+            self.subscribers[id] = continuation
+            self.lock.unlock()
             continuation.onTermination = { [weak self] _ in
                 guard let self else { return }
                 self.lock.lock()
@@ -174,7 +174,8 @@ public final class LittleLawEngine: @unchecked Sendable {
             throw LlcoreError.malformedResult(
                 "\(method) 结果非 JSON：\(String(decoding: resultData, as: UTF8.self).prefix(200))")
         }
-        dispatch(events: outcome["events"]?.arrayValue.map(EngineEvent.init) ?? [])
+        dispatch(events: (outcome["events"]?.arrayValue ?? [])
+            .map { EngineEvent(payload: $0) })
         return outcome
     }
 
@@ -192,7 +193,8 @@ public final class LittleLawEngine: @unchecked Sendable {
         let resultData = try await rawCall(requestData: requestData)
         // 事件分发与无类型版一致：先尽力解析 events，再解码目标类型。
         if let outcome = try? JSONDecoder().decode(JSONValue.self, from: resultData) {
-            dispatch(events: outcome["events"]?.arrayValue.map(EngineEvent.init) ?? [])
+            dispatch(events: (outcome["events"]?.arrayValue ?? [])
+                .map { EngineEvent(payload: $0) })
         }
         do {
             return try JSONDecoder().decode(T.self, from: resultData)
