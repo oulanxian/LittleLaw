@@ -23,6 +23,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # 驱动靠自研轮询 executor,不引入异步运行时。
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+# wss 中转校验根兜底:Mozilla 根集内嵌。iOS/Android 无可读
+# CA 文件、壳注入也未必齐全,缺根时用它,不让中转连不上。
+webpki-roots = "0.26"
 h2 = "0.4"
 http = "1"
 bytes = "1"

@@ -106,7 +106,8 @@ pub struct EngineConfig {
     /// 平台壳完成后再注入,与 Dart endpoint 语义一致)。
     pub rendezvous_endpoint: Option<String>,
     /// wss 校验用根证书 PEM(整包);None 时读系统 CA 包
-    /// (SSL_CERT_FILE / 常见发行版路径)。移动端壳应注入。
+    /// (SSL_CERT_FILE / 常见发行版路径),再缺则用内嵌
+    /// Mozilla 根集(webpki-roots)。壳注入优先(随系统更新)。
     pub rendezvous_root_certs_pem: Option<String>,
     /// 收到文件落盘加密(.llenc)。
     pub encrypt_files_at_rest: bool,
@@ -3219,17 +3220,20 @@ fn ws_connect(
 
     // 传输流:明文 socket 或 TLS StreamOwned,统一成 Read+Write。
     let mut stream: Box<dyn ReadWrite + Send> = if parsed.tls {
-        let pem = root_certs_pem
+        // 根优先级:壳注入 PEM > 系统 CA 包 > 内嵌 Mozilla 根集。
+        // iOS/Android 无可读 CA 文件且壳未必注入,内嵌根兜底
+        // 保证 wss 中转开箱可连(真校验,不跳过)。
+        let roots = match root_certs_pem
             .map(|s| s.to_string())
             .or_else(system_ca_bundle)
-            .ok_or_else(|| {
-                Error::Io(
-                    "wss requires root certificates: inject rendezvous_root_certs_pem \
-                     or provide a system CA bundle"
-                        .into(),
-                )
-            })?;
-        let roots = root_cert_store(&pem)?;
+        {
+            Some(pem) => root_cert_store(&pem)?,
+            None => {
+                let mut store = rustls::RootCertStore::empty();
+                store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
+                store
+            }
+        };
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)

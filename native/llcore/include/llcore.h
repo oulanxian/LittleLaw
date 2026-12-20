@@ -438,7 +438,7 @@ typedef struct llcore_engine llcore_engine_t;
  *                "rendezvousUrl":"wss://...","rendezvousEndpoint":"host:port",
  *                "rendezvousRootCertsPem":"-----BEGIN CERTIFICATE-----..."}}
  *                wss 校验根 PEM 整包;缺省读系统 CA 文件,
- *                无 CA 文件的平台(iOS/Android)壳必须注入
+ *                再缺用内嵌 Mozilla 根集;壳注入优先
  * 构造即把 store 已配对对端令牌种入 rendezvous。 */
 int llcore_engine_create(const uint8_t *config, size_t config_len,
                          llcore_engine_t **out_handle);
