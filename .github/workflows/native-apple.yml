@@ -89,6 +89,7 @@ jobs:
         with:
           workspaces: native
           key: native-apple
+          cache-on-failure: true
 
       # 复用仓库自带脚本,不在 CI 里另抄一份交叉编译命令:
       # build.sh xcframework = 四个 target cargo build -p llcore --release

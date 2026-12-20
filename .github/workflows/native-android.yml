@@ -97,6 +97,7 @@ jobs:
         with:
           workspaces: native
           key: native-android
+          cache-on-failure: true
 
       # 预编译二进制安装,避免 cargo install cargo-ndk 现场编译数分钟。
       - name: 安装 cargo-ndk
