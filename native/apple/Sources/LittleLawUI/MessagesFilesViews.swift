@@ -364,53 +364,7 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             pinnedBanner
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        Text("消息端到端加密，只有你们能看")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        if let loadError {
-                            EmptyStateView(title: "读取消息失败", message: loadError)
-                        } else if messages.isEmpty {
-                            EmptyStateView(
-                                title: "还没有消息",
-                                message: "发一条消息开始协作")
-                        }
-                        ForEach(messages) { message in
-                            MessageBubble(
-                                message: message, item: item,
-                                onTapFile: { detailMessage = message })
-                                .id(message.msgId)
-                                .background(
-                                    highlightMsgId == message.msgId
-                                        ? Color.accentColor.opacity(0.12)
-                                        : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 12))
-                                // 整行可长按:文本气泡无显式命中形状时
-                                // 长按菜单(删除入口)时灵时不灵。
-                                .contentShape(Rectangle())
-                                .contextMenu {
-                                    messageMenu(message)
-                                }
-                        }
-                    }
-                    .padding(12)
-                }
-                .onChange(of: messages.count) { _, _ in
-                    if let highlightMsgId, !didHighlight,
-                       messages.contains(where: { $0.msgId == highlightMsgId }) {
-                        didHighlight = true
-                        withAnimation {
-                            proxy.scrollTo(highlightMsgId, anchor: .center)
-                        }
-                    } else if highlightMsgId == nil, let last = messages.last {
-                        withAnimation {
-                            proxy.scrollTo(last.msgId, anchor: .bottom)
-                        }
-                    }
-                }
-            }
+            messageScroll
             inputBar
         }
         .navigationTitle(item.name)
@@ -470,6 +424,64 @@ struct ChatView: View {
             .frame(minWidth: 420, minHeight: 480)
             #endif
         }
+    }
+
+    /// 消息滚动区。抽出 body 独立成子表达式降类型推断负担。
+    private var messageScroll: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    Text("消息端到端加密，只有你们能看")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let loadError {
+                        EmptyStateView(title: "读取消息失败", message: loadError)
+                    } else if messages.isEmpty {
+                        EmptyStateView(
+                            title: "还没有消息",
+                            message: "发一条消息开始协作")
+                    }
+                    ForEach(messages) { message in
+                        messageRow(message)
+                    }
+                }
+                .padding(12)
+            }
+            .onChange(of: messages.count) { _, _ in
+                if let highlightMsgId, !didHighlight,
+                   messages.contains(where: { $0.msgId == highlightMsgId }) {
+                    didHighlight = true
+                    withAnimation {
+                        proxy.scrollTo(highlightMsgId, anchor: .center)
+                    }
+                } else if highlightMsgId == nil, let last = messages.last {
+                    withAnimation {
+                        proxy.scrollTo(last.msgId, anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 单条消息行。抽出 body 独立成子表达式：整页 modifier
+    /// 链过长时编译器类型推断超时（CI 实证 ForEach 处报错）。
+    private func messageRow(_ message: ChatMessage) -> some View {
+        let highlighted: Bool = highlightMsgId == message.msgId
+        return MessageBubble(
+            message: message, item: item,
+            onTapFile: { detailMessage = message })
+            .id(message.msgId)
+            .background(
+                highlighted
+                    ? Color.accentColor.opacity(0.12)
+                    : Color.clear,
+                in: RoundedRectangle(cornerRadius: 12))
+            // 整行可长按:文本气泡无显式命中形状时
+            // 长按菜单(删除入口)时灵时不灵。
+            .contentShape(Rectangle())
+            .contextMenu {
+                messageMenu(message)
+            }
     }
 
     @ToolbarContentBuilder
