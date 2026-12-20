@@ -69,11 +69,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: 安装 Android SDK 命令行工具
-        uses: android-actions/setup-android@v3
+      # ubuntu runner 预装 Android SDK($ANDROID_HOME);setup-android@v3
+      # 首次 CI 在此步直接失败,改用预装 SDK + sdkmanager 自行补齐组件。
 
       - name: 安装 SDK platform / build-tools / NDK / CMake
         run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager \
             "platforms;$ANDROID_PLATFORM" \
@@ -108,7 +109,7 @@ jobs:
       # 到 app/src/main/jniLibs/<abi>/,并生成 local.properties。
       - name: 交叉编译 llcore(cargo-ndk)
         working-directory: native/android
-        run: ./build.sh --core-only
+        run: bash ./build.sh --core-only
 
       - name: 列出 libllcore.so 产物
         run: ls -lh native/android/app/src/main/jniLibs/*/libllcore.so
@@ -129,6 +130,7 @@ jobs:
             echo "gradlew 缺失,CI 临时生成(不入库):gradle wrapper --gradle-version 8.9"
             gradle wrapper --gradle-version 8.9
           fi
+          chmod +x ./gradlew
           ./gradlew --version
 
       # testDebugUnitTest 跑 RemoteGate 单测;assembleDebug 出 debug APK

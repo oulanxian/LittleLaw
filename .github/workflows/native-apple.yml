@@ -96,7 +96,7 @@ jobs:
       # ring/rusqlite bundled 需要 Xcode clang/SDK,runner 自带。
       - name: 交叉编译 llcore 并打包 XCFramework
         working-directory: native/apple
-        run: ./build.sh xcframework
+        run: bash ./build.sh xcframework
 
       - name: 列出 llcore 产物
         run: |
