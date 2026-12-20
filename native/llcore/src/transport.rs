@@ -648,6 +648,16 @@ where
         match conn.complete_io(&mut sock) {
             Ok(_) if !conn.is_handshaking() => break,
             Ok(_) => continue,
+            // Darwin 上 accept 出的 socket 继承 listener 的
+            // O_NONBLOCK(Linux 不继承),握手首读即 WouldBlock;
+            // 曾因此在 iOS/macOS 双端一接连接就关、客户端只报
+            // tls handshake reset,而 Linux 双引擎测试全过。
+            // serve_connection 已显式切回阻塞,这里再兜底重试,
+            // 任何平台的非阻塞残留都不再误杀握手。
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             Err(e) => return Err(map_tls_io_error(e)),
         }
     }
@@ -1581,6 +1591,11 @@ fn serve_connection(
     handler: Arc<dyn Handler>,
     shutdown: Arc<AtomicBool>,
 ) {
+    // listener 是非阻塞的(accept 轮询 shutdown);Darwin 的
+    // accept socket 继承 O_NONBLOCK,必须切回阻塞再握手,
+    // 否则 complete_io 首读 WouldBlock 直接关连接(iOS/mac
+    // 真机配对全灭的真因;Linux 不继承故本地测试未暴露)。
+    sock.set_nonblocking(false).ok();
     sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
     sock.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let conn = match ServerConnection::new(config) {
