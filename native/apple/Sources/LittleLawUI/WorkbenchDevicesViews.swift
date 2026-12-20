@@ -340,7 +340,7 @@ struct DeviceRow: View {
 
     private var subtitle: String {
         var parts: [String] = []
-        if let model = livePeer.deviceModel, !model.isEmpty {
+        if let model = peer.deviceModel, !model.isEmpty {
             parts.append(model)
         } else if let platform = peer.platform, !platform.isEmpty {
             parts.append(platform)
@@ -719,7 +719,7 @@ struct DeviceDetailView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 LabeledContent("平台", value: livePeer.platform ?? "未知")
-                if let model = livePeer.deviceModel, !model.isEmpty {
+                if let model = peer.deviceModel, !model.isEmpty {
                     LabeledContent("型号", value: model)
                 }
                 LabeledContent("地址", value: addressText)

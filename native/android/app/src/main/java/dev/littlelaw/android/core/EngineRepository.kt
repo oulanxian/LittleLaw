@@ -906,7 +906,9 @@ class EngineRepository(context: Context) {
             // 旧内核无此方法时界面已在通话/远控页如实报错。
             val remote = runCatching {
                 parseRemoteState(current.call("remote.state"))
-            }.getOrDefault(_remoteState.value)
+            }.getOrDefault(
+                (_state.value as? EngineState.Ready)?.remote ?: RemoteStateInfo(),
+            )
             val publicRemote = fetch("remote.publicInfo", PublicRemoteInfo()) {
                 parsePublicRemote(current.call("remote.publicInfo"))
             }

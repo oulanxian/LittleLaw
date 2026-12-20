@@ -1400,7 +1400,7 @@ struct FilesView: View {
                     EmptyStateView(title: "没有进行中的传输")
                 } else {
                     ForEach(active) { message in
-                        FileRow(message: message) { previewMessage = $0 }
+                        FileRow(message: message, onPreview: { previewMessage = $0 })
                     }
                 }
             }
@@ -1419,7 +1419,7 @@ struct FilesView: View {
                             ? { showingScan = true } : nil)
                 } else {
                     ForEach(state.fileMessages) { message in
-                        FileRow(message: message) { previewMessage = $0 }
+                        FileRow(message: message, onPreview: { previewMessage = $0 })
                     }
                 }
                 if let stats = state.fileStats {
@@ -1433,7 +1433,7 @@ struct FilesView: View {
                     EmptyStateView(title: "暂无已收文件")
                 } else {
                     ForEach(receivedDone.prefix(5)) { message in
-                        FileRow(message: message) { previewMessage = $0 }
+                        FileRow(message: message, onPreview: { previewMessage = $0 })
                     }
                 }
             }

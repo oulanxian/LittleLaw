@@ -43,7 +43,7 @@ public struct RootView: View {
             .overlay(alignment: .top) { noticeBanner }
             .overlay(alignment: .bottom) { sessionPill }
             .zIndex(1)
-            .sheet(item: Binding(
+            .sheet(item: Binding<RootSheet?>(
                 get: { activeSheet },
                 set: { newValue in
                     if newValue == nil {
