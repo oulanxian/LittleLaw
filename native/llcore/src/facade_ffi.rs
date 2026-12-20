@@ -70,6 +70,9 @@ use crate::remote::{
     InputEvent, Modifiers, MouseButton, Permissions, RemoteController, RemoteHost, RemoteMessage,
     RequestOptions, SessionInfo,
 };
+use crate::remote_public::{
+    self, AuditEvent, DeviceId, PublicController, PublicEvent, PublicHost, PublicOutcome,
+};
 use crate::rendezvous::{self, IceCandidate, RendezvousClient, RendezvousConfig};
 use crate::store::{now_ms, Store};
 use crate::store_ffi::{group_to_json, message_to_json, peer_to_json};
@@ -791,6 +794,10 @@ fn live_event_json(event: &crate::engine::EngineEvent) -> Value {
             obj(vec![("type", sv("deviceExpired")), ("deviceId", sv(id))]),
         ),
         E::Rendezvous(e) => tagged("rendezvous", rendezvous_event_json(e)),
+        E::PublicRendezvous(e) => remote_event(vec![
+            ("type", sv("publicRendezvous")),
+            ("event", rendezvous_event_json(e)),
+        ]),
     }
 }
 
@@ -810,13 +817,24 @@ fn drain_live_events(engine: &Engine, live: &LiveNode) -> Vec<Value> {
     }
     drop(rx);
     for event in &raw {
-        if let crate::engine::EngineEvent::Rendezvous(rendezvous::Event::Signal {
-            from,
-            payload,
-        }) = event
-        {
+        let signal = match event {
+            crate::engine::EngineEvent::Rendezvous(rendezvous::Event::Signal {
+                from,
+                payload,
+            })
+            | crate::engine::EngineEvent::PublicRendezvous(rendezvous::Event::Signal {
+                from,
+                payload,
+            }) => Some((from, payload)),
+            _ => None,
+        };
+        if let Some((from, payload)) = signal {
             if is_remote_signal(payload) {
                 out.extend(handle_remote_signal(engine, from, payload, now_ms()));
+                continue;
+            }
+            if remote_public::is_public_signal(payload) {
+                out.extend(handle_public_signal(engine, from, payload, now_ms()));
                 continue;
             }
         }
@@ -2634,6 +2652,15 @@ fn dispatch_transfer(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
 // 新生成,壳不得再手动投递)。
 // 媒体帧管线不在 facade 内(见 remote_pipeline / remote-desktop)。
 
+/// 出站信令通道:已配对令牌密封 / 公网主控方向(主连接
+/// raw)/ 公网被控方向(别名连接 raw)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalChannel {
+    Paired,
+    PublicMain,
+    PublicAlias,
+}
+
 /// 远控 facade 状态:双状态机 + 出站信令队列。
 struct RemoteFacade {
     host: RemoteHost,
@@ -2643,8 +2670,18 @@ struct RemoteFacade {
     displays: Vec<DisplayInfo>,
     host_peer_id: Option<String>,
     controller_peer_id: Option<String>,
-    /// 待发信令 (to deviceId, payload);顺序保留,冲刷失败停队首。
-    outbox: Vec<(String, Value)>,
+    /// 公网远控被控状态机(remote_public;验证码/审计/
+    /// 待授权/会话),与已配对 host 并存但互斥占用。
+    public_host: PublicHost,
+    /// 公网远控主控状态机(拨号后 Some,终结后保留供
+    /// state 查询,下次拨号替换)。
+    public_controller: Option<PublicController>,
+    /// sans-IO 模式别名连接状态机(壳驱动第二条 WS);
+    /// transport 模式别名连接在真节点内,此处恒 None。
+    public_alias: Option<RendezvousClient>,
+    /// 待发信令 (to deviceId, payload, 通道);同通道保序,
+    /// 冲刷失败留队待 tick/pollEvents 重试。
+    outbox: Vec<(String, Value, SignalChannel)>,
     /// 本次调用新入队信号(outcome.signals 只报新增,避免壳
     /// 手动路由时把历史队列重复投递)。
     report_signals: Vec<(String, Value)>,
@@ -2685,6 +2722,7 @@ impl RemoteFacade {
         if let Some(p) = remote_cfg.and_then(|r| r.get("allowedPermissions")) {
             host_cfg.allowed_permissions = parse_permissions(Some(p)).1;
         }
+        let public_host = PublicHost::new(identity.clone(), host_cfg.clone(), true)?;
         let host = RemoteHost::new(host_cfg, Box::new(std::collections::HashSet::new()))?;
         let controller =
             RemoteController::new(ControllerConfig::new(&identity.fingerprint, &name))?;
@@ -2695,6 +2733,9 @@ impl RemoteFacade {
             displays,
             host_peer_id: None,
             controller_peer_id: None,
+            public_host,
+            public_controller: None,
+            public_alias: None,
             outbox: Vec::new(),
             report_signals: Vec::new(),
         })
@@ -2716,11 +2757,22 @@ impl RemoteFacade {
         for msg in messages {
             match remote_signal_payload(msg) {
                 Ok(payload) => {
-                    self.outbox.push((to_peer_id.to_string(), payload.clone()));
+                    self.outbox
+                        .push((to_peer_id.to_string(), payload.clone(), SignalChannel::Paired));
                     self.report_signals.push((to_peer_id.to_string(), payload));
                 }
                 Err(_) => {}
             }
+        }
+    }
+
+    /// 公网信令入队:被控回应走别名通道,主控拨号/输入
+    /// 走主连接通道(由调用方按方向选)。
+    fn queue_public(&mut self, outcome: &PublicOutcome, channel: SignalChannel) {
+        for sig in &outcome.send {
+            self.outbox
+                .push((sig.to.clone(), sig.payload.clone(), channel));
+            self.report_signals.push((sig.to.clone(), sig.payload.clone()));
         }
     }
 
@@ -3222,31 +3274,58 @@ fn controller_event_json(
 ///   send_signal 报错,信号留队待 pollEvents/tick 重试。
 /// - sans-IO:rendezvous.send_signal 生成帧返回,壳写 WS。
 fn flush_outbox_locked(engine: &Engine, remote: &mut RemoteFacade) -> Vec<Vec<u8>> {
-    if let Some(live) = &engine.live {
-        while let Some((to, payload)) = remote.outbox.first().cloned() {
-            match live.node.send_signal(&to, &payload) {
-                Ok(()) => {
-                    remote.outbox.remove(0);
-                }
-                Err(_) => break,
-            }
-        }
-        return Vec::new();
-    }
+    // 逐条尝试、失败留队(同通道保序;某通道未连不阻塞
+    // 其他通道,如别名未上线时已配对信令照常发出)。
     let mut frames = Vec::new();
-    while let Some((to, payload)) = remote.outbox.first().cloned() {
-        // 令牌表跟随 store(新配对对端 rendezvous 可能还没种)。
-        if let Ok(peers) = peer_tokens(&engine_store(engine)) {
-            lock(&engine.rendezvous).set_peers(peers);
-        }
-        match lock(&engine.rendezvous).send_signal(&to, &payload) {
-            Ok(out) => {
-                remote.outbox.remove(0);
-                frames.extend(out.frames);
+    let mut remaining = Vec::new();
+    let queue = std::mem::take(&mut remote.outbox);
+    for (to, payload, channel) in queue {
+        let sent = match (&engine.live, channel) {
+            (Some(live), SignalChannel::Paired) => live.node.send_signal(&to, &payload).is_ok(),
+            (Some(live), SignalChannel::PublicMain) => {
+                live.node.send_public_signal(&to, &payload).is_ok()
             }
-            Err(_) => break,
+            (Some(live), SignalChannel::PublicAlias) => {
+                live.node.send_public_signal_alias(&to, &payload).is_ok()
+            }
+            (None, SignalChannel::Paired) => {
+                // 令牌表跟随 store(新配对对端 rendezvous 可能还没种)。
+                if let Ok(peers) = peer_tokens(&engine_store(engine)) {
+                    lock(&engine.rendezvous).set_peers(peers);
+                }
+                match lock(&engine.rendezvous).send_signal(&to, &payload) {
+                    Ok(out) => {
+                        frames.extend(out.frames);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+            (None, SignalChannel::PublicMain) => {
+                match lock(&engine.rendezvous).send_public_signal(&to, &payload) {
+                    Ok(out) => {
+                        frames.extend(out.frames);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+            (None, SignalChannel::PublicAlias) => match remote.public_alias.as_mut() {
+                Some(alias) => match alias.send_public_signal(&to, &payload) {
+                    Ok(out) => {
+                        frames.extend(out.frames);
+                        true
+                    }
+                    Err(_) => false,
+                },
+                None => false,
+            },
+        };
+        if !sent {
+            remaining.push((to, payload, channel));
         }
     }
+    remote.outbox = remaining;
     frames
 }
 
@@ -3374,6 +3453,296 @@ fn handle_remote_signal(
     events
 }
 
+
+/// 公网事件 JSON(module=remote,public=true 与已配对
+/// 事件区分;type 以 public 前缀或复用 remote* 终态)。
+fn public_event_json(engine: &Engine, remote: &RemoteFacade, event: &PublicEvent) -> Value {
+    let target_wire = remote
+        .public_controller
+        .as_ref()
+        .map(|c| c.target().wire());
+    let with_public = |mut v: Value, peer_id: Option<String>| -> Value {
+        if let Value::Object(pairs) = &mut v {
+            pairs.retain(|(k, _)| k != "peerId" && k != "public");
+            pairs.push((
+                "peerId".to_string(),
+                peer_id.map(|id| sv(&id)).unwrap_or(Value::Null),
+            ));
+            pairs.push(("public".to_string(), bv(true)));
+        }
+        v
+    };
+    match event {
+        PublicEvent::HostRequested {
+            pending,
+            from_device_id,
+            click_required,
+        } => remote_event(vec![
+            ("type", sv("publicRequested")),
+            ("public", bv(true)),
+            ("peerId", sv(from_device_id)),
+            ("peerName", sv(&pending.request.controller_name)),
+            (
+                "peerFingerprint",
+                sv(&pending.request.controller_fingerprint),
+            ),
+            ("shortFingerprint", sv(&pending.short_fingerprint)),
+            ("safetyCode", sv(&pending.safety_code)),
+            ("requestId", uv(pending.request.request_id)),
+            (
+                "requestedCapability",
+                sv(capability_str(pending.request.requested_capability)),
+            ),
+            (
+                "requestedPermissions",
+                permissions_json(pending.request.requested_permissions),
+            ),
+            ("capability", sv(capability_str(pending.granted_capability))),
+            ("permissions", permissions_json(pending.granted_permissions)),
+            ("reason", sv(&pending.request.reason)),
+            ("deadlineMs", iv(pending.deadline_ms)),
+            ("clickRequired", bv(*click_required)),
+        ]),
+        PublicEvent::HostCodeRejected { from, verdict } => remote_event(vec![
+            ("type", sv("publicCodeRejected")),
+            ("public", bv(true)),
+            ("role", sv("host")),
+            ("peerFingerprint", sv(from)),
+            ("verdict", sv(verdict.as_str())),
+        ]),
+        PublicEvent::HostRateLimited { from } => remote_event(vec![
+            ("type", sv("publicRateLimited")),
+            ("public", bv(true)),
+            ("peerId", sv(from)),
+        ]),
+        // 被控终态/输入事件 peerId 置 null(对端 deviceId
+        // 已在 publicRequested 给出,壳以 sessionId 关联)。
+        PublicEvent::Host(e) => with_public(host_event_json(engine, remote, e), None),
+        PublicEvent::ControllerHostVerified {
+            fingerprint,
+            safety_code,
+        } => remote_event(vec![
+            ("type", sv("publicHostVerified")),
+            ("public", bv(true)),
+            (
+                "peerId",
+                target_wire.as_ref().map(|id| sv(id)).unwrap_or(Value::Null),
+            ),
+            ("peerFingerprint", sv(fingerprint)),
+            ("safetyCode", sv(safety_code)),
+        ]),
+        PublicEvent::ControllerCodeRejected { verdict } => remote_event(vec![
+            ("type", sv("publicCodeRejected")),
+            ("public", bv(true)),
+            ("role", sv("controller")),
+            (
+                "peerId",
+                target_wire.as_ref().map(|id| sv(id)).unwrap_or(Value::Null),
+            ),
+            ("verdict", sv(verdict)),
+        ]),
+        PublicEvent::ControllerRejected { reason } => remote_event(vec![
+            ("type", sv("publicRejected")),
+            ("public", bv(true)),
+            (
+                "peerId",
+                target_wire.as_ref().map(|id| sv(id)).unwrap_or(Value::Null),
+            ),
+            ("reason", sv(reason)),
+            ("message", sv(reason)),
+        ]),
+        PublicEvent::Controller(e) => {
+            with_public(controller_event_json(engine, remote, e), target_wire)
+        }
+        PublicEvent::Dropped { detail } => remote_event(vec![
+            ("type", sv("publicMessageDropped")),
+            ("public", bv(true)),
+            ("message", sv(detail)),
+        ]),
+    }
+}
+
+/// 入站公网信令:按 role 路由被控/主控状态机,回应入队
+/// (被控走别名通道,主控走主连接),冲刷归调用方。
+fn handle_public_signal(
+    engine: &Engine,
+    from: &str,
+    payload: &Value,
+    now: i64,
+) -> Vec<Value> {
+    let mut remote = lock(&engine.remote);
+    // 已配对远控占用时公网拨号回 busy(双会话互斥)。
+    let paired_busy =
+        remote.host.pending_request().is_some() || remote.host.session_info().is_some();
+    remote.public_host.set_external_busy(paired_busy);
+    let outcome = match payload.get("role").and_then(|v| v.as_str()) {
+        Some("controller") => {
+            let out = remote.public_host.on_signal(from, payload, now);
+            remote.queue_public(&out, SignalChannel::PublicAlias);
+            out
+        }
+        Some("host") => match remote.public_controller.as_mut() {
+            Some(ctrl) => {
+                let out = ctrl.on_signal(from, payload, now);
+                remote.queue_public(&out, SignalChannel::PublicMain);
+                out
+            }
+            None => PublicOutcome {
+                send: Vec::new(),
+                events: vec![PublicEvent::Dropped {
+                    detail: "public signal without controller".to_string(),
+                }],
+            },
+        },
+        _ => PublicOutcome {
+            send: Vec::new(),
+            events: vec![PublicEvent::Dropped {
+                detail: "public signal missing role".to_string(),
+            }],
+        },
+    };
+    outcome
+        .events
+        .iter()
+        .map(|e| public_event_json(engine, &remote, e))
+        .collect()
+}
+
+fn public_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
+    let host = &remote.public_host;
+    let alias_connected = match &engine.live {
+        Some(live) => live.node.public_alias_connected(),
+        None => remote
+            .public_alias
+            .as_ref()
+            .map(|a| a.is_connected())
+            .unwrap_or(false),
+    };
+    let alias_started = engine.live.is_some() && alias_connected
+        || remote.public_alias.is_some()
+        || (engine.live.is_some() && host.has_code());
+    let ctrl = remote.public_controller.as_ref();
+    obj(vec![
+        ("publicId", sv(&host.public_id().display())),
+        ("publicIdWire", sv(&host.public_id().wire())),
+        ("relayUrl", sv(remote_public::PUBLIC_RELAY_URL)),
+        ("aliasStarted", bv(alias_started)),
+        ("aliasConnected", bv(alias_connected)),
+        ("codeIssued", bv(host.has_code())),
+        (
+            "codeExpiresMs",
+            host.code_expires_ms().map(iv).unwrap_or(Value::Null),
+        ),
+        ("requireClickConfirm", bv(host.require_click_confirm())),
+        (
+            "hostState",
+            sv(if host.session_info().is_some() {
+                "active"
+            } else if host.pending_request().is_some() {
+                "incoming"
+            } else if host.has_code() {
+                "waiting"
+            } else {
+                "idle"
+            }),
+        ),
+        (
+            "hostSession",
+            host.session_info()
+                .as_ref()
+                .map(|s| session_json(s, None))
+                .unwrap_or(Value::Null),
+        ),
+        (
+            "pendingRequest",
+            match host.pending_request() {
+                Some(p) => obj(vec![
+                    ("requestId", uv(p.request.request_id)),
+                    ("peerName", sv(&p.request.controller_name)),
+                    (
+                        "peerFingerprint",
+                        sv(&p.request.controller_fingerprint),
+                    ),
+                    ("safetyCode", sv(&p.safety_code)),
+                    ("shortFingerprint", sv(&p.short_fingerprint)),
+                    ("deadlineMs", iv(p.deadline_ms)),
+                ]),
+                None => Value::Null,
+            },
+        ),
+        (
+            "controllerState",
+            sv(match ctrl {
+                None => "idle",
+                Some(c) if c.is_active() => "active",
+                Some(c) if c.is_waiting() => "requesting",
+                Some(c) if c.is_done() => "done",
+                Some(_) => "dialing",
+            }),
+        ),
+        (
+            "controllerTarget",
+            ctrl.map(|c| sv(&c.target().display()))
+                .unwrap_or(Value::Null),
+        ),
+        (
+            "controllerSession",
+            ctrl.and_then(|c| c.session_info())
+                .as_ref()
+                .map(|s| session_json(s, ctrl.map(|c| c.target().wire()).as_deref()))
+                .unwrap_or(Value::Null),
+        ),
+        ("auditCount", iv(host.audit().len() as i64)),
+    ])
+}
+
+fn public_audit_json(remote: &RemoteFacade) -> Value {
+    Value::Array(
+        remote
+            .public_host
+            .audit()
+            .iter()
+            .map(|event| match event {
+                AuditEvent::CodeIssued { device_id, at_ms } => obj(vec![
+                    ("type", sv("codeIssued")),
+                    ("deviceId", sv(device_id)),
+                    ("atMs", iv(*at_ms)),
+                ]),
+                AuditEvent::AttemptRejected {
+                    from,
+                    verdict,
+                    at_ms,
+                } => obj(vec![
+                    ("type", sv("attemptRejected")),
+                    ("from", sv(from)),
+                    ("verdict", sv(verdict.as_str())),
+                    ("atMs", iv(*at_ms)),
+                ]),
+                AuditEvent::RateLimited { from, at_ms } => obj(vec![
+                    ("type", sv("rateLimited")),
+                    ("from", sv(from)),
+                    ("atMs", iv(*at_ms)),
+                ]),
+                AuditEvent::SessionAccepted {
+                    from,
+                    click_confirmed,
+                    at_ms,
+                } => obj(vec![
+                    ("type", sv("sessionAccepted")),
+                    ("from", sv(from)),
+                    ("clickConfirmed", bv(*click_confirmed)),
+                    ("atMs", iv(*at_ms)),
+                ]),
+                AuditEvent::SessionEnded { from, at_ms } => obj(vec![
+                    ("type", sv("sessionEnded")),
+                    ("from", sv(from)),
+                    ("atMs", iv(*at_ms)),
+                ]),
+            })
+            .collect(),
+    )
+}
+
 /// 远控周期推进(超时/空闲/KeepAlive),事件 module=remote,
 /// 出站信号入队待冲刷。
 fn remote_tick(engine: &Engine, now: i64) -> Vec<Value> {
@@ -3401,6 +3770,22 @@ fn remote_tick(engine: &Engine, now: i64) -> Vec<Value> {
                 | ControllerEvent::RequestTimedOut { .. }
         ) {
             remote.controller_peer_id = None;
+        }
+    }
+    // 公网双状态机周期推进(握手/申请超时、KeepAlive)。
+    let paired_busy =
+        remote.host.pending_request().is_some() || remote.host.session_info().is_some();
+    remote.public_host.set_external_busy(paired_busy);
+    let public_host_out = remote.public_host.tick(now);
+    remote.queue_public(&public_host_out, SignalChannel::PublicAlias);
+    for e in &public_host_out.events {
+        events.push(public_event_json(engine, &remote, e));
+    }
+    if let Some(ctrl) = remote.public_controller.as_mut() {
+        let public_ctrl_out = ctrl.tick(now);
+        remote.queue_public(&public_ctrl_out, SignalChannel::PublicMain);
+        for e in &public_ctrl_out.events {
+            events.push(public_event_json(engine, &remote, e));
         }
     }
     events
@@ -3704,7 +4089,7 @@ fn parse_input_event(v: &Value) -> Result<InputEvent> {
     }
 }
 
-fn remote_state_json(_engine: &Engine, remote: &RemoteFacade) -> Value {
+fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
     let host_session = remote.host.session_info();
     let ctrl_session = remote.controller.session_info();
     obj(vec![
@@ -3765,6 +4150,7 @@ fn remote_state_json(_engine: &Engine, remote: &RemoteFacade) -> Value {
                 .map(|s| session_json(s, remote.controller_peer_id.as_deref()))
                 .unwrap_or(Value::Null),
         ),
+        ("public", public_state_json(engine, remote)),
         ("queuedSignals", iv(remote.outbox.len() as i64)),
         // 出站队列已全部交给中转传输(sans-IO 帧/transport
         // 真节点 WS)为 true;仍有排队(中转未连)为 false。
@@ -3831,7 +4217,8 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 v.get("allowedPermissions").or_else(|| v.get("permissions")),
             )
             .1;
-            remote.host.update_config(cfg)?;
+            remote.host.update_config(cfg.clone())?;
+            remote.public_host.update_host_config(cfg)?;
             Ok(remote_outcome(engine, &mut remote, Vec::new(), Vec::new()))
         }
         "request" => {
@@ -3855,6 +4242,14 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             };
             options.reason = opt_str(v, "reason").unwrap_or("").to_string();
             let mut remote = lock(&engine.remote);
+            if remote
+                .public_controller
+                .as_ref()
+                .map(|c| c.is_active() || c.is_waiting())
+                .unwrap_or(false)
+            {
+                return Err(Error::Arg("public remote controller busy"));
+            }
             let out = remote.controller.request(&fingerprint, options, now)?;
             remote.controller_peer_id = Some(peer_id.clone());
             let events: Vec<Value> = out
@@ -4046,6 +4441,447 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let mut remote = lock(&engine.remote);
             Ok(remote_outcome(engine, &mut remote, events, Vec::new()))
         }
+        // ------------------------------------------------ 公网远控
+        // remote.public* :9 位 ID + 一次性验证码,未配对
+        // 临时协助(remote_public)。被控 publicEnable 发码
+        // 并注册别名(transport 真节点第二连接;sans-IO
+        // 返回 aliasFrames/aliasActions 由壳驱动第二条 WS,
+        // 入帧喂 publicHandleFrame);主控 publicRequest
+        // 拨 ID+码,publicSendInput 键鼠,publicEnd 断开;
+        // 被控 publicRespond 弹窗确认。事件 module=remote
+        // 且 public=true。
+        "publicInfo" | "publicState" => {
+            let remote = lock(&engine.remote);
+            Ok(outcome(
+                Value::Array(Vec::new()),
+                Value::Array(Vec::new()),
+                vec![("public", public_state_json(engine, &remote))],
+            ))
+        }
+        "publicEnable" => {
+            let require_click = !matches!(
+                v.get("requireClickConfirm"),
+                Some(Value::Bool(false))
+            );
+            let url = opt_str(v, "url")
+                .unwrap_or(remote_public::PUBLIC_RELAY_URL)
+                .to_string();
+            let mut remote = lock(&engine.remote);
+            remote.public_host.set_require_click_confirm(require_click);
+            // 与已配对 host 同步能力/显示器/权限上限。
+            let mut cfg = HostConfig::new(
+                &engine.identity.fingerprint,
+                &engine.identity.device_name,
+                remote.platform_capability,
+            );
+            cfg.displays = remote.displays.clone();
+            cfg.allowed_permissions = parse_permissions(
+                v.get("allowedPermissions").or_else(|| v.get("permissions")),
+            )
+            .1;
+            remote.public_host.update_host_config(cfg)?;
+            let (code, expires) = remote.public_host.issue_code(now)?;
+            let mut extra = vec![
+                ("publicId", sv(&remote.public_host.public_id().display())),
+                (
+                    "publicIdWire",
+                    sv(&remote.public_host.public_id().wire()),
+                ),
+                ("code", sv(&code)),
+                ("codeExpiresMs", iv(expires)),
+                ("requireClickConfirm", bv(require_click)),
+                ("relayUrl", sv(&url)),
+            ];
+            if let Some(live) = &engine.live {
+                let root_certs = opt_str(v, "rootCertsPem").map(|s| s.to_string());
+                live.node.start_public_alias(&url, root_certs)?;
+                extra.push(("aliasConnected", bv(live.node.public_alias_connected())));
+            } else {
+                if remote.public_alias.is_none() {
+                    let alias = remote_public::alias_identity(&engine.identity)?;
+                    remote.public_alias = Some(RendezvousClient::new(
+                        alias,
+                        RendezvousConfig::default(),
+                    )?);
+                }
+                let out = remote
+                    .public_alias
+                    .as_mut()
+                    .expect("alias client present")
+                    .start(now);
+                extra.push(("aliasFrames", frames_json(&out.frames)));
+                extra.push(("aliasActions", actions_json(&out.actions)));
+                extra.push((
+                    "aliasGeneration",
+                    uv(remote
+                        .public_alias
+                        .as_ref()
+                        .map(|a| a.generation())
+                        .unwrap_or(0)),
+                ));
+            }
+            extra.push(("public", public_state_json(engine, &remote)));
+            Ok(remote_outcome(engine, &mut remote, Vec::new(), extra))
+        }
+        "publicDisable" => {
+            let mut remote = lock(&engine.remote);
+            let end_out = remote.public_host.end(now);
+            remote.queue_public(&end_out, SignalChannel::PublicAlias);
+            remote.public_host.revoke_code();
+            let events: Vec<Value> = end_out
+                .events
+                .iter()
+                .map(|e| public_event_json(engine, &remote, e))
+                .collect();
+            let mut extra = Vec::new();
+            if let Some(live) = &engine.live {
+                // 先冲刷 End 再停别名(队列里别名信号靠
+                // remote_outcome 冲刷,停连接后发不出)。
+                let frames = flush_outbox_locked(engine, &mut remote);
+                drop(frames);
+                live.node.stop_public_alias();
+            } else if remote.public_alias.is_some() {
+                // 先冲刷 End 帧(须回壳写 WS)再停别名状态机。
+                let mut frames = flush_outbox_locked(engine, &mut remote);
+                let out = remote
+                    .public_alias
+                    .as_mut()
+                    .expect("alias present")
+                    .stop();
+                frames.extend(out.frames);
+                extra.push(("aliasFrames", frames_json(&frames)));
+                extra.push(("aliasActions", actions_json(&out.actions)));
+            }
+            extra.push(("public", public_state_json(engine, &remote)));
+            Ok(remote_outcome(engine, &mut remote, events, extra))
+        }
+        "publicIssueCode" => {
+            let mut remote = lock(&engine.remote);
+            let (code, expires) = remote.public_host.issue_code(now)?;
+            let public = public_state_json(engine, &remote);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![
+                    ("code", sv(&code)),
+                    ("codeExpiresMs", iv(expires)),
+                    ("public", public),
+                ],
+            ))
+        }
+        "publicSetClickConfirm" => {
+            let require = match v.get("requireClickConfirm") {
+                Some(Value::Bool(b)) => *b,
+                _ => return Err(arg_err()),
+            };
+            let mut remote = lock(&engine.remote);
+            remote.public_host.set_require_click_confirm(require);
+            let public = public_state_json(engine, &remote);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("public", public)],
+            ))
+        }
+        "publicResolve" => {
+            // 订阅 9 位 ID 查在线(presence 事件异步回报;
+            // 已知在线快照同步返回)。
+            let target = DeviceId::parse(req_str(v, "deviceId")?)?;
+            let wire = target.wire();
+            let mut extra = vec![
+                ("publicId", sv(&target.display())),
+                ("publicIdWire", sv(&wire)),
+            ];
+            if let Some(live) = &engine.live {
+                match live.node.subscribe_ids(std::slice::from_ref(&wire)) {
+                    Ok(()) => extra.push(("subscribed", bv(true))),
+                    Err(e) => {
+                        extra.push(("subscribed", bv(false)));
+                        extra.push(("message", sv(&format!("{e}"))));
+                    }
+                }
+                extra.push(("online", Value::Null));
+            } else {
+                let out = lock(&engine.rendezvous).subscribe_ids(std::slice::from_ref(&wire));
+                let online = lock(&engine.rendezvous)
+                    .online_peers()
+                    .iter()
+                    .any(|p| p.id == wire);
+                extra.push(("subscribed", bv(!out.frames.is_empty())));
+                extra.push(("online", bv(online)));
+                extra.push(("subscribeFrames", frames_json(&out.frames)));
+            }
+            let mut remote = lock(&engine.remote);
+            Ok(remote_outcome(engine, &mut remote, Vec::new(), extra))
+        }
+        "publicRequest" => {
+            let target = DeviceId::parse(req_str(v, "deviceId")?)?;
+            let code = req_str(v, "code")?.to_string();
+            let (input, perms) = parse_permissions(v.get("permissions"));
+            let capability = opt_str(v, "capability")
+                .and_then(parse_capability)
+                .unwrap_or(if input {
+                    Capability::FullControl
+                } else {
+                    Capability::ViewOnly
+                });
+            let mut options = RequestOptions::interactive(capability, perms);
+            options.reason = opt_str(v, "reason").unwrap_or("").to_string();
+            let mut remote = lock(&engine.remote);
+            if remote.controller.is_active() || remote.controller.is_waiting() {
+                return Err(Error::Arg("paired remote controller busy"));
+            }
+            if remote
+                .public_controller
+                .as_ref()
+                .map(|c| c.is_active() || c.is_waiting())
+                .unwrap_or(false)
+            {
+                return Err(Error::Arg("public remote controller busy"));
+            }
+            // 先订阅目标 ID(在线解析 + presence),再发 hello。
+            let wire = target.wire();
+            let mut subscribe_frames = Vec::new();
+            if let Some(live) = &engine.live {
+                let _ = live.node.subscribe_ids(std::slice::from_ref(&wire));
+            } else {
+                let out = lock(&engine.rendezvous).subscribe_ids(std::slice::from_ref(&wire));
+                subscribe_frames = out.frames;
+            }
+            let (ctrl, dial_out) = PublicController::dial(
+                engine.identity.clone(),
+                target,
+                &code,
+                options,
+                now,
+            )?;
+            remote.public_controller = Some(ctrl);
+            remote.queue_public(&dial_out, SignalChannel::PublicMain);
+            let mut extra = vec![
+                ("publicId", sv(&target.display())),
+                ("publicIdWire", sv(&wire)),
+            ];
+            if !subscribe_frames.is_empty() {
+                extra.push(("subscribeFrames", frames_json(&subscribe_frames)));
+            }
+            extra.push(("public", public_state_json(engine, &remote)));
+            Ok(remote_outcome(engine, &mut remote, Vec::new(), extra))
+        }
+        "publicRespond" => {
+            let accept = match v.get("accept") {
+                Some(Value::Bool(b)) => *b,
+                _ => return Err(arg_err()),
+            };
+            let mut remote = lock(&engine.remote);
+            if accept {
+                let (input, perms) = parse_permissions(v.get("permissions"));
+                let cap = if input {
+                    remote.platform_capability
+                } else {
+                    Capability::ViewOnly
+                };
+                let mut cfg = HostConfig::new(
+                    &engine.identity.fingerprint,
+                    &engine.identity.device_name,
+                    cap,
+                );
+                cfg.displays = remote.displays.clone();
+                cfg.allowed_permissions = perms;
+                remote.public_host.update_host_config(cfg)?;
+            }
+            let out = remote.public_host.respond(accept, now)?;
+            remote.queue_public(&out, SignalChannel::PublicAlias);
+            let events: Vec<Value> = out
+                .events
+                .iter()
+                .map(|e| public_event_json(engine, &remote, e))
+                .collect();
+            let public = public_state_json(engine, &remote);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                events,
+                vec![("accepted", bv(accept)), ("public", public)],
+            ))
+        }
+        "publicSendInput" => {
+            let event_value = v.get("event").ok_or_else(arg_err)?;
+            let event = parse_input_event(event_value)?;
+            let mut remote = lock(&engine.remote);
+            let ctrl = remote
+                .public_controller
+                .as_mut()
+                .ok_or(Error::Arg("no public remote controller"))?;
+            let out = ctrl.send_input(event, now)?;
+            let sent = out.send.len();
+            remote.queue_public(&out, SignalChannel::PublicMain);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("sent", iv(sent as i64))],
+            ))
+        }
+        "publicFlushInput" => {
+            let mut remote = lock(&engine.remote);
+            let out = match remote.public_controller.as_mut() {
+                Some(ctrl) => ctrl.flush_input(now),
+                None => PublicOutcome::default(),
+            };
+            let sent = out.send.len();
+            remote.queue_public(&out, SignalChannel::PublicMain);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![("sent", iv(sent as i64))],
+            ))
+        }
+        "publicEnd" => {
+            let mut remote = lock(&engine.remote);
+            let mut events = Vec::new();
+            if let Some(ctrl) = remote.public_controller.as_mut() {
+                let out = ctrl.end(now);
+                remote.queue_public(&out, SignalChannel::PublicMain);
+                events.extend(
+                    out.events
+                        .iter()
+                        .map(|e| public_event_json(engine, &remote, e)),
+                );
+            }
+            let host_out = remote.public_host.end(now);
+            remote.queue_public(&host_out, SignalChannel::PublicAlias);
+            events.extend(
+                host_out
+                    .events
+                    .iter()
+                    .map(|e| public_event_json(engine, &remote, e)),
+            );
+            let public = public_state_json(engine, &remote);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                events,
+                vec![("public", public)],
+            ))
+        }
+        "publicAudit" => {
+            let remote = lock(&engine.remote);
+            Ok(outcome(
+                Value::Array(Vec::new()),
+                Value::Array(Vec::new()),
+                vec![("audit", public_audit_json(&remote))],
+            ))
+        }
+        "publicHandleSignal" => {
+            let from = req_str(v, "from")?.to_string();
+            let payload = v.get("payload").ok_or_else(arg_err)?.clone();
+            if !remote_public::is_public_signal(&payload) {
+                return Err(Error::Arg("not a public remote signal payload"));
+            }
+            let events = handle_public_signal(engine, &from, &payload, now);
+            let mut remote = lock(&engine.remote);
+            Ok(remote_outcome(engine, &mut remote, events, Vec::new()))
+        }
+        "publicHandleFrame" | "publicHandleClosed" | "publicTick" => {
+            // sans-IO 别名连接驱动(transport 模式别名在
+            // 真节点内,事件经 pollEvents 到达,此处报错
+            // 防壳误驱动两条连接)。
+            if engine.live.is_some() {
+                return Err(Error::Arg(
+                    "public alias is driven by transport node; use engine.pollEvents",
+                ));
+            }
+            let rand = rand_of(v);
+            let mut remote = lock(&engine.remote);
+            let alias_out = {
+                let alias = remote
+                    .public_alias
+                    .as_mut()
+                    .ok_or(Error::Arg("public alias not started (publicEnable first)"))?;
+                match name {
+                    "publicHandleFrame" => {
+                        let generation = req_i64(v, "generation")?.max(0) as u64;
+                        let frame = if let Some(text) = opt_str(v, "frameText") {
+                            text.as_bytes().to_vec()
+                        } else {
+                            req_b64(v, "frameBase64")?
+                        };
+                        alias.handle_frame(generation, &frame, now, rand)
+                    }
+                    "publicHandleClosed" => {
+                        let generation = req_i64(v, "generation")?.max(0) as u64;
+                        alias.handle_closed(generation, now, rand)
+                    }
+                    _ => alias.tick(now, rand),
+                }
+            };
+            let mut events = Vec::new();
+            // 别名入站公网信令拦截喂被控状态机;其余事件
+            // (connected/serverError 等)以 publicRendezvous
+            // 形态上报。
+            let mut pending_signals = Vec::new();
+            for e in &alias_out.events {
+                if let rendezvous::Event::Signal { from, payload } = e {
+                    if remote_public::is_public_signal(payload) {
+                        pending_signals.push((from.clone(), payload.clone()));
+                        continue;
+                    }
+                }
+                events.push(remote_event(vec![
+                    ("type", sv("publicRendezvous")),
+                    ("event", rendezvous_event_json(e)),
+                ]));
+            }
+            let paired_busy = remote.host.pending_request().is_some()
+                || remote.host.session_info().is_some();
+            remote.public_host.set_external_busy(paired_busy);
+            for (from, payload) in pending_signals {
+                let out = remote.public_host.on_signal(&from, &payload, now);
+                remote.queue_public(&out, SignalChannel::PublicAlias);
+                events.extend(
+                    out.events
+                        .iter()
+                        .map(|e| public_event_json(engine, &remote, e)),
+                );
+            }
+            if name == "publicTick" {
+                let host_out = remote.public_host.tick(now);
+                remote.queue_public(&host_out, SignalChannel::PublicAlias);
+                events.extend(
+                    host_out
+                        .events
+                        .iter()
+                        .map(|e| public_event_json(engine, &remote, e)),
+                );
+                if let Some(ctrl) = remote.public_controller.as_mut() {
+                    let ctrl_out = ctrl.tick(now);
+                    remote.queue_public(&ctrl_out, SignalChannel::PublicMain);
+                    events.extend(
+                        ctrl_out
+                            .events
+                            .iter()
+                            .map(|e| public_event_json(engine, &remote, e)),
+                    );
+                }
+            }
+            let extra = vec![
+                ("aliasFrames", frames_json(&alias_out.frames)),
+                ("aliasActions", actions_json(&alias_out.actions)),
+                (
+                    "aliasConnected",
+                    bv(remote
+                        .public_alias
+                        .as_ref()
+                        .map(|a| a.is_connected())
+                        .unwrap_or(false)),
+                ),
+                ("public", public_state_json(engine, &remote)),
+            ];
+            Ok(remote_outcome(engine, &mut remote, events, extra))
+        }
         _ => Err(Error::Arg("unknown remote method")),
     }
 }
@@ -4178,6 +5014,10 @@ fn rendezvous_outcome_json(engine: &Engine, out: &rendezvous::Outcome) -> Value 
         if let rendezvous::Event::Signal { from, payload } = e {
             if is_remote_signal(payload) {
                 events.extend(handle_remote_signal(engine, from, payload, now_ms()));
+                continue;
+            }
+            if remote_public::is_public_signal(payload) {
+                events.extend(handle_public_signal(engine, from, payload, now_ms()));
                 continue;
             }
         }

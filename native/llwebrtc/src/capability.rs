@@ -4,10 +4,11 @@
 //! **不含任何编解码器**。`register_default_codecs()` 注册的
 //! 视频 mime 集(VP8/VP9/H264/AV1/HEVC,rtc 0.21.4
 //! media_engine.rs 实查)决定"传输能承载什么";能不能编码/
-//! 解码仍由平台硬编/软编决定,经 [`CodecSupport`] 传入。
-//! 本模块把两者求交后喂给 llcore 的
-//! [`negotiate_codec`]/[`encoder_chain`],避免协商出传输层
-//! 根本发不出去的 codec。
+//! 解码仍由平台硬编/软编决定,经 [`CodecSupport`] 传入
+//! (软 VP8/VP9 由 [`crate::vpx`] 的 libvpx 提供,经
+//! [`with_vpx_soft`] 并入)。本模块把两者求交后喂给
+//! llcore 的 [`negotiate_codec`]/[`encoder_chain`],避免
+//! 协商出传输层根本发不出去的 codec。
 
 use llcore::remote_media::{
     encoder_chain, negotiate_codec, CodecSupport, NegotiatedCodec, VideoCodec,
@@ -57,6 +58,43 @@ pub fn intersect_capabilities(
                 .map(|(_, support)| (*codec, *support))
         })
         .collect()
+}
+
+/// 把 libvpx 软 VP8/VP9 能力并入平台能力表:库在则
+/// encode_sw/decode_sw 置 true(保留平台声明的硬编/
+/// 硬解),`sw_encode_perf_ok` 取调用方
+/// `vpx::measure_sw_perf` 实测结论——未测传 false,
+/// 软档不入回退链。libvpx 缺失时原样返回平台表。
+pub fn with_vpx_soft(
+    platform: &[(VideoCodec, CodecSupport)],
+    vp9_perf_ok: bool,
+    vp8_perf_ok: bool,
+) -> Vec<(VideoCodec, CodecSupport)> {
+    let mut out: Vec<(VideoCodec, CodecSupport)> = platform.to_vec();
+    for (codec, _) in crate::vpx::capabilities() {
+        let perf_ok = match codec {
+            VideoCodec::Vp9 => vp9_perf_ok,
+            _ => vp8_perf_ok,
+        };
+        match out.iter_mut().find(|(c, _)| *c == codec) {
+            Some((_, support)) => {
+                support.encode_sw = true;
+                support.decode_sw = true;
+                support.sw_encode_perf_ok = perf_ok;
+            }
+            None => out.push((
+                codec,
+                CodecSupport {
+                    encode_hw: false,
+                    encode_sw: true,
+                    decode_hw: false,
+                    decode_sw: true,
+                    sw_encode_perf_ok: perf_ok,
+                },
+            )),
+        }
+    }
+    out
 }
 
 /// 协商:host/controller 平台能力先与传输集求交,再走

@@ -29,8 +29,12 @@
 //! 既定设计(见 remote.rs);**视频走 DataChannel 只是骨架/低帧率
 //! 兜底路径**(截图式看屏、联调),生产媒体应走 WebRTC 视频轨
 //! (RTP + GCC 拥塞控制),届时本模块的信封/分片层被平台 track
-//! sender 替代,协商/QoS/授权门控逻辑保留。当前唯一内置编码器是
-//! [`PassthroughEncoder`](原始帧直通,仅联调),硬编
+//! sender 替代,协商/QoS/授权门控逻辑保留。llcore 内置编码器只有
+//! [`PassthroughEncoder`](原始帧直通,仅联调);真软 VP8/VP9
+//! 编解码在 `native/llwebrtc` 的 vpx 模块(libvpx dlopen,
+//! 注入 [`FallbackEncoder`] 软档,loopback 实测见其
+//! tests/vpx_loopback.rs),C++ 桌面管线有同口径
+//! `llremote::make_vpx_encoder`。硬编
 //! (VideoToolbox/MediaFoundation/VAAPI/NVENC/MediaCodec)未接,
 //! 原始帧载荷必须显式 `allow_raw_fallback` 才放行,不冒充协商
 //! 出的 codec 码流。C++ 侧镜像实现见

@@ -1103,7 +1103,28 @@ impl RendezvousClient {
             return;
         };
         let (plain, _) = self.decrypt_from(from, &packed);
-        let Some(plain) = plain else { return };
+        let Some(plain) = plain else {
+            // 公网远控(remote_public)未配对信令:无配对令牌
+            // 可密封,载荷本身是 JSON 且敏感阶段在载荷内做
+            // ECDH 会话加密(见 remote_public)。只接受
+            // kind=remote_public 的对象,其余解不开的一律
+            // 静默丢弃(与既有毒丸口径一致);from 仍是服务端
+            // 认证过的 deviceId,伪造不了。
+            if let Ok(text) = std::str::from_utf8(&packed) {
+                if let Ok(payload) = json::parse(text) {
+                    if payload.is_object()
+                        && payload.get("kind").and_then(|k| k.as_str())
+                            == Some(crate::remote_public::PUBLIC_SIGNAL_KIND)
+                    {
+                        out.events.push(Event::Signal {
+                            from: from.to_string(),
+                            payload,
+                        });
+                    }
+                }
+            }
+            return;
+        };
         let Ok(text) = std::str::from_utf8(&plain) else {
             return;
         };
@@ -1264,6 +1285,28 @@ impl RendezvousClient {
             .ok_or(Error::Arg("unknown peer"))?
             .to_string();
         let data = self.seal_data(to, &token, payload.to_json().as_bytes())?;
+        self.checked_frame(encode_signal(to, &data))
+    }
+
+    /// 发送公网远控信令(remote_public):对端未配对、无共享
+    /// 令牌,data 为 base64(载荷 JSON) 不做令牌密封——
+    /// 验证码证明与键鼠等敏感内容由 remote_public 在载荷内
+    /// 以临时 ECDH 会话密钥加密,中继只见握手元数据与密文。
+    /// 只允许 kind=remote_public 载荷,防此通道被借道发
+    /// 明文业务信令;配额与 send_signal 同口径。
+    pub fn send_public_signal(&mut self, to: &str, payload: &Value) -> Result<Outcome> {
+        self.require_up()?;
+        self.check_recipient(to)?;
+        if !payload.is_object()
+            || payload.get("kind").and_then(|k| k.as_str())
+                != Some(crate::remote_public::PUBLIC_SIGNAL_KIND)
+        {
+            return Err(Error::Arg("public signal payload kind must be remote_public"));
+        }
+        let data = base64_encode(payload.to_json().as_bytes());
+        if data.len() > MAX_DATA_B64_BYTES {
+            return Err(Error::Arg("message too large"));
+        }
         self.checked_frame(encode_signal(to, &data))
     }
 

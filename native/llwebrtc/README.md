@@ -18,7 +18,20 @@ webrtc/tokio 运行时。只有需要真 PeerConnection 的壳才引入。
   payload 队列(接收接缝)。
 - `capability`:webrtc-rs 实际支持集 ∩ 平台编解码能力 →
   llcore `negotiate_codec` / `encoder_chain`
-  (硬编失败 → 软 VP9 → 软 VP8 回退链)。
+  (硬编失败 → 软 VP9 → 软 VP8 回退链);
+  `with_vpx_soft` 把 libvpx 软档并入能力表。
+- `vpx`:libvpx VP8/VP9 **真软编/软解**(运行时 dlopen
+  系统/打包库,`LL_VPX_LIBRARY` 可指路径,零链接期依赖,
+  缺库时探针返回 None、回退链跳过软档)。`VpxEncoder`
+  实现 llcore `VideoEncoder`,`build_fallback_encoder`
+  把链上软 VP9/VP8 档实例化注入 `FallbackEncoder`;
+  `measure_sw_perf` 真编码实测性能门。`video_track` 含
+  VP8/VP9 RTP depacketizer(剥描述符、按 marker 重组、
+  丢包整帧丢弃计数),接收侧可直达 `VpxDecoder`。
+  实测:`cargo run --release -p llwebrtc --example
+  vpx_bench`;loopback 见 `tests/vpx_loopback.rs`
+  (DataChannel 信封 + 真 WebRTC 视频轨两条路,解码
+  尺寸/像素 MAD 校验)。
 
 ## 依赖评估(2026-12-20 核查 crates.io + 源码包)
 
@@ -41,10 +54,14 @@ webrtc/tokio 运行时。只有需要真 PeerConnection 的壳才引入。
 
 ## 诚实边界
 
-- webrtc-rs **不含编解码器**:编码是平台硬编/软编(llcore
-  `FallbackEncoder` 链;纯 Rust 无成熟 VP8/VP9 编码器,软编靠
-  libvpx 打包或 Android 系统软件编码器),解码与 depayload
-  重组在平台层,本 crate 接收侧只到 RTP payload。
+- webrtc-rs **不含编解码器**:软 VP8/VP9 编解码已由
+  `vpx` 模块的 libvpx 提供(Linux 本机 1.14.0 实测;
+  macOS/Windows dlopen 路径未验证,移动端不用本模块)。
+  硬编与 H264/AV1 软编仍是平台层的事,经 llcore
+  `FallbackEncoder` 链注入;H264 FU-A/AV1 OBU depayload
+  重组未做。选型理由(为何不用 vpx-encode/env-libvpx-sys
+  链接期绑定、openh264/rav1e 为何不作第一条链)见
+  `src/vpx.rs` 模块头。
 - loopback 测试在本机沙箱走 **ICE-TCP**(沙箱防火墙拦 UDP
   发送,bind 可、send EPERM):DataChannel 三类通道互发、
   64KiB 整帧、VP8/H264 sample → 对端 RTP payload 均实测通过。

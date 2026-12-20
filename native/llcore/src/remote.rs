@@ -1847,6 +1847,11 @@ struct ActiveSession {
 pub struct RemoteHost {
     config: HostConfig,
     paired: Box<dyn PairedPeers + Send>,
+    /// 公网远控临时授权指纹(remote_public 验证码校验通过后
+    /// 由上层登记,见 [`RemoteHost::authorize_public_peer`]);
+    /// 与已配对同等通过 on_request 的配对门,但不落 store、
+    /// 不构成配对关系,会话结束/拒绝后上层必须撤销。
+    public_authorized: HashSet<String>,
     pending: Option<Pending>,
     session: Option<ActiveSession>,
     unattended_enabled: bool,
@@ -1868,6 +1873,7 @@ impl RemoteHost {
         Ok(RemoteHost {
             config,
             paired,
+            public_authorized: HashSet::new(),
             pending: None,
             session: None,
             unattended_enabled: false,
@@ -1883,6 +1889,28 @@ impl RemoteHost {
 
     pub fn set_paired(&mut self, paired: Box<dyn PairedPeers + Send>) {
         self.paired = paired;
+    }
+
+    /// 登记公网远控临时授权:remote_public 一次性验证码校验
+    /// 通过后调用,使该指纹的 Interactive 申请通过配对门
+    /// (后续仍走弹窗确认/能力权限收紧/序号防重放全套门控)。
+    /// 授权只对本次申请/会话有效,上层在拒绝/过期/会话结束
+    /// 后调 [`RemoteHost::revoke_public_peer`] 撤销;不登记
+    /// store,不产生配对关系。指纹非法直接忽略(不放行)。
+    pub fn authorize_public_peer(&mut self, fingerprint: &str) {
+        if is_valid_fingerprint(fingerprint) {
+            self.public_authorized.insert(fingerprint.to_string());
+        }
+    }
+
+    /// 撤销公网临时授权(幂等)。
+    pub fn revoke_public_peer(&mut self, fingerprint: &str) {
+        self.public_authorized.remove(fingerprint);
+    }
+
+    /// 该指纹是否持有公网临时授权(诊断/测试用)。
+    pub fn is_public_authorized(&self, fingerprint: &str) -> bool {
+        self.public_authorized.contains(fingerprint)
     }
 
     /// 更新平台能力/显示器/策略(会话中修改只影响后续申请与
@@ -2125,7 +2153,7 @@ impl RemoteHost {
             out.events.append(&mut o.events);
             return out;
         }
-        if !self.paired.is_paired(auth_fp) {
+        if !self.paired.is_paired(auth_fp) && !self.public_authorized.contains(auth_fp) {
             let mut o =
                 self.reject_outcome(now_ms, &req, RejectReason::NotPaired, "not paired");
             out.send.append(&mut o.send);

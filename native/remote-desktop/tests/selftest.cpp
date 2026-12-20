@@ -455,6 +455,83 @@ int main() {
     ctl4.disconnect("done");
   }
 
+  // libvpx 真软编码:有库时 VP8/VP9 各编 10 帧真码流
+  // (首帧关键帧、载荷非空且远小于原始帧);无库时 open
+  // 必须明确失败给原因,不假装可用。
+  {
+    std::printf("libvpx available=%d version=%s\n",
+                vpx_soft_codec_available() ? 1 : 0,
+                vpx_soft_codec_version().c_str());
+    for (Codec codec : {Codec::Vp8, Codec::Vp9}) {
+      auto enc = make_vpx_encoder();
+      EncoderConfig cfg;
+      cfg.codec = codec;
+      cfg.width = 320;
+      cfg.height = 240;
+      cfg.fps = 30;
+      cfg.bitrate_bps = 800'000;
+      const bool opened = enc->open(cfg);
+      if (!vpx_soft_codec_available()) {
+        CHECK(!opened && !enc->last_error().empty(),
+              "vpx encoder fails loudly without libvpx");
+        continue;
+      }
+      CHECK(opened, codec == Codec::Vp8 ? "vpx vp8 open" : "vpx vp9 open");
+      std::vector<uint8_t> pixels(320 * 240 * 4);
+      size_t total = 0;
+      int packets = 0;
+      bool first_key = false;
+      for (uint64_t seq = 1; seq <= 10; ++seq) {
+        for (uint32_t y = 0; y < 240; ++y)
+          for (uint32_t x = 0; x < 320; ++x) {
+            uint8_t* px = &pixels[(y * 320 + x) * 4];
+            px[0] = 128;
+            px[1] = static_cast<uint8_t>(y * 255 / 240);
+            px[2] = static_cast<uint8_t>(x * 255 / 320);
+            px[3] = 255;
+          }
+        // 移动块制造帧间变化。
+        for (uint32_t y = 0; y < 40; ++y)
+          for (uint32_t x = 0; x < 40; ++x) {
+            uint8_t* px =
+                &pixels[((y + seq * 3) * 320 + x + seq * 7) * 4];
+            px[0] = px[1] = px[2] = 240;
+          }
+        Frame f;
+        f.width = 320;
+        f.height = 240;
+        f.stride = 320 * 4;
+        f.format = PixelFormat::Bgra8888;
+        f.data = pixels.data();
+        f.data_size = pixels.size();
+        f.timestamp_ms = static_cast<int64_t>(seq * 33);
+        f.sequence = seq;
+        auto pkt = enc->encode(f, seq == 1);
+        CHECK(pkt.has_value() && !pkt->data.empty() &&
+                  pkt->codec == codec,
+              "vpx encode emits real bitstream packet");
+        if (pkt) {
+          if (seq == 1) first_key = pkt->keyframe;
+          total += pkt->data.size();
+          ++packets;
+        }
+      }
+      CHECK(first_key, "vpx first frame is keyframe");
+      CHECK(packets == 10 && total < pixels.size(),
+            "vpx bitstream much smaller than raw frames");
+      CHECK(enc->set_bitrate_bps(400'000), "vpx set_bitrate_bps");
+      CHECK(enc->set_fps(15), "vpx set_fps");
+      enc->request_keyframe();
+      enc->close();
+    }
+    // 非 VPx codec 明确拒绝。
+    auto enc = make_vpx_encoder();
+    EncoderConfig cfg;
+    cfg.codec = Codec::H264;
+    CHECK(!enc->open(cfg) && !enc->last_error().empty(),
+          "vpx encoder rejects h264 config");
+  }
+
   std::printf("platform: %s\n", platform_description().c_str());
   if (g_failures == 0) {
     std::printf("SELFTEST PASS\n");

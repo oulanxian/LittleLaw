@@ -137,24 +137,39 @@ cd native/apple
 | macOS 托盘/自启/快捷键/真控制双权限 | 未实现 | 桌面联调阶段 |
 | 组播 entitlement 与本地网络权限 | 模板，未申请未实测 | Apple 申请 + 真机发现测试 |
 
-## CI 云编译（GitHub Actions，未启用、未真跑）
+## 打包（iOS 未签名 IPA / macOS .app）
 
-`.github/workflows/native-apple.yml`：macOS runner 上装 Rust 四个
-Apple target → `./build.sh xcframework`（交叉编译 llcore +
-XCFramework）→ `swift build` + `swift test`（均**未签名**，产物不是
-.app、未公证），XCFramework 作为 artifact 上传。iOS 只留条件步骤：
-手动触发时勾选 `build_ios` 且仓库已有 `.xcodeproj` 才跑
-`xcodebuild build … CODE_SIGNING_ALLOWED=NO`（只验编译，不能装
-真机）；当前无工程时勾选会明确报错。真机签名需开发者证书与
+工程不手工建：`App/project.yml`（XcodeGen spec）定义 iOS App
+`LittleLaw`、Broadcast 扩展、macOS App `LittleLawMac` 三个 target，
+依赖本目录本地 Swift Package 的 `LittleLawUI`，入口复用
+`Sources/LittleLawApp/LittleLawApp.swift`，生成的
+`App/LittleLaw.xcodeproj` 不入库。
+
+```sh
+brew install xcodegen
+bash package.sh all   # dist/LittleLaw-unsigned.ipa
+                      # dist/LittleLaw-macOS-unsigned.zip
+```
+
+签名边界：IPA **未签名**，需 AltStore/Sideloadly 重签（免费账号
+7 天过期）或 Xcode 选 Team 正式签名才能装真机，重签会剥掉
+App Group/组播 entitlements；macOS .app 仅 ad-hoc 签名、未公证，
+下载后首次打开需右键「打开」或去 quarantine。正式签名补
+`Support/LittleLaw.entitlements`（组播需 Apple 批准）。
+
+**未验证**：`project.yml`/`package.sh` 编写环境无 Xcode/XcodeGen，
+只做过 YAML/`bash -n` 静态检查，未真生成工程、未真打包；首次
+Mac/CI 运行按报错修正（本地包引用、LIBRARY_SEARCH_PATHS、
+扩展 Info.plist 生成是重点）。
+
+## CI 云编译（GitHub Actions）
+
+`.github/workflows/native-apple.yml`：macOS runner 上交叉编译
+llcore + XCFramework → `swift build` + `swift test`（已在远程
+跑通）→ 装 XcodeGen 后 `bash package.sh all`，上传三个 artifact：
+`littlelaw-ios-unsigned-ipa`、`littlelaw-macos-unsigned-app`、
+`llcore-xcframework-unsigned`。真机正式签名需开发者证书与
 provisioning profile 走 Secrets，尚未接入。
 
-**启用方法**：该文件目前只在本地 `feat/rust-core` 分支。Muse 的
-GitHub App 无 workflows 写入权限、推不上去，需用户本人
-`git add .github/workflows/native-apple.yml` 后 commit + push
-（或在 GitHub 网页新建同名文件粘贴内容）。推到 `feat/rust-core` 后
-push/PR 路径触发即可验证；`workflow_dispatch` 手动按钮通常要文件
-进默认分支 `main` 后才在 Actions 页出现。无需 Secrets。
-
-**未验证**：workflow 从未真跑过 CI。首次运行要按报错核对 Xcode
-版本（`.glassEffect` 需 iOS 26/macOS 26 SDK）、链接框架清单、
-modulemap 相对路径等，与上表未验证项一致。
+**启用方法**：workflow 文件 Muse 的 GitHub App 无写入权限，
+改动需用户本人 commit + push（或 GitHub 网页粘贴）。无需 Secrets。

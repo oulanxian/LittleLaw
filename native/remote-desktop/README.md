@@ -35,6 +35,7 @@ include/llremote/
                  make_injector/platform_capability
 src/
   types.cpp display_map.cpp session.cpp raw_encoder.cpp(直通,仅自测)
+  vpx_encoder.cpp    libvpx VP8/VP9 真软编码(dlopen,回退链软档)
   data_channel.cpp recording_injector.cpp(记录/日志注入器)
   linux_x11.cpp      XShm 截屏 + XTest 注入(dlopen libXtst.so.6)
   linux_wayland.cpp  portal 路线占位说明(未实现)
@@ -55,7 +56,9 @@ xvfb-run -a ./build/llremote_x11_selftest   # Linux X11
 
 2026-12-20 在 Linux 无 GUI 环境验证结果:
 
-- `llremote_selftest`:88 项断言全过。覆盖多显示器映射(原点偏移/
+- `llremote_selftest`:全过(含 libvpx VP8/VP9 真编码段:
+  有库时各编 10 帧真码流、首帧关键帧、码率/帧率在线调整;
+  无库时 open 明确失败)。原 88 项断言覆盖:覆盖多显示器映射(原点偏移/
   边缘坐标/间隙拒绝)、申请→授权前注入被挡且截屏未启动→授权→
   指示常驻→注入(坐标解析/权限/重放序号/未知显示器门控)→媒体泵
   (关键帧/超时恢复)→日志(全量、不含文本内容、镜像一致)→一键

@@ -112,4 +112,16 @@ class Encoder {
 /// 不是生产编码路径。实现见 src/raw_encoder.cpp。
 std::unique_ptr<Encoder> make_raw_encoder();
 
+/// libvpx VP8/VP9 真软编码器(回退链软档,硬编失败时用):
+/// 运行时 dlopen 系统/打包 libvpx(LL_VPX_LIBRARY 可指路径),
+/// 零链接期依赖。EncoderConfig.codec 须为 Vp8/Vp9;库缺失
+/// 时 open() 失败并在 last_error() 给原因。实现见
+/// src/vpx_encoder.cpp,与 Rust 侧 llwebrtc::vpx 同口径。
+std::unique_ptr<Encoder> make_vpx_encoder();
+/// 运行时 libvpx 是否可用(能力声明 encode_sw 依据;
+/// 性能门仍须实测,见 llcore remote_media)。
+bool vpx_soft_codec_available();
+/// libvpx 版本串(如 "v1.14.0");不可用返回空串。
+std::string vpx_soft_codec_version();
+
 }  // namespace llremote

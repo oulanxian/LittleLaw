@@ -104,18 +104,16 @@ run_test() {
 
 print_ios_steps() {
   cat <<'EOF'
-iOS 真机构建（骨架阶段无 .xcodeproj，需在 Xcode 手工建工程，详见 README）：
-  1. ./build.sh xcframework
-  2. Xcode 新建 iOS App 工程（SwiftUI 生命周期），部署目标 iOS 17。
-  3. 把本目录作为本地 Swift Package 加入工程，App target 依赖 LittleLawUI。
-  4. 把 Libs/llcore.xcframework 加入 App target（静态库 Do Not Embed）。
-  5. App 入口复用 Sources/LittleLawApp/LittleLawApp.swift。
-  6. 新建 Broadcast Upload Extension target，加入
-     Sources/LittleLawBroadcast/SampleHandler.swift，
-     Info.plist 参考 Support/BroadcastExtension-Info.plist。
-  7. 主 App 与扩展配同一 App Group（Support/LittleLaw.entitlements 模板），
-     Info.plist 加 NSLocalNetworkUsageDescription（本地网络权限说明）。
-  8. 真机签名运行；组播 entitlement 未批前局域网发现可能失败，见 README。
+iOS/macOS 打包（工程由 App/project.yml 经 XcodeGen 生成，不手工建）：
+  1. brew install xcodegen
+  2. bash package.sh all
+     # 自动补跑 ./build.sh xcframework、生成 App/LittleLaw.xcodeproj、
+     # 未签名构建，产出 dist/LittleLaw-unsigned.ipa 与
+     # dist/LittleLaw-macOS-unsigned.zip（mac 仅 ad-hoc 签名）。
+  3. IPA 需 AltStore/Sideloadly 重签或 Xcode 选 Team 正式签名才能装真机；
+     正式签名时补 entitlements（Support/LittleLaw.entitlements 模板，
+     组播需 Apple 批准，未批前局域网发现可能失败，见 README）。
+  4. 在 Xcode 里调试：cd App && xcodegen generate && open LittleLaw.xcodeproj
 EOF
 }
 

@@ -16,10 +16,15 @@ add_library(llremote
   src/display_map.cpp
   src/session.cpp
   src/raw_encoder.cpp
+  src/vpx_encoder.cpp
   src/data_channel.cpp
   src/recording_injector.cpp
 )
 target_include_directories(llremote PUBLIC include)
+if(UNIX)
+  # vpx_encoder / XTest 运行时 dlopen,不链接 libvpx 本体。
+  target_link_libraries(llremote PRIVATE ${CMAKE_DL_LIBS})
+endif()
 if(MSVC)
   target_compile_options(llremote PRIVATE /W4)
 else()

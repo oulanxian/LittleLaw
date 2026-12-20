@@ -161,6 +161,10 @@ pub enum EngineEvent {
     DiscoveryExpired(String),
     /// 中转服务器事件(presence/信令/邮箱/错误)。
     Rendezvous(rendezvous::Event),
+    /// 公网远控别名连接(9 位 ID 注册)事件;信令载荷
+    /// kind=remote_public,由 facade 远控层消费,不进
+    /// sync/邮箱联动。
+    PublicRendezvous(rendezvous::Event),
 }
 
 /// 主动配对结果,对应 Dart `PairResult`。
@@ -426,6 +430,9 @@ struct Inner {
     /// 发现宣告立即触发的信号(rescan/probe 用)。
     discovery_wake: Mutex<Option<UdpSocket>>,
     rendezvous: Option<Arc<RendezvousHandle>>,
+    /// 公网远控别名连接(remote_public:9 位 ID 注册的
+    /// 第二条 rendezvous 连接,publicEnable 时建立)。
+    public_rendezvous: Mutex<Option<Arc<RendezvousHandle>>>,
     /// gRPC 拉取进行中的 file_id(防重复拉取,对应 Dart
     /// `_guardReceiving`)。
     grpc_receiving: Mutex<HashSet<String>>,
@@ -2584,11 +2591,24 @@ impl Inner {
         let Some(rv) = &self.rendezvous else {
             return outcome.frames.is_empty();
         };
+        self.apply_outcome_to(rv, outcome, false)
+    }
+
+    /// 同上,参数化连接句柄:alias=true 为公网远控别名
+    /// 连接,事件只上报 PublicRendezvous,不做 sync/邮箱/
+    /// presence 联动(别名不是配对身份)。
+    fn apply_outcome_to(
+        self: &Arc<Self>,
+        rv: &Arc<RendezvousHandle>,
+        outcome: rendezvous::Outcome,
+        alias: bool,
+    ) -> bool {
         for action in outcome.actions {
             match action {
                 RvAction::Connect { generation } => {
                     let inner = self.clone();
-                    std::thread::spawn(move || inner.rendezvous_connect(generation));
+                    let rv = rv.clone();
+                    std::thread::spawn(move || inner.rendezvous_connect_to(rv, generation, alias));
                 }
                 RvAction::Close { generation } => {
                     let conn = {
@@ -2627,8 +2647,12 @@ impl Inner {
             }
         }
         for event in outcome.events {
-            self.on_rendezvous_event(&event);
-            self.emit(EngineEvent::Rendezvous(event));
+            if alias {
+                self.emit(EngineEvent::PublicRendezvous(event));
+            } else {
+                self.on_rendezvous_event(&event);
+                self.emit(EngineEvent::Rendezvous(event));
+            }
         }
         frames_written
     }
@@ -2709,27 +2733,40 @@ impl Inner {
     fn rendezvous_tick_thread(self: &Arc<Self>) {
         while !self.shutdown.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
-            let Some(rv) = &self.rendezvous else { return };
-            let outcome = {
-                let mut client = rv.client.lock().unwrap();
-                let now = now_ms();
-                match client.next_deadline_ms() {
-                    Some(deadline) if now >= deadline => Some(client.tick(now, rand_u32())),
-                    _ => None,
-                }
-            };
-            if let Some(outcome) = outcome {
-                if !outcome.is_empty() {
-                    self.apply_rendezvous_outcome(outcome);
-                }
+            if let Some(rv) = &self.rendezvous {
+                self.tick_handle(rv, false);
+            }
+            let alias = self.public_rendezvous.lock().unwrap().clone();
+            if let Some(rv) = alias {
+                self.tick_handle(&rv, true);
+            }
+        }
+    }
+
+    fn tick_handle(self: &Arc<Self>, rv: &Arc<RendezvousHandle>, alias: bool) {
+        let outcome = {
+            let mut client = rv.client.lock().unwrap();
+            let now = now_ms();
+            match client.next_deadline_ms() {
+                Some(deadline) if now >= deadline => Some(client.tick(now, rand_u32())),
+                _ => None,
+            }
+        };
+        if let Some(outcome) = outcome {
+            if !outcome.is_empty() {
+                self.apply_outcome_to(rv, outcome, alias);
             }
         }
     }
 
     /// 建立一条 WS 连接并泵帧:入帧喂状态机,关闭回报
     /// handle_closed(退避重连由状态机排期)。
-    fn rendezvous_connect(self: &Arc<Self>, generation: u64) {
-        let Some(rv) = &self.rendezvous else { return };
+    fn rendezvous_connect_to(
+        self: &Arc<Self>,
+        rv: Arc<RendezvousHandle>,
+        generation: u64,
+        alias: bool,
+    ) {
         let conn = match ws_connect(&rv.url, rv.root_certs_pem.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -2739,7 +2776,7 @@ impl Inner {
                         .lock()
                         .unwrap()
                         .handle_closed(generation, now_ms(), rand_u32());
-                self.apply_rendezvous_outcome(outcome);
+                self.apply_outcome_to(&rv, outcome, alias);
                 return;
             }
         };
@@ -2794,7 +2831,7 @@ impl Inner {
                                 now_ms(),
                                 rand_u32(),
                             );
-                            self.apply_rendezvous_outcome(outcome);
+                            self.apply_outcome_to(&rv, outcome, alias);
                         }
                         fragments.clear();
                     }
@@ -2818,7 +2855,7 @@ impl Inner {
                 .lock()
                 .unwrap()
                 .handle_closed(generation, now_ms(), rand_u32());
-            self.apply_rendezvous_outcome(outcome);
+            self.apply_outcome_to(&rv, outcome, alias);
         }
     }
 }
@@ -3407,6 +3444,7 @@ impl Engine {
             )),
             discovery_wake: Mutex::new(None),
             rendezvous,
+            public_rendezvous: Mutex::new(None),
             grpc_receiving: Mutex::new(HashSet::new()),
             cancelled_receives: Mutex::new(HashSet::new()),
             threads: Mutex::new(Vec::new()),
@@ -3473,8 +3511,9 @@ impl Engine {
             let inner2 = inner.clone();
             inner.spawn("llcore-maintenance", move || inner2.maintenance_thread());
         }
-        // rendezvous:tick 线程 + 启动连接。
-        if inner.rendezvous.is_some() {
+        // rendezvous:tick 线程常驻(公网别名连接可能在
+        // 无主中转配置时后启动)+ 主连接启动。
+        {
             let inner2 = inner.clone();
             inner.spawn("llcore-rendezvous-tick", move || {
                 inner2.rendezvous_tick_thread()
@@ -3513,6 +3552,14 @@ impl Engine {
                 let _ = conn.shutdown_sock.shutdown(std::net::Shutdown::Both);
             }
             self.inner.sync.set_rendezvous_connected(false);
+        }
+        // 公网远控别名连接停止。
+        if let Some(rv) = self.inner.public_rendezvous.lock().unwrap().take() {
+            let outcome = rv.client.lock().unwrap().stop();
+            self.inner.apply_outcome_to(&rv, outcome, true);
+            if let Some(conn) = rv.conn.lock().unwrap().take() {
+                let _ = conn.shutdown_sock.shutdown(std::net::Shutdown::Both);
+            }
         }
         // 挂起配对全部拒绝完成,唤醒 RPC 线程。
         let outcome = self.inner.pairing.shutdown();
@@ -3640,6 +3687,137 @@ impl Engine {
             Ok(())
         } else {
             Err(Error::Io("rendezvous signal write failed".into()))
+        }
+    }
+
+    /// 经主中转连接发公网远控信令(remote_public,主控
+    /// 拨号方向):载荷内自带 ECDH 会话加密,不走配对
+    /// 令牌密封。未配置/未连接中转明确报错,调用方排队。
+    pub fn send_public_signal(&self, to: &str, payload: &Value) -> Result<()> {
+        let Some(rv) = &self.inner.rendezvous else {
+            return Err(Error::Arg("rendezvous not configured"));
+        };
+        if rv.conn.lock().unwrap().is_none() {
+            return Err(Error::Arg("rendezvous not connected"));
+        }
+        let outcome = rv.client.lock().unwrap().send_public_signal(to, payload)?;
+        if self.inner.apply_rendezvous_outcome(outcome) {
+            Ok(())
+        } else {
+            Err(Error::Io("rendezvous signal write failed".into()))
+        }
+    }
+
+    /// 订阅指定 deviceId 的在线状态(公网 ID 解析:订阅
+    /// 9 位别名后 presence 事件回报在线/离线)。主中转
+    /// 未配置时报错;未连接时帧排队语义不成立,直接报错。
+    pub fn subscribe_ids(&self, ids: &[String]) -> Result<()> {
+        let Some(rv) = &self.inner.rendezvous else {
+            return Err(Error::Arg("rendezvous not configured"));
+        };
+        let outcome = rv.client.lock().unwrap().subscribe_ids(ids);
+        if outcome.frames.is_empty() {
+            return Err(Error::Arg("rendezvous not connected"));
+        }
+        if self.inner.apply_rendezvous_outcome(outcome) {
+            Ok(())
+        } else {
+            Err(Error::Io("rendezvous signal write failed".into()))
+        }
+    }
+
+    /// 启动公网远控别名连接:以 9 位公网 ID 为 deviceId
+    /// (同证书同指纹)注册到中继,被控等待拨号。返回
+    /// 9 位 ID wire 形态。重复启动同 URL 幂等(已停则
+    /// 重启);换 URL 先停旧连接。root_certs_pem 为 None
+    /// 时复用主中转的根证书配置(再无则系统 CA 包)。
+    pub fn start_public_alias(&self, url: &str, root_certs_pem: Option<String>) -> Result<String> {
+        parse_ws_url(url)?;
+        let identity = self.inner.identity.lock().unwrap().clone();
+        let alias = crate::remote_public::alias_identity(&identity)?;
+        let wire = alias.device_id.clone();
+        let mut guard = self.inner.public_rendezvous.lock().unwrap();
+        if let Some(rv) = guard.as_ref() {
+            if rv.url == url {
+                let outcome = rv.client.lock().unwrap().start(now_ms());
+                drop(guard);
+                let rv = self
+                    .inner
+                    .public_rendezvous
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("alias handle present");
+                self.inner.apply_outcome_to(&rv, outcome, true);
+                return Ok(wire);
+            }
+            // 换址:先停旧别名连接。
+            let old = guard.take().expect("checked present");
+            let outcome = old.client.lock().unwrap().stop();
+            self.inner.apply_outcome_to(&old, outcome, true);
+            let old_conn = old.conn.lock().unwrap().take();
+            if let Some(conn) = old_conn {
+                let _ = conn.shutdown_sock.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        let root_certs_pem = root_certs_pem.or_else(|| {
+            self.inner
+                .rendezvous
+                .as_ref()
+                .and_then(|rv| rv.root_certs_pem.clone())
+        });
+        let client = RendezvousClient::new(alias, RendezvousConfig::default())?;
+        let rv = Arc::new(RendezvousHandle {
+            url: url.to_string(),
+            root_certs_pem,
+            client: Mutex::new(client),
+            conn: Mutex::new(None),
+        });
+        *guard = Some(rv.clone());
+        drop(guard);
+        let outcome = rv.client.lock().unwrap().start(now_ms());
+        self.inner.apply_outcome_to(&rv, outcome, true);
+        Ok(wire)
+    }
+
+    /// 停止公网别名连接(幂等;9 位 ID 随即离线)。
+    pub fn stop_public_alias(&self) {
+        if let Some(rv) = self.inner.public_rendezvous.lock().unwrap().take() {
+            let outcome = rv.client.lock().unwrap().stop();
+            self.inner.apply_outcome_to(&rv, outcome, true);
+            if let Some(conn) = rv.conn.lock().unwrap().take() {
+                let _ = conn.shutdown_sock.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    pub fn public_alias_connected(&self) -> bool {
+        self.inner
+            .public_rendezvous
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rv| rv.client.lock().unwrap().is_connected())
+            .unwrap_or(false)
+    }
+
+    /// 经别名连接回发公网信令(被控方向,from=9 位 ID)。
+    pub fn send_public_signal_alias(&self, to: &str, payload: &Value) -> Result<()> {
+        let rv = self
+            .inner
+            .public_rendezvous
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(Error::Arg("public alias not started"))?;
+        if rv.conn.lock().unwrap().is_none() {
+            return Err(Error::Arg("public alias not connected"));
+        }
+        let outcome = rv.client.lock().unwrap().send_public_signal(to, payload)?;
+        if self.inner.apply_outcome_to(&rv, outcome, true) {
+            Ok(())
+        } else {
+            Err(Error::Io("public alias signal write failed".into()))
         }
     }
 

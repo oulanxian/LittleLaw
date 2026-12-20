@@ -701,6 +701,60 @@ void llcore_engine_close(llcore_engine_t *handle);
  *       remoteRequestSent/remoteRequestRejected/
  *       remoteRequestExpired/remoteClipboard{format,dataBase64}/
  *       remotePasswordFailed/remoteMessageDropped{message}
+ *     remote.public*:(公网远控,9 位设备 ID + 一次性
+ *       验证码,未配对临时协助;被控以 9 位 ID 别名注册
+ *       中继,默认 wss://littlelaw.joywiki.cc:9443/ws,
+ *       验证码证明与键鼠经临时 ECDH 会话加密,中继不见
+ *       明文。transport 模式别名第二连接由真节点驱动,
+ *       事件经 pollEvents; sans-IO 模式 publicEnable 回
+ *       aliasFrames/aliasActions,壳驱动第二条 WS 并以
+ *       publicHandleFrame/publicHandleClosed/publicTick
+ *       喂帧。事件 module=remote 且 public=true)
+ *     remote.publicInfo/publicState->{public{publicId,
+ *       publicIdWire,relayUrl,aliasStarted,aliasConnected,
+ *       codeIssued,codeExpiresMs,requireClickConfirm,
+ *       hostState,hostSession,pendingRequest,
+ *       controllerState,controllerTarget,controllerSession,
+ *       auditCount}}(remote.state 亦含 public 子对象)
+ *     remote.publicEnable{url?,requireClickConfirm?
+ *       (缺省 true 双因子;false 纯验证码,UI 须明示风险),
+ *       permissions?,rootCertsPem?,nowMs?}->{publicId,code,
+ *       codeExpiresMs,aliasConnected?/aliasFrames,
+ *       aliasActions,aliasGeneration?,public,...}
+ *       (发新码并注册别名;code 只回本机 UI 展示)
+ *     remote.publicDisable{nowMs?}->断会话+撤销码+停别名
+ *     remote.publicIssueCode{nowMs?}->{code,codeExpiresMs}
+ *       (刷新验证码,旧码立即失效)
+ *     remote.publicSetClickConfirm{requireClickConfirm}
+ *     remote.publicResolve{deviceId:"XXX XXX XXX"}->{publicId,
+ *       subscribed,online?}(订阅 presence 解析在线)
+ *     remote.publicRequest{deviceId,code:"123456",
+ *       permissions,capability?,reason?,nowMs?}->拨号;
+ *       被控身份先验(指纹派生 ID)后才发验证码证明
+ *     remote.publicRespond{accept,permissions,nowMs?}
+ *       (被控弹窗确认/拒绝,accept 按 permissions 收紧)
+ *     remote.publicSendInput{event,nowMs?}->{sent}
+ *       (event 形状同 remote.sendInput)
+ *     remote.publicFlushInput{nowMs?}->{sent}
+ *     remote.publicEnd{nowMs?}->主控取消/断开或被控熔断
+ *     remote.publicAudit->{audit[{type:codeIssued|
+ *       attemptRejected|rateLimited|sessionAccepted|
+ *       sessionEnded,from?,verdict?,clickConfirmed?,atMs}]}
+ *     remote.publicHandleSignal{from,payload{kind:
+ *       "remote_public",...},nowMs?}->入站手动路由
+ *     remote.publicHandleFrame{generation,frameText|
+ *       frameBase64,nowMs?} / publicHandleClosed{generation}
+ *       / publicTick{nowMs?}->sans-IO 别名连接驱动,
+ *       回 aliasFrames/aliasActions/aliasConnected
+ *     public events:publicRequested{peerId,peerName,
+ *       safetyCode,clickRequired,...}(触发授权弹窗)/
+ *       publicHostVerified{peerId,peerFingerprint,
+ *       safetyCode}/publicCodeRejected{role,verdict:
+ *       wrong_code|code_expired|code_used|code_locked}/
+ *       publicRejected{reason}/publicRateLimited/
+ *       publicRendezvous{event}/publicMessageDropped,
+ *       会话终态复用 remoteAccepted/remoteEnded/
+ *       remoteInput 并带 public=true
  *   sync.<sync 方法表> / store.<store 方法表>:见上两节。 */
 int llcore_engine_call(llcore_engine_t *handle, const uint8_t *request,
                        size_t request_len, uint8_t *out, size_t out_cap,

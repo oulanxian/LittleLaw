@@ -7,17 +7,33 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
-# Rust 内核 llcore(C ABI)。默认链接 native/target/debug/libllcore.so,
-# 可用 -DLLCORE_LIB=/path/to/libllcore.so 覆盖(例如 release 构建)。
+# Rust 内核 llcore(C ABI)。默认链接 native/target/debug 的 debug 产物,
+# 可用 -DLLCORE_LIB=/path/to/<库> 覆盖(例如 release 构建)。
+#   Linux:   libllcore.so
+#   Windows: llcore.dll.lib(MSVC 链接用导入库,运行时 llcore.dll 随包分发)
 get_filename_component(LL_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-set(LLCORE_LIB "${LL_NATIVE_DIR}/target/debug/libllcore.so"
-    CACHE FILEPATH "Path to libllcore.so")
+if(WIN32)
+  set(LLCORE_LIB_DEFAULT "${LL_NATIVE_DIR}/target/debug/llcore.dll.lib")
+else()
+  set(LLCORE_LIB_DEFAULT "${LL_NATIVE_DIR}/target/debug/libllcore.so")
+endif()
+set(LLCORE_LIB "${LLCORE_LIB_DEFAULT}"
+    CACHE FILEPATH "Path to llcore link library (libllcore.so / llcore.dll.lib)")
 if(NOT EXISTS "${LLCORE_LIB}")
   message(FATAL_ERROR
     "找不到 ${LLCORE_LIB}\n"
     "先构建内核:cd ${LL_NATIVE_DIR} && cargo build -p llcore")
 endif()
 get_filename_component(LLCORE_LIB_DIR "${LLCORE_LIB}" DIRECTORY)
+# 运行时要随包分发的内核动态库(Windows 与导入库同目录的 llcore.dll)。
+if(WIN32)
+  set(LLCORE_RUNTIME_LIB "${LLCORE_LIB_DIR}/llcore.dll")
+else()
+  set(LLCORE_RUNTIME_LIB "${LLCORE_LIB}")
+endif()
+if(NOT EXISTS "${LLCORE_RUNTIME_LIB}")
+  message(FATAL_ERROR "找不到 llcore 运行时库 ${LLCORE_RUNTIME_LIB}")
+endif()
 
 add_executable(littlelaw-qt
   src/main.cpp
@@ -35,8 +51,44 @@ target_include_directories(littlelaw-qt PRIVATE
   "${LL_NATIVE_DIR}/llcore/include"
 )
 target_link_libraries(littlelaw-qt PRIVATE Qt6::Widgets "${LLCORE_LIB}")
+if(MSVC)
+  # 源码含中文字符串字面量,不加 /utf-8 会按系统代码页误读(C4819/乱码)。
+  target_compile_options(littlelaw-qt PRIVATE /utf-8)
+endif()
 # 运行时从构建产物旁定位内核库,免装系统路径。
+# 安装布局:bin/littlelaw-qt + lib/libllcore.so(INSTALL_RPATH 相对定位)。
 set_target_properties(littlelaw-qt PROPERTIES
   BUILD_RPATH "${LLCORE_LIB_DIR}"
   INSTALL_RPATH "$ORIGIN/../lib"
 )
+
+# ---- 打包(cmake --install <build> --prefix <staging>)----
+# Linux:staging 即 tar.gz 内容(bin/ + lib/),Qt6 运行时靠系统安装,
+#        包内 README 由 CI workflow 写入并注明依赖。
+# Windows:staging 即 zip 内容(exe + llcore.dll + windeployqt 部署的
+#        Qt DLL 与 platforms/ 插件,全部平铺在 bin/ 下)。
+# 注:Windows 暂用控制台子系统(保留 --help/--selftest-* 输出),
+# 双击启动会带一个控制台窗口;切 GUI 子系统是后续事项。
+install(TARGETS littlelaw-qt RUNTIME DESTINATION bin)
+if(WIN32)
+  install(FILES "${LLCORE_RUNTIME_LIB}" DESTINATION bin)
+  find_program(WINDEPLOYQT_EXECUTABLE windeployqt
+    HINTS "${Qt6_DIR}/../../../bin")
+  if(WINDEPLOYQT_EXECUTABLE)
+    install(CODE "
+      message(STATUS \"windeployqt 部署 Qt 运行时到 \${CMAKE_INSTALL_PREFIX}/bin\")
+      execute_process(
+        COMMAND \"${WINDEPLOYQT_EXECUTABLE}\" --release --no-translations
+                \"\${CMAKE_INSTALL_PREFIX}/bin/littlelaw-qt.exe\"
+        RESULT_VARIABLE _windeployqt_result)
+      if(NOT _windeployqt_result EQUAL 0)
+        message(FATAL_ERROR \"windeployqt 失败:\${_windeployqt_result}\")
+      endif()
+    ")
+  else()
+    message(WARNING
+      "找不到 windeployqt,Windows 安装包将缺 Qt DLL/插件,不可直接运行")
+  endif()
+else()
+  install(FILES "${LLCORE_RUNTIME_LIB}" DESTINATION lib)
+endif()
