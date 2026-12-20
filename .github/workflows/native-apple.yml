@@ -132,11 +132,24 @@ jobs:
       - name: 安装 XcodeGen(缺失时)
         run: command -v xcodegen || brew install xcodegen
 
-      - name: 打包 iOS 未签名 IPA + macOS .app
-        run: bash native/apple/package.sh all
+      - name: 打包 iOS 未签名 IPA
+        id: pkg_ios
+        run: bash native/apple/package.sh ios
+
+      - name: 打包 macOS .app
+        if: always()
+        run: bash native/apple/package.sh mac
+
+      - name: 上传打包日志(排障)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-apple-package-logs
+          path: native/apple/dist/package-*.log
+          if-no-files-found: warn
 
       - name: 上传 iOS 未签名 IPA(需重签才能装真机)
-        if: success()
+        if: always() && hashFiles('native/apple/dist/LittleLaw-unsigned.ipa') != ''
         uses: actions/upload-artifact@v4
         with:
           name: littlelaw-ios-unsigned-ipa
@@ -144,7 +157,7 @@ jobs:
           if-no-files-found: error
 
       - name: 上传 macOS .app(ad-hoc 签名,未公证)
-        if: success()
+        if: always() && hashFiles('native/apple/dist/LittleLaw-macOS-unsigned.zip') != ''
         uses: actions/upload-artifact@v4
         with:
           name: littlelaw-macos-unsigned-app
@@ -152,7 +165,7 @@ jobs:
           if-no-files-found: error
 
       - name: 上传 llcore.xcframework(未签名静态库)
-        if: success()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: llcore-xcframework-unsigned

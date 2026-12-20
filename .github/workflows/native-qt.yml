@@ -191,13 +191,16 @@ jobs:
           }
 
       # 从 staging 运行:验证 exe + llcore.dll + Qt DLL 同目录可加载。
+      # Windows 部署包只有 qwindows 平台插件,没有 qoffscreen:
+      # 设 QT_QPA_PLATFORM=offscreen 会弹模态错误框挂死(实测)。
+      # runner 有桌面会话,直接跑 --help(parser 处理后退出)。
       - name: staging 冒烟运行(--help)
         shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
+        timeout-minutes: 5
         run: |
-          & staging/littlelaw-qt-windows-x64/bin/littlelaw-qt.exe --help
-          if ($LASTEXITCODE -ne 0) { throw "冒烟运行退出码 $LASTEXITCODE" }
+          $proc = Start-Process -FilePath staging/littlelaw-qt-windows-x64/bin/littlelaw-qt.exe -ArgumentList '--help' -PassThru -NoNewWindow
+          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "冒烟运行 60s 未退出" }
+          if ($proc.ExitCode -ne 0) { throw "冒烟运行退出码 $($proc.ExitCode)" }
 
       - name: 打 zip
         shell: pwsh
