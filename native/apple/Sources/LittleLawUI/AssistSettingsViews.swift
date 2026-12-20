@@ -14,7 +14,6 @@ import UIKit
 /// 能力上限如实标注：iOS 被控只能看屏指导，系统禁止注入触控。
 struct AssistView: View {
     @EnvironmentObject private var state: AppState
-    @State private var showingScan = false
     @State private var unattendedPassword = ""
     @State private var publicTargetId = ""
     @State private var publicTargetCode = ""
@@ -32,10 +31,27 @@ struct AssistView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 #if os(iOS)
-                Text("开始共享需通过系统广播选择器启动扩展，待真机联调接入")
+                Text("被控画面在 App 内采集共享；切到后台/锁屏会停帧，回前台恢复。iOS 禁止注入触控，对方只能看屏标注")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 #endif
+                // 被协助权限上限只在此处预设（邀请弹窗与
+                // 被控界面是会话内确认，不再第三处重复）。
+                Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
+                Toggle("同步剪贴板", isOn: $state.permClipboard)
+                Toggle("传输文件", isOn: $state.permFile)
+                Text("以上为本机被协助的权限上限，授权时按此收紧；关闭「允许对方操作」即仅查看")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .onChange(of: state.permInput) { _, _ in
+                        Task { await state.configureRemote() }
+                    }
+                    .onChange(of: state.permClipboard) { _, _ in
+                        Task { await state.configureRemote() }
+                    }
+                    .onChange(of: state.permFile) { _, _ in
+                        Task { await state.configureRemote() }
+                    }
                 HStack {
                     Text("无人值守（预先授权）")
                     Spacer()
@@ -79,10 +95,6 @@ struct AssistView: View {
             await state.loadPublicAudit()
         }
         .task { await state.loadPublicAudit() }
-        .sheet(isPresented: $showingScan) {
-            ScanPairView()
-                .environmentObject(state)
-        }
     }
 
     /// 待确认配对请求（pairing.pendingRequests 真数据；
@@ -145,9 +157,7 @@ struct AssistView: View {
             } else if state.peers.isEmpty {
                 EmptyStateView(
                     title: "还没有可协助的设备",
-                    message: "先配对一台设备，再从这里或设备页申请协助",
-                    actionTitle: "扫码配对设备",
-                    action: { showingScan = true })
+                    message: "先在设备页配对一台设备，再从这里申请协助")
             } else {
                 ForEach(state.peers) { peer in
                     HStack {
@@ -175,21 +185,6 @@ struct AssistView: View {
             }
             SecureField("对方无人值守密码（可选，填了免弹窗）",
                         text: $unattendedPassword)
-            Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
-            Toggle("同步剪贴板", isOn: $state.permClipboard)
-            Toggle("传输文件", isOn: $state.permFile)
-            Text("权限随协助申请/授权发出，并同步为本机被协助的权限上限；关闭「允许对方操作」即仅查看")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .onChange(of: state.permInput) { _, _ in
-                    Task { await state.configureRemote() }
-                }
-                .onChange(of: state.permClipboard) { _, _ in
-                    Task { await state.configureRemote() }
-                }
-                .onChange(of: state.permFile) { _, _ in
-                    Task { await state.configureRemote() }
-                }
         }
     }
 
@@ -233,10 +228,12 @@ struct AssistView: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
-            if isControlling {
-                RemoteFrameView()
-            } else if state.remoteState.state == "active" {
-                Text("对方正在查看你的屏幕，你可随时断开。")
+            // 画面只在独立远控界面显示（主控/被控分开），
+            // 协助页不再内嵌一份重复画面区。
+            if state.remoteState.state == "active" {
+                Text(isControlling
+                    ? "主控会话进行中，点上方「打开远控界面」看画面与操作。"
+                    : "对方正在查看你的屏幕，点上方「打开远控界面」管理权限或断开。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -400,6 +397,7 @@ public struct SettingsView: View {
         List {
             identitySection
             fileStorageSection
+            saveSection
             networkSection
             skinSection
             generalSection
@@ -490,10 +488,6 @@ public struct SettingsView: View {
                 Text("默认关闭：接收文件按原格式原名明文保存，在访达/iOS 里可直接打开/分享。只有显式开启后，新接收文件才加密存为 .llenc，访达/其他 App 打不开，需在文件详情里点「解密导出」得到明文。关闭保险库不会自动解密已有的 .llenc，旧文件逐个解密导出即可。保存后重启引擎生效。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Button(applying ? "应用中…" : "保存并重启引擎") {
-                    applyDraft()
-                }
-                .disabled(applying || draft == state.transportSettings)
             }
             Button(migratingVault
                 ? "正在解密迁移…" : "已有加密文件一键解密为明文") {
@@ -507,6 +501,30 @@ public struct SettingsView: View {
             Text("把以前保险库加密的 .llenc 全部解密为明文原格式原名并更新文件记录（密文原件保留不删）；之后在访达/iOS 里可直接打开/分享。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    /// 接收文件与网络共用一份 draft，保存按钮只放一处，
+    /// 不在两个区各放一个同功能按钮。
+    @ViewBuilder
+    private var saveSection: some View {
+        if draft != nil, draft != state.transportSettings {
+            Section {
+                Button(applying ? "应用中…" : "保存并重启引擎") {
+                    applyDraft()
+                }
+                .disabled(applying)
+                Text("接收文件存放与网络中转的改动统一在此保存，保存后重启引擎生效")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if let applyNotice {
+            Section {
+                Text(applyNotice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -537,15 +555,6 @@ public struct SettingsView: View {
                             TransportSettings.defaultRendezvousUrl
                         draft = current
                     }
-                }
-                Button(applying ? "应用中…" : "保存并重启引擎") {
-                    applyDraft()
-                }
-                .disabled(applying || draft == state.transportSettings)
-                if let applyNotice {
-                    Text(applyNotice)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
                 }
             }
             #if os(iOS)

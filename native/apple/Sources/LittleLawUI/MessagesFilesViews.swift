@@ -54,7 +54,6 @@ struct ConversationRow: View {
 /// 建群 + 收藏。置顶会话排前（本地偏好，左滑置顶）。
 struct MessagesView: View {
     @EnvironmentObject private var state: AppState
-    @State private var showingScan = false
     @State private var showingCreateGroup = false
     @State private var showingFavorites = false
     @State private var searchQuery = ""
@@ -80,10 +79,8 @@ struct MessagesView: View {
                 EmptyStateView(
                     title: "还没有会话",
                     message: state.engineReady
-                        ? "配对设备后，这里会出现会话"
-                        : "内核未连接，无法读取会话",
-                    actionTitle: state.engineReady ? "扫码配对设备" : nil,
-                    action: state.engineReady ? { showingScan = true } : nil)
+                        ? "在设备页配对设备后，这里会出现会话"
+                        : "内核未连接，无法读取会话")
             } else {
                 ForEach(state.conversations) { item in
                     ConversationRow(item: item)
@@ -130,10 +127,6 @@ struct MessagesView: View {
             }
         }
         .refreshable { await state.refresh() }
-        .sheet(isPresented: $showingScan) {
-            ScanPairView()
-                .environmentObject(state)
-        }
         .sheet(isPresented: $showingCreateGroup) {
             CreateGroupView()
                 .environmentObject(state)
@@ -457,6 +450,8 @@ struct ChatView: View {
     @State private var detailMessage: ChatMessage?
     @State private var previewMessage: ChatMessage?
     @State private var forwardingMessage: ChatMessage?
+    @State private var reloading = false
+    @State private var reloadPending = false
     @FocusState private var inputFocused: Bool
 
     var body: some View {
@@ -485,6 +480,24 @@ struct ChatView: View {
         .onChange(of: state.conversations) { _, _ in
             // 新消息事件驱动 AppState.refresh 后，会话摘要变化，
             // 聊天记录随之重拉（打开即已读在 loadMessages 内）。
+            Task { await reload() }
+        }
+        .onChange(of: state.deletedNotice?.id) { _, _ in
+            // 对方删消息：只移除事件里那几条（clearAll
+            // 才全清），随后再重拉核对；重拉瞬时失败/
+            // 空结果不许把整个列表清掉（见 reloadOnce）。
+            guard let notice = state.deletedNotice,
+                  notice.peerId == item.peerId
+                    || notice.peerId == item.groupId
+                    || item.convId.contains(notice.peerId) else {
+                return
+            }
+            if notice.clearAll {
+                messages = []
+            } else if !notice.msgIds.isEmpty {
+                let removed = Set(notice.msgIds)
+                messages.removeAll { removed.contains($0.msgId) }
+            }
             Task { await reload() }
         }
         .onChange(of: state.fileMessages) { _, _ in
@@ -953,6 +966,43 @@ struct ChatView: View {
     }
 
     private var capsuleBar: some View {
+        #if os(macOS)
+        // macOS 输入区：宽幅多行（最高 8 行内滚）、
+        // 附件/语音/发送一排整洁对齐底边，发送按钮
+        // 带文字，⌘↩ 发送、↩ 换行（提示在右下）。
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack(alignment: .bottom, spacing: 6) {
+                attachButton
+                voiceButton
+                TextField(
+                    editing == nil ? "发消息…" : "编辑消息…",
+                    text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .lineLimit(1...8)
+                    .focused($inputFocused)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                sendButton
+            }
+            Text("⌘↩ 发送 · ↩ 换行")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 4)
+        }
+        .padding(8)
+        .background(
+            .regularMaterial,
+            in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(
+                    inputFocused
+                        ? Color.accentColor.opacity(0.55)
+                        : Color.primary.opacity(0.12),
+                    lineWidth: 1)
+        }
+        #else
         HStack(alignment: .bottom, spacing: 4) {
             attachButton
             voiceButton
@@ -969,6 +1019,7 @@ struct ChatView: View {
         }
         .padding(5)
         .liquidGlassCapsule()
+        #endif
     }
 
     private var attachButton: some View {
@@ -1030,18 +1081,36 @@ struct ChatView: View {
                     ProgressView()
                         .controlSize(.small)
                 } else {
+                    #if os(macOS)
+                    Label(
+                        editing == nil ? "发送" : "保存",
+                        systemImage: editing == nil
+                            ? "arrow.up" : "checkmark")
+                        .font(.body.weight(.semibold))
+                        .padding(.horizontal, 12)
+                    #else
                     Image(systemName: editing == nil
                         ? "arrow.up" : "checkmark")
                         .font(.body.weight(.semibold))
+                    #endif
                 }
             }
             .foregroundStyle(.white)
+            #if os(macOS)
+            .frame(height: 36)
+            .background(
+                canSend ? Color.accentColor
+                    : Color.secondary.opacity(0.35),
+                in: Capsule())
+            .contentShape(Capsule())
+            #else
             .frame(width: 36, height: 36)
             .background(
                 canSend ? Color.accentColor
                     : Color.secondary.opacity(0.35),
                 in: Circle())
             .contentShape(Circle())
+            #endif
         }
         .buttonStyle(.plain)
         .disabled(!canSend)
@@ -1049,10 +1118,84 @@ struct ChatView: View {
         .accessibilityLabel(editing == nil ? "发送" : "保存编辑")
     }
 
+    /// 消息重拉：并发合并（conversations/fileMessages/
+    /// 删除事件会同时触发多路 reload，此前并发全量
+    /// 替换、后完成者覆盖先完成者，瞬时空/错结果
+    /// 能把整个列表清掉）。同一时刻只跑一路，
+    /// 期间的新请求合并为再跑一轮。
     private func reload() async {
-        let result = await state.loadMessages(conversation: item)
-        messages = result.messages
-        loadError = result.error
+        if reloading {
+            reloadPending = true
+            return
+        }
+        reloading = true
+        defer { reloading = false }
+        repeat {
+            reloadPending = false
+            await reloadOnce()
+        } while reloadPending
+    }
+
+    private func reloadOnce() async {
+        var result = await state.loadMessages(conversation: item)
+        if let error = result.error {
+            // 读取失败绝不清空已有列表：保留原消息，
+            // 只在本来就空时展示错误空状态。
+            if messages.isEmpty {
+                loadError = error
+            } else {
+                loadError = nil
+                state.showNotice("消息刷新失败，已保留原列表：\(error)",
+                                 seconds: 6)
+            }
+            return
+        }
+        if result.messages.isEmpty, !messages.isEmpty {
+            // 空结果与会话摘要矛盾（摘要仍有最后消息
+            // 时间）= 瞬时不一致（删除同步/摘要先行），
+            // 重试一次；仍矛盾则保留原列表不全清。
+            // 摘要已归零/消失才是真删空，接受空列表。
+            let summary = state.conversations.first {
+                $0.convId == item.convId
+            }
+            if let summary, summary.atMs > 0 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                result = await state.loadMessages(conversation: item)
+                if result.error == nil, result.messages.isEmpty,
+                   state.conversations.first(where: {
+                       $0.convId == item.convId
+                   })?.atMs ?? 0 > 0 {
+                    loadError = nil
+                    state.showNotice(
+                        "消息列表刷新异常（摘要与列表不一致），已保留原列表",
+                        seconds: 6)
+                    return
+                }
+                if let error = result.error {
+                    loadError = nil
+                    state.showNotice(
+                        "消息刷新失败，已保留原列表：\(error)",
+                        seconds: 6)
+                    return
+                }
+            }
+        }
+        // 只接受本会话消息（convId 严格匹配，防串话
+        // 全量替换），顺序以内核返回为准。过滤后为空
+        // 但原始非空 = convId 口径不一致，保留原列表
+        // 并如实提示，不全清。
+        let filtered = result.messages.filter {
+            $0.convId == item.convId
+        }
+        if filtered.isEmpty, !result.messages.isEmpty,
+           !messages.isEmpty {
+            loadError = nil
+            state.showNotice(
+                "消息列表会话标识不一致，已保留原列表", seconds: 6)
+            return
+        }
+        messages = filtered
+        loadError = nil
     }
 
     private func sendDraft() {
@@ -1187,11 +1330,11 @@ struct MessageBubble: View {
                 // 媒体内嵌：图片直显、视频可播、语音点按播放；
                 // 本体不在本机时只显示卡片信息 + 接收入口（详情页）。
                 if message.kind == 1, !message.isEncryptedAtRest,
-                   let url = localFileUrl,
-                   let image = Self.platformImage(url) {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .scaledToFit()
+                   let url = localFileUrl {
+                    // 缩略图降采样（240pt 显示 -> 720px 上限，
+                    // 后台解码+缓存）：原图几千万像素不再
+                    // 主线程整图解码，滚动不卡。
+                    DownsampledImageView(url: url, maxPixel: 720)
                         .frame(maxWidth: 240, maxHeight: 240)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 } else if message.kind == 3, !message.isEncryptedAtRest,
@@ -1307,19 +1450,6 @@ struct MessageBubble: View {
         }
     }
 
-    private static func platformImage(_ url: URL) -> CGImage? {
-        #if os(iOS)
-        return UIImage(contentsOfFile: url.path)?.cgImage
-        #elseif os(macOS)
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        var rect = CGRect(origin: .zero, size: image.size)
-        return image.cgImage(
-            forProposedRect: &rect, context: nil, hints: nil)
-        #else
-        return nil
-        #endif
-    }
-
     private var fileMeta: String {
         var meta = "\(Format.size(message.fileSize)) · \(Format.fileStateText(message.fileState))"
         if message.isEncryptedAtRest {
@@ -1370,7 +1500,6 @@ struct MessageBubble: View {
 /// 无实时进度时不编百分比。剪贴板历史内核不落库，如实空状态。
 struct FilesView: View {
     @EnvironmentObject private var state: AppState
-    @State private var showingScan = false
     @State private var previewMessage: ChatMessage?
 
     /// 可全屏预览的媒体（图片/视频且本体在本机）。
@@ -1387,10 +1516,10 @@ struct FilesView: View {
     private var active: [ChatMessage] {
         state.fileMessages.filter { ($0.fileState ?? 0) != 3 }
     }
-    private var receivedDone: [ChatMessage] {
-        state.fileMessages.filter {
-            $0.senderId != state.myId && ($0.fileState ?? 0) == 3
-        }
+    /// 已完成往来（与传输任务不重叠：同一文件只出现
+    /// 在一个区，此前三区重复列同一行）。
+    private var completed: [ChatMessage] {
+        state.fileMessages.filter { ($0.fileState ?? 0) == 3 }
     }
 
     var body: some View {
@@ -1404,21 +1533,17 @@ struct FilesView: View {
                     }
                 }
             }
-            Section("文件往来") {
-                if state.fileMessages.isEmpty {
+            Section("文件往来（已完成）") {
+                if completed.isEmpty {
                     EmptyStateView(
-                        title: "还没有文件往来",
+                        title: "还没有已完成的文件往来",
                         message: state.engineReady
                             ? (state.peers.isEmpty
-                                ? "先配对一台设备，再在会话里发送文件"
+                                ? "先在设备页配对一台设备，再在会话里发送文件"
                                 : "在会话里发送或接收文件后显示在这里")
-                            : "内核未连接，无法读取文件",
-                        actionTitle: state.peers.isEmpty && state.engineReady
-                            ? "扫码配对设备" : nil,
-                        action: state.peers.isEmpty && state.engineReady
-                            ? { showingScan = true } : nil)
+                            : "内核未连接，无法读取文件")
                 } else {
-                    ForEach(state.fileMessages) { message in
+                    ForEach(completed) { message in
                         FileRow(message: message, onPreview: { previewMessage = $0 })
                     }
                 }
@@ -1426,15 +1551,6 @@ struct FilesView: View {
                     LabeledContent(
                         "文件占用",
                         value: "\(stats.count) 个 · \(Format.size(stats.bytes))")
-                }
-            }
-            Section("已收文件") {
-                if receivedDone.isEmpty {
-                    EmptyStateView(title: "暂无已收文件")
-                } else {
-                    ForEach(receivedDone.prefix(5)) { message in
-                        FileRow(message: message, onPreview: { previewMessage = $0 })
-                    }
                 }
             }
             Section("剪贴板历史") {
@@ -1472,10 +1588,6 @@ struct FilesView: View {
         }
         .navigationTitle("文件")
         .refreshable { await state.refresh() }
-        .sheet(isPresented: $showingScan) {
-            ScanPairView()
-                .environmentObject(state)
-        }
         #if os(iOS)
         .fullScreenCover(item: $previewMessage) { message in
             MediaPreviewView(
@@ -1856,8 +1968,20 @@ struct MediaPreviewView: View {
     let media: [ChatMessage]
     let initialId: String
     var peerLabel: String = ""
-    @State private var currentId: String = ""
+    @State private var currentId: String
     @State private var showingInfo = false
+
+    init(media: [ChatMessage], initialId: String,
+         peerLabel: String = "") {
+        self.media = media
+        self.initialId = initialId
+        self.peerLabel = peerLabel
+        // 初始页直接定版：此前 onAppear 才赋值，TabView
+        // 先以空 selection 渲染会跳回第一张/滑动失效。
+        _currentId = State(initialValue:
+            media.contains { $0.msgId == initialId }
+                ? initialId : (media.first?.msgId ?? ""))
+    }
     @State private var showingForward = false
 
     private var current: ChatMessage? {
@@ -1873,12 +1997,6 @@ struct MediaPreviewView: View {
             Color.black.ignoresSafeArea()
             pager
             topBar
-        }
-        .onAppear {
-            if currentId.isEmpty {
-                currentId = media.contains { $0.msgId == initialId }
-                    ? initialId : (media.first?.msgId ?? "")
-            }
         }
         .sheet(isPresented: $showingInfo) {
             if let current {
@@ -1913,7 +2031,9 @@ struct MediaPreviewView: View {
         #if os(iOS)
         TabView(selection: $currentId) {
             ForEach(media) { message in
-                MediaPageView(message: message)
+                MediaPageView(
+                    message: message,
+                    isCurrent: message.msgId == currentId)
                     .tag(message.msgId)
             }
         }
@@ -1921,7 +2041,7 @@ struct MediaPreviewView: View {
         #else
         ZStack {
             if let current {
-                MediaPageView(message: current)
+                MediaPageView(message: current, isCurrent: true)
                     .id(current.msgId)
             }
             HStack {
@@ -1931,7 +2051,29 @@ struct MediaPreviewView: View {
             }
             .padding(.horizontal, 12)
         }
+        // macOS 左右滑动（触控板/鼠标拖拽横移）+ 方向键
+        // 切换，与 iOS 分页滑动同口径；图片放大后拖拽
+        // 平移由 ZoomableImageView 内部手势处理，
+        // 此处只认明显横向位移才翻页。
+        .gesture(
+            DragGesture(minimumDistance: 40)
+                .onEnded { value in
+                    guard abs(value.translation.width)
+                            > abs(value.translation.height) * 1.5
+                    else { return }
+                    step(value.translation.width < 0 ? 1 : -1)
+                })
+        .focusable()
+        .onKeyPress(.leftArrow) { step(-1); return .handled }
+        .onKeyPress(.rightArrow) { step(1); return .handled }
         #endif
+    }
+
+    private func step(_ delta: Int) {
+        let target = currentIndex + delta
+        if media.indices.contains(target) {
+            currentId = media[target].msgId
+        }
     }
 
     #if os(macOS)
@@ -1939,9 +2081,7 @@ struct MediaPreviewView: View {
     private func pageButton(systemImage: String, delta: Int) -> some View {
         let target = currentIndex + delta
         Button {
-            if media.indices.contains(target) {
-                currentId = media[target].msgId
-            }
+            step(delta)
         } label: {
             Image(systemName: systemImage)
                 .font(.title3)
@@ -2035,6 +2175,9 @@ struct MediaPreviewView: View {
 /// 预览单页：图片缩放平移 / 视频播放。
 private struct MediaPageView: View {
     let message: ChatMessage
+    /// 是否当前页：TabView 会预载相邻页，视频只在
+    /// 当前页创建播放器并播放，滑走即暂停，不串音。
+    var isCurrent: Bool = true
     @State private var player: AVPlayer?
 
     private var url: URL? {
@@ -2050,10 +2193,22 @@ private struct MediaPageView: View {
             if message.kind == 3, let url {
                 VideoPlayer(player: player)
                     .onAppear {
-                        if player == nil {
-                            player = AVPlayer(url: url)
+                        if isCurrent {
+                            if player == nil {
+                                player = AVPlayer(url: url)
+                            }
+                            player?.play()
                         }
-                        player?.play()
+                    }
+                    .onChange(of: isCurrent) { _, current in
+                        if current {
+                            if player == nil {
+                                player = AVPlayer(url: url)
+                            }
+                            player?.play()
+                        } else {
+                            player?.pause()
+                        }
                     }
                     .onDisappear {
                         player?.pause()
@@ -2080,16 +2235,13 @@ private struct ZoomableImageView: View {
     @State private var lastOffset: CGSize = .zero
 
     var body: some View {
-        Group {
-            if let image = Self.platformImage(url) {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .scaledToFit()
-            } else {
-                Text("图片无法解码")
-                    .foregroundStyle(.white.opacity(0.8))
-            }
-        }
+        // 预览降采样：常态 2048px（全屏显示足够），
+        // 放大后升 4096px 档后台重解（旧图垫底不闪），
+        // 高清原图不再主线程整图解码卡顿。
+        DownsampledImageView(
+            url: url, maxPixel: scale > 1.2 ? 4096 : 2048,
+            darkBackground: true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scaleEffect(scale)
         .offset(offset)
         .gesture(magnifyGesture)
@@ -2136,18 +2288,6 @@ private struct ZoomableImageView: View {
             }
     }
 
-    private static func platformImage(_ url: URL) -> CGImage? {
-        #if os(iOS)
-        return UIImage(contentsOfFile: url.path)?.cgImage
-        #elseif os(macOS)
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        var rect = CGRect(origin: .zero, size: image.size)
-        return image.cgImage(
-            forProposedRect: &rect, context: nil, hints: nil)
-        #else
-        return nil
-        #endif
-    }
 }
 
 /// 语音录制（AVAudioRecorder，m4a/AAC）。权限：iOS 需

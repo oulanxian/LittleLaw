@@ -7,12 +7,11 @@ import UIKit
 import AppKit
 #endif
 
-/// 通话界面（语音/视频）：来电接听/拒绝、呼叫中取消、
-/// 通话中静音/扬声器/摄像头/挂断 + 计时。
-/// 信令走约定 call.request/respond/end（见 Models 约定段）；
-/// 内核 call 模块未上线时发起即如实失败回 idle，本界面
-/// 不假装接通。媒体（WebRTC 音视频轨）随内核 call facade
-/// 一并接入，视频区在此之前如实标注，不放假画面。
+/// 通话界面（语音/视频）：真实阶段（呼叫中/对方响铃/
+/// 连接中/已接通计时）、对端视频帧 + 本地预览小窗、
+/// 静音/扬声器/摄像头/挂断。媒体走 CallMediaEngine
+/// （麦克风 PCM16 / 前摄 JPEG），信令走 call.* facade；
+/// 媒体失败原因在界面如实标注，不假装接通。
 struct CallView: View {
     @EnvironmentObject private var state: AppState
     @State private var now = Date()
@@ -22,11 +21,15 @@ struct CallView: View {
     }
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
-            Image(systemName: state.callState.video ? "video" : "phone")
-                .font(.system(size: 44))
-                .foregroundStyle(.primary)
+        VStack(spacing: 20) {
+            Spacer(minLength: 0)
+            if state.callState.video {
+                videoArea
+            } else {
+                Image(systemName: "phone")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.primary)
+            }
             VStack(spacing: 6) {
                 Text(peerName)
                     .font(.title2.weight(.semibold))
@@ -44,24 +47,15 @@ struct CallView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
+                if let note = state.callMediaNote,
+                   state.callState.state == "active" {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                }
             }
-            if state.callState.video {
-                // 视频画面区：媒体未接时如实标注，不放假画面。
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.secondary.opacity(0.12))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 220)
-                    .overlay {
-                        Text(state.callState.state == "active"
-                            ? "视频媒体未接通（内核 call 媒体管线未上线）"
-                            : "等待对方接听…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding()
-                    }
-            }
-            Spacer()
+            Spacer(minLength: 0)
             controls
         }
         .padding(24)
@@ -73,10 +67,67 @@ struct CallView: View {
         }
     }
 
+    /// 视频区：对端帧全幅 + 本地预览右下小窗。
+    /// 无帧时按阶段如实标注，不放假画面。
+    @ViewBuilder
+    private var videoArea: some View {
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color.black.opacity(0.85))
+            if let image = state.callRemoteVideoImage {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+            } else {
+                Text(videoPlaceholder)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if state.callCameraOn,
+               let local = state.callLocalVideoImage {
+                Image(decorative: local, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 96, height: 128)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(
+                                Color.white.opacity(0.5), lineWidth: 1)
+                    }
+                    .padding(10)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 300)
+    }
+
+    private var videoPlaceholder: String {
+        switch state.callState.state {
+        case "active":
+            return state.callMediaNote
+                ?? "已接通，等待对方视频帧…（对方关摄像头时只有声音）"
+        case "connecting":
+            return "连接中…"
+        case "incoming":
+            return "接听后显示对方画面"
+        default:
+            return "等待对方接听…"
+        }
+    }
+
     private var statusText: String {
         switch state.callState.state {
         case "outgoing":
-            return state.callState.video ? "正在发起视频通话…" : "正在呼叫…"
+            return state.callState.video
+                ? "正在发起视频通话…对方响铃中"
+                : "正在呼叫…对方响铃中"
+        case "connecting":
+            return "对方已接听，连接中…"
         case "incoming":
             return state.callState.video ? "邀请你视频通话" : "邀请你语音通话"
         case "active":
@@ -84,9 +135,9 @@ struct CallView: View {
                 let seconds = max(
                     0, Int(now.timeIntervalSince1970) - Int(started / 1000))
                 return String(
-                    format: "通话中 %d:%02d", seconds / 60, seconds % 60)
+                    format: "已接通 %d:%02d", seconds / 60, seconds % 60)
             }
-            return "通话中"
+            return "已接通"
         default:
             return ""
         }
@@ -104,7 +155,7 @@ struct CallView: View {
                 }
             }
         } else {
-            HStack(spacing: 28) {
+            HStack(spacing: 24) {
                 if state.callState.state == "active" {
                     toggleButton(
                         state.callMuted ? "取消静音" : "静音",
@@ -115,7 +166,7 @@ struct CallView: View {
                         "扬声器",
                         state.callSpeaker ? "speaker.wave.3.fill" : "speaker.fill",
                         isOn: state.callSpeaker
-                    ) { state.callSpeaker.toggle() }
+                    ) { state.setCallSpeaker(!state.callSpeaker) }
                     if state.callState.video {
                         toggleButton(
                             state.callCameraOn ? "关摄像头" : "开摄像头",
@@ -125,7 +176,8 @@ struct CallView: View {
                     }
                 }
                 callButton(
-                    state.callState.state == "outgoing" ? "取消" : "挂断",
+                    ["outgoing", "connecting"].contains(state.callState.state)
+                        ? "取消" : "挂断",
                     "phone.down.fill", .red
                 ) {
                     Task { await state.endCall() }
@@ -172,17 +224,19 @@ struct CallView: View {
     }
 }
 
-/// 远控画面区：最新帧图片（约定 remote.frameLatest 轮询，
-/// AppState.syncFramePolling 驱动）+ 主控输入。
+/// 远控画面区（主控）：最新帧（frameLatest 轮询 +
+/// 后台解码，AppState.ingestRemoteFrame）+ 操作映射。
 /// - 无帧时如实标注等待原因，不放假画面。
-/// - 点按/拖拽按当前模式发 pointerDown/Move/Up 或
-///   annotation（看屏指导标注），坐标 0..1 归一化，
-///   走 remote.sendInput / publicSendInput 真 facade。
-/// - 键盘条：文本上屏（textInput）+ 常用特殊键（keyDown）。
+/// - 点按/拖拽按模式发 pointerDown/Move/Up 或
+///   annotation，坐标按画面实际显示矩形（letterbox
+///   校正）归一化，走 remote.sendInput 真 facade。
+/// - 键盘区由 showKeyboard 控制（工具栏键盘按钮展开），
+///   特殊键一行横滚，不竖排挤压画面。
 struct RemoteFrameView: View {
     @EnvironmentObject private var state: AppState
     /// 独立远控界面传 nil 撑满可用高度；协助页内嵌用固定高。
     var frameHeight: CGFloat? = 260
+    var showKeyboard: Bool = true
     @State private var annotationMode = false
     @State private var keyboardText = ""
     @State private var lastDragSent = Date.distantPast
@@ -204,58 +258,46 @@ struct RemoteFrameView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            HStack(spacing: 8) {
-                TextField("输入文字发送到对方", text: $keyboardText)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { sendKeyboardText() }
-                Button("发送") { sendKeyboardText() }
-                    .disabled(keyboardText.isEmpty)
+            if showKeyboard {
+                keyboardSection
             }
+        }
+    }
+
+    @ViewBuilder
+    private var keyboardSection: some View {
+        HStack(spacing: 8) {
+            TextField("输入文字发送到对方", text: $keyboardText)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { sendKeyboardText() }
+            Button("发送") { sendKeyboardText() }
+                .disabled(keyboardText.isEmpty)
+        }
+        // 特殊键一行横滚：窄屏/竖屏也不挤成竖排。
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                Button("右键") {
-                    Task {
-                        await state.sendRemoteInput(event: [
-                            "kind": .string("pointerDown"),
-                            "x": .number(0.5), "y": .number(0.5),
-                            "button": .string("right"),
-                        ])
-                        await state.sendRemoteInput(event: [
-                            "kind": .string("pointerUp"),
-                            "x": .number(0.5), "y": .number(0.5),
-                            "button": .string("right"),
-                        ])
-                    }
-                }
-                .buttonStyle(.bordered)
-                .font(.caption)
-                Button("滚轮↑") { sendWheel(deltaY: -3) }
-                    .buttonStyle(.bordered)
-                    .font(.caption)
-                Button("滚轮↓") { sendWheel(deltaY: 3) }
-                    .buttonStyle(.bordered)
-                    .font(.caption)
+                keyButton("右键") { sendRightClick() }
+                keyButton("滚轮↑") { sendWheel(deltaY: -3) }
+                keyButton("滚轮↓") { sendWheel(deltaY: 3) }
                 ForEach(
                     ["Return", "Tab", "Escape", "Backspace",
                      "Up", "Down", "Left", "Right"],
                     id: \.self
                 ) { key in
-                    Button(key) {
-                        Task {
-                            await state.sendRemoteInput(event: [
-                                "kind": .string("keyDown"),
-                                "key": .string(key),
-                            ])
-                            await state.sendRemoteInput(event: [
-                                "kind": .string("keyUp"),
-                                "key": .string(key),
-                            ])
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .font(.caption)
+                    keyButton(key) { sendSpecialKey(key) }
                 }
             }
+            .padding(.vertical, 2)
         }
+    }
+
+    private func keyButton(
+        _ title: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.bordered)
+            .font(.caption)
+            .fixedSize()
     }
 
     @ViewBuilder
@@ -263,9 +305,8 @@ struct RemoteFrameView: View {
         GeometryReader { geometry in
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.secondary.opacity(0.12))
-                if let data = state.remoteFrameData,
-                   let image = platformImage(data) {
+                    .fill(Color.black.opacity(0.88))
+                if let image = state.remoteFrameImage {
                     Image(decorative: image, scale: 1)
                         .resizable()
                         .scaledToFit()
@@ -274,7 +315,7 @@ struct RemoteFrameView: View {
                     Text(state.remoteFrameNote
                         ?? "等待对方画面帧…（信令已通，画面帧到达后显示在这里）")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
                         .padding()
                 }
@@ -290,30 +331,36 @@ struct RemoteFrameView: View {
                     })
         }
         .frame(
-            minHeight: frameHeight ?? 300,
+            minHeight: frameHeight ?? 240,
             maxHeight: frameHeight ?? .infinity)
     }
 
-    private func platformImage(_ data: Data) -> CGImage? {
-        #if os(iOS)
-        return UIImage(data: data)?.cgImage
-        #elseif os(macOS)
-        guard let image = NSImage(data: data) else { return nil }
-        var rect = CGRect(origin: .zero, size: image.size)
-        return image.cgImage(
-            forProposedRect: &rect, context: nil, hints: nil)
-        #else
-        return nil
-        #endif
+    /// 画面实际显示矩形（scaledToFit 的 letterbox 区域），
+    /// 坐标映射以它为准，黑边点按不偏移。
+    private func displayRect(in size: CGSize) -> CGRect {
+        guard let image = state.remoteFrameImage,
+              image.width > 0, image.height > 0 else {
+            return CGRect(origin: .zero, size: size)
+        }
+        let scale = min(
+            size.width / CGFloat(image.width),
+            size.height / CGFloat(image.height))
+        let width = CGFloat(image.width) * scale
+        let height = CGFloat(image.height) * scale
+        return CGRect(
+            x: (size.width - width) / 2,
+            y: (size.height - height) / 2,
+            width: width, height: height)
     }
 
     private func normalized(
         _ point: CGPoint, in size: CGSize
     ) -> (x: Double, y: Double) {
-        guard size.width > 0, size.height > 0 else { return (0, 0) }
+        let rect = displayRect(in: size)
+        guard rect.width > 0, rect.height > 0 else { return (0, 0) }
         return (
-            min(1, max(0, Double(point.x / size.width))),
-            min(1, max(0, Double(point.y / size.height))))
+            min(1, max(0, Double((point.x - rect.minX) / rect.width))),
+            min(1, max(0, Double((point.y - rect.minY) / rect.height))))
     }
 
     private func handleDrag(
@@ -322,8 +369,6 @@ struct RemoteFrameView: View {
         let start = normalized(value.startLocation, in: size)
         let current = normalized(value.location, in: size)
         if annotationMode {
-            // 标注：松手时发一处标注点（drawStart/Point/End
-            // 由内核 annotation 事件承载）。
             guard ended else { return }
             Task {
                 await state.sendRemoteInput(event: [
@@ -347,7 +392,6 @@ struct RemoteFrameView: View {
             }
             return
         }
-        // 按下首帧发 pointerDown，拖拽节流发 pointerMove。
         let now = Date()
         let isFirst = value.translation == .zero
         guard isFirst || now.timeIntervalSince(lastDragSent) > 0.05 else {
@@ -360,6 +404,34 @@ struct RemoteFrameView: View {
                 "x": .number(isFirst ? start.x : current.x),
                 "y": .number(isFirst ? start.y : current.y),
                 "button": .string("left"),
+            ])
+        }
+    }
+
+    private func sendRightClick() {
+        Task {
+            await state.sendRemoteInput(event: [
+                "kind": .string("pointerDown"),
+                "x": .number(0.5), "y": .number(0.5),
+                "button": .string("right"),
+            ])
+            await state.sendRemoteInput(event: [
+                "kind": .string("pointerUp"),
+                "x": .number(0.5), "y": .number(0.5),
+                "button": .string("right"),
+            ])
+        }
+    }
+
+    private func sendSpecialKey(_ key: String) {
+        Task {
+            await state.sendRemoteInput(event: [
+                "kind": .string("keyDown"),
+                "key": .string(key),
+            ])
+            await state.sendRemoteInput(event: [
+                "kind": .string("keyUp"),
+                "key": .string(key),
             ])
         }
     }
@@ -546,15 +618,20 @@ struct PairConfirmView: View {
     }
 }
 
-/// 独立远控界面（全局 sheet，任意页面可达）：会话状态、
-/// 画面区（主控拉帧显示 + 触控/键鼠映射）、工具栏
-/// （画质/帧率/剪贴板/文件/断开）、权限开关、日志。
+/// 独立远控界面（全局 sheet，任意页面可达），主控/被控
+/// 严格分开，不混排重复区：
+/// - 主控：只有画面（全屏优先，横屏自然撑满）+ 可收起
+///   操作工具栏（画质/帧率/剪贴板/文件/键盘/断开）。
+/// - 被控：只有状态 + 本次权限开关 + 断开。
+/// - 等待授权：只有等待状态 + 取消。
 /// 收起不中断会话，根视图悬浮条可再打开。
 struct RemoteSessionView: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var now = Date()
     @State private var showingFileImporter = false
+    @State private var toolbarExpanded = true
+    @State private var keyboardShown = false
 
     private var isControlling: Bool {
         (state.remoteState.state == "active"
@@ -590,24 +667,22 @@ struct RemoteSessionView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             header
             if isControlling {
-                RemoteFrameView(frameHeight: nil)
-                toolbar
+                controllingBody
             } else if isHost {
-                hostStatus
+                hostBody
             } else if isWaiting {
                 waitingStatus
             } else {
                 EmptyStateView(
                     title: "暂无进行中的远控会话",
                     message: "在协助页申请或接受协助后，这里显示画面与控制")
+                Spacer()
             }
-            permissionSection
-            logSection
         }
-        .padding(16)
+        .padding(isControlling ? 10 : 16)
         .task {
             while !Task.isCancelled {
                 now = Date()
@@ -623,131 +698,77 @@ struct RemoteSessionView: View {
         }
     }
 
+    // MARK: - 主控（画面 + 可收起工具栏）
+
     @ViewBuilder
-    private var header: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.headline)
-                    .lineLimit(1)
-                HStack(spacing: 8) {
-                    Text(statusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if let peerId, !peerId.isEmpty {
-                        RouteBadge(
-                            route: state.routeInfo(peerId: peerId).route,
-                            label: state.routeInfo(peerId: peerId).label,
-                            compact: true)
-                    }
-                    if let since = state.remoteSessionSince {
-                        Text(durationText(since: since))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+    private var controllingBody: some View {
+        RemoteFrameView(
+            frameHeight: nil, showKeyboard: keyboardShown)
+        if toolbarExpanded {
+            toolbar
+        } else {
+            HStack(spacing: 10) {
+                Button {
+                    toolbarExpanded = true
+                } label: {
+                    Label("工具栏", systemImage: "chevron.up")
                 }
-            }
-            Spacer()
-            Button("收起") { dismiss() }
                 .buttonStyle(.bordered)
-            Button("断开", role: .destructive) {
-                Task { await disconnect() }
+                Spacer()
+                disconnectButton
             }
-            .buttonStyle(.bordered)
-            .disabled(!state.remoteSessionLive)
+            .font(.caption)
         }
-    }
-
-    private var statusText: String {
-        if isControlling { return "主控中 · 正在查看对方屏幕" }
-        if isHost { return "被控中 · 对方正在查看你的屏幕" }
-        if isWaiting { return "等待对方授权…" }
-        return "未连接"
-    }
-
-    private func durationText(since: Date) -> String {
-        let seconds = max(0, Int(now.timeIntervalSince(since)))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-
-    @ViewBuilder
-    private var waitingStatus: some View {
-        VStack(spacing: 12) {
-            ProgressView()
-            Text("已发出协助邀请，等待对方在设备上点「允许」")
-                .font(.subheadline)
-                .multilineTextAlignment(.center)
-            if state.remoteState.queuedSignals > 0
-                || !state.remoteState.transportRouted {
-                Text("邀请信令排队中（中转未连接），对方现在收不到；连上后自动发出。60 秒无人授权将自动撤回并提示")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
-            } else {
-                Text("对方设备会全局弹窗提示；60 秒无人授权将自动撤回并提示原因")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            Button("取消申请", role: .destructive) {
-                Task { await disconnect() }
-            }
-            .buttonStyle(.bordered)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
-    }
-
-    @ViewBuilder
-    private var hostStatus: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "eye")
-                .font(.system(size: 36))
-                .foregroundStyle(.primary)
-            Text("对方正在查看你的屏幕")
-                .font(.headline)
-            #if os(iOS)
-            Text("iOS 只能看屏指导：对方不能注入触控，可在画面上标注指引。你可随时断开")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            #else
-            Text(state.permInput
-                ? "已授予操作权限：对方可移动鼠标与输入。你可随时断开"
-                : "仅查看：对方不能操作你的电脑。你可随时断开")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            #endif
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .background(
-            Color.secondary.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 14))
     }
 
     @ViewBuilder
     private var toolbar: some View {
-        HStack(spacing: 10) {
-            qualityMenu
-            fpsMenu
-            Button {
-                Task { await state.sendRemoteClipboard() }
-            } label: {
-                Label("剪贴板", systemImage: "doc.on.clipboard")
+        // 工具栏一行横滚：竖屏窄宽不挤压、不竖排。
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                qualityMenu
+                fpsMenu
+                Button {
+                    Task { await state.sendRemoteClipboard() }
+                } label: {
+                    Label("剪贴板", systemImage: "doc.on.clipboard")
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    showingFileImporter = true
+                } label: {
+                    Label("文件", systemImage: "doc.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .disabled(peerId == nil)
+                Button {
+                    keyboardShown.toggle()
+                } label: {
+                    Label(
+                        "键盘",
+                        systemImage: keyboardShown
+                            ? "keyboard.fill" : "keyboard")
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    toolbarExpanded = false
+                    keyboardShown = false
+                } label: {
+                    Label("收起", systemImage: "chevron.down")
+                }
+                .buttonStyle(.bordered)
+                disconnectButton
             }
-            .buttonStyle(.bordered)
-            Button {
-                showingFileImporter = true
-            } label: {
-                Label("文件", systemImage: "doc.badge.plus")
-            }
-            .buttonStyle(.bordered)
-            .disabled(peerId == nil)
-            Spacer()
+            .font(.caption)
+            .padding(.vertical, 2)
         }
-        .font(.caption)
+    }
+
+    private var disconnectButton: some View {
+        Button("断开", role: .destructive) {
+            Task { await disconnect() }
+        }
+        .buttonStyle(.bordered)
     }
 
     @ViewBuilder
@@ -814,10 +835,60 @@ struct RemoteSessionView: View {
         }
     }
 
+    // MARK: - 被控（状态 + 权限 + 断开）
+
+    @ViewBuilder
+    private var hostBody: some View {
+        hostStatus
+        permissionSection
+        Button("断开协助", role: .destructive) {
+            Task { await disconnect() }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        Spacer()
+    }
+
+    @ViewBuilder
+    private var hostStatus: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "eye")
+                .font(.system(size: 36))
+                .foregroundStyle(.primary)
+            Text("对方正在查看你的屏幕")
+                .font(.headline)
+            #if os(iOS)
+            Text("iOS 只能看屏指导：对方不能注入触控，可在画面上标注指引。画面仅在 App 内采集，切到后台/锁屏会停帧，回前台恢复。你可随时断开")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            #else
+            Text(state.permInput
+                ? "已授予操作权限：对方可移动鼠标与输入。你可随时断开"
+                : "仅查看：对方不能操作你的电脑。你可随时断开")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            #endif
+            if let note = state.screenCaptureNote {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .padding(.horizontal, 16)
+        .background(
+            Color.secondary.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 14))
+    }
+
     @ViewBuilder
     private var permissionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(isHost ? "本次授予权限" : "本机被协助权限上限")
+            Text("本次授予权限")
                 .font(.subheadline.weight(.semibold))
             if let granted = state.remoteState.grantedInput {
                 LabeledContent(
@@ -827,11 +898,17 @@ struct RemoteSessionView: View {
             #if os(iOS)
             Toggle("允许对方操作", isOn: .constant(false))
                 .disabled(true)
+            Text("iOS 系统禁止注入触控，对方只能看屏标注")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             #else
             Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
             #endif
             Toggle("同步剪贴板", isOn: $state.permClipboard)
             Toggle("传输文件", isOn: $state.permFile)
+            Text("开关同步为本机被协助权限上限，下次授权按此收紧")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .font(.footnote)
         .padding(12)
@@ -849,22 +926,77 @@ struct RemoteSessionView: View {
         }
     }
 
+    // MARK: - 等待 / 头部
+
     @ViewBuilder
-    private var logSection: some View {
-        if !state.remoteLog.isEmpty {
+    private var waitingStatus: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text("已发出协助邀请，等待对方在设备上点「允许」")
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
+            if state.remoteState.queuedSignals > 0
+                || !state.remoteState.transportRouted {
+                Text("邀请信令排队中（中转未连接），对方现在收不到；连上后自动发出。60 秒无人授权将自动撤回并提示")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+            } else {
+                Text("对方设备会全局弹窗提示；60 秒无人授权将自动撤回并提示原因")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            Button("取消申请", role: .destructive) {
+                Task { await disconnect() }
+            }
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 32)
+        Spacer()
+    }
+
+    @ViewBuilder
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(
-                    Array(state.remoteLog.suffix(4).enumerated()),
-                    id: \.offset
-                ) { entry in
-                    Text(entry.element)
-                        .font(.caption2)
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(statusText)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    if let peerId, !peerId.isEmpty {
+                        RouteBadge(
+                            route: state.routeInfo(peerId: peerId).route,
+                            label: state.routeInfo(peerId: peerId).label,
+                            compact: true)
+                    }
+                    if let since = state.remoteSessionSince {
+                        Text(durationText(since: since))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer()
+            Button("收起") { dismiss() }
+                .buttonStyle(.bordered)
         }
+    }
+
+    private var statusText: String {
+        if isControlling { return "主控中 · 正在查看对方屏幕" }
+        if isHost { return "被控中 · 对方正在查看你的屏幕" }
+        if isWaiting { return "等待对方授权…" }
+        return "未连接"
+    }
+
+    private func durationText(since: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(since)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
     private func disconnect() async {

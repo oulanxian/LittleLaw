@@ -66,6 +66,21 @@ public:
   QJsonObject call(const QString &method, const QJsonObject &fields = {},
                    QString *error = nullptr);
 
+  // ---- 媒体帧上行(内核自动投递,壳只喂已编码帧) ----
+  // 被控截屏 JPEG -> remote.sendMediaFrame{codec:"jpeg",
+  // keyframe,sequence,width,height,payloadBase64};主控经
+  // remote.frameLatest 取 jpeg。返回空串=已接受,否则
+  // droppedReason/错误原因。
+  QString remoteSendMediaFrame(const QByteArray &jpeg, int width,
+                               int height, qint64 sequence);
+  // 通话帧 -> call.sendMediaFrame{kind,codec,payloadBase64}
+  // (音频 pcm16 16k 单声道,视频 jpeg);对端收
+  // callMediaFrame 事件。返回空串=已接受,否则原因
+  // (muted/cameraOff/notInCall 等)。
+  QString callSendMediaFrame(const QString &kind, const QString &codec,
+                             const QByteArray &payload, int width = 0,
+                             int height = 0);
+
   // engine.info 缓存(deviceId/deviceName/fingerprint/...)。
   QJsonObject info() const { return info_; }
   // 重新拉 engine.info(在线列表/实际端口会变)并更新缓存。

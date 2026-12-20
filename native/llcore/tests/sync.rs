@@ -271,6 +271,77 @@ fn delete_tombstone_blocks_resurrection() {
 }
 
 #[test]
+fn delete_single_message_peer_and_mirror_keep_rest() {
+    // 回归:iOS 删一条,Mac 整个聊天清空。根因是
+    // ChatDeleted.clear_all=false 经 proto put_bool
+    // 恒写 1,接收端按 clear_all 清会话;此处三条删
+    // 一条,对端与自设备镜像都必须只少一条。
+    let a = node("dev-a", &[("dev-b", false), ("dev-c", true)]);
+    let b = node("dev-b", &[("dev-a", false)]);
+    let c = node("dev-c", &[("dev-a", true), ("dev-b", false)]);
+    // 投递前过一遍线编码往返:deliver 直传对象会绕过
+    // proto encode,put_bool 类线格式 bug 测不出来。
+    let only = |out: &Outcome, peer: &str| Outcome {
+        outgoing: out
+            .outgoing
+            .iter()
+            .filter(|o| o.peer_id == peer)
+            .map(|o| llcore::sync::Outgoing {
+                peer_id: o.peer_id.clone(),
+                envelope: Envelope::decode(&o.envelope.encode()).unwrap(),
+                mailbox_safe: o.mailbox_safe,
+            })
+            .collect(),
+        ..Outcome::default()
+    };
+    for (id, text) in [("d1", "one"), ("d2", "two"), ("d3", "three")] {
+        let sent = a
+            .engine
+            .send_text("dev-b", text, "", 0, &opts(id, 1))
+            .unwrap();
+        deliver(&only(&sent, "dev-b"), &b, "dev-a");
+        deliver(&only(&sent, "dev-c"), &c, "dev-a");
+    }
+    for store in [&b.store, &c.store] {
+        for id in ["d1", "d2", "d3"] {
+            assert!(store.get_message(id).unwrap().is_some(), "{id} 应先到达");
+        }
+    }
+    let del = a
+        .engine
+        .delete_messages("dev-b", &["d2".to_string()], false)
+        .unwrap();
+    // 线上载荷本身 clear_all 必须为 false、只带 d2。
+    for o in &del.outgoing {
+        let wire = Envelope::decode(&o.envelope.encode()).unwrap();
+        if let Some(Payload::ChatDeleted(d)) = &wire.payload {
+            assert!(!d.clear_all, "delete op 不得带 clear_all");
+            assert_eq!(d.msg_ids, vec!["d2".to_string()]);
+        }
+    }
+    let at_b = deliver(&only(&del, "dev-b"), &b, "dev-a");
+    let at_c = deliver(&only(&del, "dev-c"), &c, "dev-a");
+    for (name, store, outcome) in [("peer", &b.store, &at_b), ("mirror", &c.store, &at_c)] {
+        assert!(store.get_message("d2").unwrap().is_none(), "{name}: d2 应删");
+        assert!(store.get_message("d1").unwrap().is_some(), "{name}: d1 不得误删");
+        assert!(store.get_message("d3").unwrap().is_some(), "{name}: d3 不得误删");
+        assert!(
+            outcome.events.iter().any(|e| matches!(
+                e,
+                Event::MessagesDeleted { msg_ids, clear_all, .. }
+                    if msg_ids == &vec!["d2".to_string()] && !clear_all
+            )),
+            "{name}: MessagesDeleted 事件应只含 d2 且 clear_all=false: {:?}",
+            outcome.events
+        );
+    }
+    // 本端同样只少一条。
+    assert!(a.store.get_message("d1").unwrap().is_some());
+    assert!(a.store.get_message("d2").unwrap().is_none());
+    assert!(a.store.get_message("d3").unwrap().is_some());
+}
+
+#[test]
 fn lamport_observe_then_next() {
     let b = node("dev-b", &[("dev-a", false)]);
     let env = Envelope {

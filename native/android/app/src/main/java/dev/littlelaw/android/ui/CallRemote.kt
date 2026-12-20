@@ -30,7 +30,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -115,6 +114,8 @@ internal fun CallScreen(
 ) {
     val context = LocalContext.current
     val call by repository.callState.collectAsState()
+    val mediaStatus by repository.callMedia.status.collectAsState()
+    val remoteVideo by repository.callMedia.remoteVideo.collectAsState()
     var pendingVideo by remember { mutableStateOf<Boolean?>(null) }
     var permissionError by remember { mutableStateOf<String?>(null) }
     val permLauncher = rememberLauncherForActivityResult(
@@ -249,20 +250,41 @@ internal fun CallScreen(
                 color = MaterialTheme.colorScheme.error,
             )
         }
+        if (call.state == "connecting" || call.state == "active") {
+            // 真实媒体阶段:采集/播放状态如实显示(权限/编码失败
+            // 都在这里,不假装已接通)。
+            Text(
+                mediaStatus.ifEmpty { "媒体通道启动中…" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (call.video && call.state != "idle") {
-            Card(modifier = Modifier.fillMaxWidth().height(220.dp)) {
+            Card(modifier = Modifier.fillMaxWidth().height(260.dp)) {
                 Box(
-                    Modifier.fillMaxSize(),
+                    Modifier.fillMaxSize().background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        if (call.cameraOff) {
-                            "摄像头已关闭"
-                        } else {
-                            "视频画面由媒体通道接入后显示"
-                        },
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    val frame = remoteVideo
+                    if (frame != null) {
+                        Image(
+                            bitmap = frame.asImageBitmap(),
+                            contentDescription = "对方视频画面",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit,
+                        )
+                    } else {
+                        Text(
+                            when (call.state) {
+                                "outgoing" -> "等待对方接听…"
+                                "connecting" -> "已接听,等待对方第一帧视频…"
+                                "active" -> "等待对方视频帧…(对方摄像头可能已关闭)"
+                                else -> "视频画面"
+                            },
+                            color = Color.White,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
                 }
             }
         }
@@ -329,12 +351,14 @@ internal fun CallScreen(
 }
 
 /**
- * 独立远控界面(主控/被控共用):
- * - 主控:画面拉帧显示,触控映射 remote.sendInput(点按=左键、
- *   长按=右键、拖动=移动+按下、双指滚动近似滚轮经拖动量),
- *   工具栏画质/帧率(mediaConfigure)、剪贴板、文件、断开,
- *   权限开关(本机侧门控,授权上限以会话权限为准)。
- * - 被控:共享状态、已授予权限、开始共享屏幕、一键断开。
+ * 独立远控界面,主控/被控完全分开:
+ * - 主控(controller/requesting):横屏画面 + 工具栏(画质/帧率/
+ *   剪贴板/文件/断开),触控映射 remote.sendInput。操作权限以
+ *   会话授予为准,不再有本机重复开关。
+ * - 被控(host/incoming):共享状态 + 已授予权限 + 开始共享屏幕
+ *   (MediaProjection 系统授权,JPEG 帧上行) + 一键断开;
+ *   不显示画面画布与主控工具栏。
+ * 权限勾选只在协助页(申请/接受前)与邀请弹窗,不在此重复。
  */
 @Composable
 internal fun RemoteScreen(
@@ -353,28 +377,32 @@ internal fun RemoteScreen(
         ?: ready?.peerName(peerId) ?: ""
     val isController = remote?.role == "controller" ||
         remote?.state == "requesting"
-    var permInput by remember(peerId, remote?.state) {
-        mutableStateOf(
-            if (remote?.state == "active") remote.permInput
-            else repository.permInput,
-        )
-    }
-    var permClipboard by remember(peerId, remote?.state) {
-        mutableStateOf(
-            if (remote?.state == "active") remote.permClipboard
-            else repository.permClipboard,
-        )
-    }
-    var permFile by remember(peerId, remote?.state) {
-        mutableStateOf(
-            if (remote?.state == "active") remote.permFile
-            else repository.permFile,
-        )
-    }
     var quality by remember { mutableStateOf("均衡 1280×720") }
-    var fps by remember { mutableStateOf(30) }
+    var fps by remember { mutableStateOf(15) }
     var qualityMenu by remember { mutableStateOf(false) }
     var fpsMenu by remember { mutableStateOf(false) }
+    // 被控截屏状态(服务静态状态,1s 刷新上屏)。
+    var captureTick by remember { mutableStateOf(0) }
+    LaunchedEffect(remote?.state, isController) {
+        while (remote?.state == "active" && !isController) {
+            delay(1000)
+            captureTick++
+        }
+    }
+    @Suppress("UNUSED_EXPRESSION") captureTick
+
+    // 主控横屏看画面;离开界面恢复竖屏(跟随系统)。
+    DisposableEffect(isController, remote?.state) {
+        val activity = context as? Activity
+        if (isController && remote?.state == "active") {
+            activity?.requestedOrientation =
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        onDispose {
+            activity?.requestedOrientation =
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
 
     val captureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -384,7 +412,7 @@ internal fun RemoteScreen(
             ScreenCaptureService.start(
                 context, result.resultCode, data, peerName,
             )
-            onNotice("屏幕共享已启动,常驻通知中可一键断开")
+            onNotice("屏幕共享已启动,画面帧正在发送,常驻通知中可一键断开")
         } else {
             onNotice("你取消了截屏授权,对方看不到你的屏幕")
         }
@@ -405,10 +433,8 @@ internal fun RemoteScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -432,7 +458,7 @@ internal fun RemoteScreen(
         Text(
             when (remote?.state) {
                 "requesting" -> "等待 $peerName 授权…(对方会收到邀请弹窗)"
-                "incoming" -> "$peerName 请求协助,待你授权(见弹窗/协助页)"
+                "incoming" -> "$peerName 请求协助,待你授权"
                 "active" -> if (isController) {
                     "协助中:点按/拖动画面即可操作对方设备"
                 } else {
@@ -451,231 +477,212 @@ internal fun RemoteScreen(
             )
         }
 
-        if (remote?.state == "active" && isController &&
-            peerId.isNotEmpty()
-        ) {
-            RemoteCanvas(
-                peerId = peerId,
-                repository = repository,
-                fps = fps,
-                inputEnabled = permInput && remote.permInput,
-                inputDeniedReason = when {
-                    !remote.permInput ->
+        when {
+            // ---- 主控:画面 + 工具栏 ----
+            remote?.state == "active" && isController && peerId.isNotEmpty() -> {
+                RemoteCanvas(
+                    peerId = peerId,
+                    repository = repository,
+                    fps = fps,
+                    inputEnabled = remote.permInput,
+                    inputDeniedReason = if (!remote.permInput) {
                         "对方未授予操作权限,仅可查看"
-                    !permInput -> "本机操作开关已关闭,仅可查看"
-                    else -> ""
-                },
-            )
-            // 工具栏:画质/帧率/剪贴板/文件/断开
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box {
-                    OutlinedButton(onClick = { qualityMenu = true }) {
-                        Text(quality)
-                    }
-                    DropdownMenu(
-                        expanded = qualityMenu,
-                        onDismissRequest = { qualityMenu = false },
-                    ) {
-                        listOf(
-                            "流畅 640×360" to (640 to 360),
-                            "均衡 1280×720" to (1280 to 720),
-                            "高清 1920×1080" to (1920 to 1080),
-                        ).forEach { (label, size) ->
-                            DropdownMenuItem(
-                                text = { Text(label) },
-                                onClick = {
-                                    quality = label
-                                    qualityMenu = false
-                                    repository.remoteMediaConfigure(
-                                        fps, size.first, size.second,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-                Box {
-                    OutlinedButton(onClick = { fpsMenu = true }) {
-                        Text("${fps}fps")
-                    }
-                    DropdownMenu(
-                        expanded = fpsMenu,
-                        onDismissRequest = { fpsMenu = false },
-                    ) {
-                        listOf(15, 30, 60).forEach { value ->
-                            DropdownMenuItem(
-                                text = { Text("${value}fps") },
-                                onClick = {
-                                    fps = value
-                                    fpsMenu = false
-                                    val size = when {
-                                        quality.startsWith("流畅") -> 640 to 360
-                                        quality.startsWith("高清") ->
-                                            1920 to 1080
-                                        else -> 1280 to 720
-                                    }
-                                    repository.remoteMediaConfigure(
-                                        value, size.first, size.second,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    enabled = permClipboard,
-                    onClick = {
-                        val text = clipboard.getText()?.text ?: ""
-                        if (text.isEmpty()) {
-                            onNotice("本机剪贴板没有文本,未同步")
-                        } else {
-                            repository.remoteSendInput(
-                                peerId,
-                                JSONObject()
-                                    .put("kind", "clipboard")
-                                    .put("text", text)
-                                    .put(
-                                        "dataBase64",
-                                        android.util.Base64.encodeToString(
-                                            text.toByteArray(Charsets.UTF_8),
-                                            android.util.Base64.NO_WRAP,
-                                        ),
-                                    ),
-                            )
-                            onNotice("剪贴板已发送到对方")
-                        }
+                    } else {
+                        ""
                     },
-                ) { Text("同步剪贴板") }
-                OutlinedButton(
-                    enabled = permFile,
-                    onClick = { filePicker.launch(arrayOf("*/*")) },
-                ) { Text("发送文件") }
-                Button(onClick = { repository.remoteEnd() }) {
-                    Text("断开")
+                    modifier = Modifier.weight(1f),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box {
+                        OutlinedButton(onClick = { qualityMenu = true }) {
+                            Text(quality)
+                        }
+                        DropdownMenu(
+                            expanded = qualityMenu,
+                            onDismissRequest = { qualityMenu = false },
+                        ) {
+                            listOf(
+                                "流畅 640×360" to (640 to 360),
+                                "均衡 1280×720" to (1280 to 720),
+                                "高清 1920×1080" to (1920 to 1080),
+                            ).forEach { (label, size) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = {
+                                        quality = label
+                                        qualityMenu = false
+                                        repository.remoteMediaConfigure(
+                                            fps, size.first, size.second,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Box {
+                        OutlinedButton(onClick = { fpsMenu = true }) {
+                            Text("${fps}fps")
+                        }
+                        DropdownMenu(
+                            expanded = fpsMenu,
+                            onDismissRequest = { fpsMenu = false },
+                        ) {
+                            listOf(10, 15, 30).forEach { value ->
+                                DropdownMenuItem(
+                                    text = { Text("${value}fps") },
+                                    onClick = {
+                                        fps = value
+                                        fpsMenu = false
+                                        val size = when {
+                                            quality.startsWith("流畅") -> 640 to 360
+                                            quality.startsWith("高清") ->
+                                                1920 to 1080
+                                            else -> 1280 to 720
+                                        }
+                                        repository.remoteMediaConfigure(
+                                            value, size.first, size.second,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        enabled = remote.permClipboard,
+                        onClick = {
+                            val text = clipboard.getText()?.text ?: ""
+                            if (text.isEmpty()) {
+                                onNotice("本机剪贴板没有文本,未同步")
+                            } else {
+                                repository.remoteSendInput(
+                                    peerId,
+                                    JSONObject()
+                                        .put("kind", "clipboard")
+                                        .put("text", text)
+                                        .put(
+                                            "dataBase64",
+                                            android.util.Base64.encodeToString(
+                                                text.toByteArray(Charsets.UTF_8),
+                                                android.util.Base64.NO_WRAP,
+                                            ),
+                                        ),
+                                )
+                                onNotice("剪贴板已发送到对方")
+                            }
+                        },
+                    ) { Text("剪贴板") }
+                    OutlinedButton(
+                        enabled = remote.permFile,
+                        onClick = { filePicker.launch(arrayOf("*/*")) },
+                    ) { Text("文件") }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = { repository.remoteEnd() }) {
+                        Text("断开")
+                    }
                 }
             }
-        } else if (remote?.state == "active" && !isController) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+            // ---- 被控:状态 + 权限 + 共享/断开 ----
+            remote?.state == "active" && !isController -> {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "$peerName 正在查看你的屏幕",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            "已授予权限:查看" +
+                                (if (remote.permInput) " · 操作" else " · 仅查看") +
+                                (if (remote.permClipboard) " · 剪贴板" else "") +
+                                (if (remote.permFile) " · 文件" else ""),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            when {
+                                ScreenCaptureService.isCapturing ->
+                                    "屏幕共享中:${ScreenCaptureService.captureWidth}×" +
+                                        "${ScreenCaptureService.captureHeight} · " +
+                                        "已发送 ${dev.littlelaw.android.remote.RemoteSessionController.sentFrames} 帧"
+                                ScreenCaptureService.lastError != null ->
+                                    ScreenCaptureService.lastError!!
+                                else -> "尚未开始共享:点下方按钮经系统授权后," +
+                                    "对方才能看到你的屏幕"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (ScreenCaptureService.isCapturing) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        if (!remote.permInput) {
+                            Text(
+                                "对方只能查看,不能操作你的设备",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (!ScreenCaptureService.isCapturing) {
+                                Button(onClick = {
+                                    val manager = context.getSystemService(
+                                        MediaProjectionManager::class.java,
+                                    )
+                                    if (manager == null) {
+                                        onNotice(
+                                            "系统不支持截屏" +
+                                                "(MediaProjectionManager 不可用)",
+                                        )
+                                    } else {
+                                        captureLauncher.launch(
+                                            manager.createScreenCaptureIntent(),
+                                        )
+                                    }
+                                }) { Text("开始共享屏幕") }
+                            }
+                            Button(onClick = { repository.remoteEnd() }) {
+                                Text("一键断开")
+                            }
+                        }
+                    }
+                }
+            }
+            // ---- 待授权/申请中 ----
+            remote?.state == "requesting" || remote?.state == "incoming" -> {
+                if (remote.state == "incoming") {
                     Text(
-                        "$peerName 正在查看你的屏幕",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        "已授予:查看" +
-                            (if (remote.permInput) " · 操作" else "") +
-                            (if (remote.permClipboard) " · 剪贴板" else "") +
-                            (if (remote.permFile) " · 文件" else ""),
+                        "接受后将进入被控界面,你还需点「开始共享屏幕」" +
+                            "经系统授权对方才能看到画面。权限勾选在协助页/" +
+                            "邀请弹窗中调整。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (remote.state == "incoming" && peerId.isNotEmpty()) {
+                        Button(onClick = {
+                            repository.remoteRespond(peerId, accept = true)
+                        }) { Text("接受") }
                         OutlinedButton(onClick = {
-                            val manager = context.getSystemService(
-                                MediaProjectionManager::class.java,
-                            )
-                            if (manager == null) {
-                                onNotice(
-                                    "系统不支持截屏" +
-                                        "(MediaProjectionManager 不可用)",
-                                )
-                            } else {
-                                captureLauncher.launch(
-                                    manager.createScreenCaptureIntent(),
-                                )
-                            }
-                        }) { Text("开始共享屏幕") }
-                        Button(onClick = { repository.remoteEnd() }) {
-                            Text("一键断开")
+                            repository.remoteRespond(peerId, accept = false)
+                        }) { Text("拒绝") }
+                    } else {
+                        OutlinedButton(onClick = { repository.remoteEnd() }) {
+                            Text("取消申请")
                         }
                     }
                 }
             }
-        } else if (remote?.state == "requesting" ||
-            remote?.state == "incoming"
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (remote.state == "incoming" && peerId.isNotEmpty()) {
-                    Button(onClick = {
-                        repository.remoteRespond(
-                            peerId, accept = true,
-                            input = permInput,
-                            clipboard = permClipboard,
-                            file = permFile,
-                        )
-                    }) { Text("接受") }
-                    OutlinedButton(onClick = {
-                        repository.remoteRespond(peerId, accept = false)
-                    }) { Text("拒绝") }
-                } else {
-                    OutlinedButton(onClick = { repository.remoteEnd() }) {
-                        Text("取消申请")
-                    }
-                }
+            else -> {
+                OutlinedButton(onClick = onClose) { Text("关闭") }
             }
         }
-
-        Text(
-            "权限开关",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            if (remote?.state == "active") {
-                "会话授权上限以对方/你接受时勾选为准;此处开关为本机侧" +
-                    "即时门控,关闭后对应操作不再发出。"
-            } else {
-                "下次申请/接受协助时随 permissions 发出。"
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        PermSwitchRow("操作", "鼠标/键盘/触控", permInput) {
-            permInput = it
-            repository.permInput = it
-        }
-        PermSwitchRow("剪贴板", "协助期间同步文本", permClipboard) {
-            permClipboard = it
-            repository.permClipboard = it
-        }
-        PermSwitchRow("文件", "向对方发送文件", permFile) {
-            permFile = it
-            repository.permFile = it
-        }
-    }
-}
-
-@Composable
-private fun PermSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -691,6 +698,7 @@ private fun RemoteCanvas(
     fps: Int,
     inputEnabled: Boolean,
     inputDeniedReason: String,
+    modifier: Modifier = Modifier,
 ) {
     var bitmap by remember(peerId) {
         mutableStateOf<android.graphics.Bitmap?>(null)
@@ -712,9 +720,14 @@ private fun RemoteCanvas(
                         val bytes = android.util.Base64.decode(
                             frame.dataBase64, android.util.Base64.DEFAULT,
                         )
-                        bitmap = decodeRemoteFrame(
-                            bytes, frame.format, frame.width, frame.height,
-                        )
+                        // JPEG 解码放后台,主线程只上屏。
+                        bitmap = kotlinx.coroutines.withContext(
+                            kotlinx.coroutines.Dispatchers.Default,
+                        ) {
+                            decodeRemoteFrame(
+                                bytes, frame.format, frame.width, frame.height,
+                            )
+                        }
                         frameInfo =
                             "${frame.width}×${frame.height} · ${frame.format}"
                         frameError = if (bitmap == null) {
@@ -759,9 +772,12 @@ private fun RemoteCanvas(
         )
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         Box(
-            modifier = Modifier.fillMaxWidth().height(320.dp)
+            modifier = Modifier.fillMaxWidth().weight(1f)
                 .background(Color.Black, RoundedCornerShape(12.dp))
                 .onSizeChanged { boxSize = it }
                 .pointerInput(peerId, inputEnabled, bitmap) {

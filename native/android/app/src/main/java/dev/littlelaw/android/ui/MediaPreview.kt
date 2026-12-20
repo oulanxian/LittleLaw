@@ -9,7 +9,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +46,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -91,8 +92,34 @@ private fun localFile(message: ChatMessage): File? =
 private fun plainFile(message: ChatMessage): File? =
     if (message.isVaultEncrypted()) null else localFile(message)
 
-/** 采样解码图片(缩略图/预览共用,避免大图 OOM)。 */
+/**
+ * 解码缓存:高清图左右滑动来回切不再重复解码卡顿。
+ * 上限取可用内存 1/8,按 Bitmap 字节数计费 LRU 淘汰。
+ */
+private object BitmapCache {
+    private val cache = object : android.util.LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 8).toInt().coerceAtLeast(8 * 1024 * 1024),
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            value.byteCount.coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bitmap: Bitmap) { cache.put(key, bitmap) }
+}
+
+private fun cacheKey(file: File, maxDim: Int): String =
+    "${file.absolutePath}|${file.lastModified()}|${file.length()}|$maxDim"
+
+/**
+ * 降采样解码到显示尺寸:inSampleSize 先砍到 2 倍以内,
+ * 再精确缩放到 maxDim,高清原图不全尺寸进内存/上屏。
+ * 结果进 [BitmapCache];须在后台线程调用。
+ */
 private fun decodeSampled(path: String, maxDim: Int): Bitmap? {
+    val file = File(path)
+    val key = cacheKey(file, maxDim)
+    BitmapCache.get(key)?.let { return it }
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -102,13 +129,33 @@ private fun decodeSampled(path: String, maxDim: Int): Bitmap? {
     ) {
         sample *= 2
     }
-    return BitmapFactory.decodeFile(
+    val decoded = BitmapFactory.decodeFile(
         path,
-        BitmapFactory.Options().apply { inSampleSize = sample },
-    )
+        BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        },
+    ) ?: return null
+    val longest = maxOf(decoded.width, decoded.height)
+    val result = if (longest > maxDim) {
+        val ratio = maxDim.toFloat() / longest
+        Bitmap.createScaledBitmap(
+            decoded,
+            (decoded.width * ratio).toInt().coerceAtLeast(1),
+            (decoded.height * ratio).toInt().coerceAtLeast(1),
+            true,
+        ).also { if (it !== decoded) decoded.recycle() }
+    } else {
+        decoded
+    }
+    BitmapCache.put(key, result)
+    return result
 }
 
-private fun videoFrame(path: String): Bitmap? = runCatching {
+private fun videoFrame(path: String): Bitmap? {
+    val key = cacheKey(File(path), 480) + "|video"
+    BitmapCache.get(key)?.let { return it }
+    val frame = runCatching {
     val retriever = MediaMetadataRetriever()
     try {
         retriever.setDataSource(path)
@@ -117,6 +164,24 @@ private fun videoFrame(path: String): Bitmap? = runCatching {
         retriever.release()
     }
 }.getOrNull()
+    if (frame != null) {
+        val longest = maxOf(frame.width, frame.height)
+        val scaled = if (longest > 480) {
+            val ratio = 480f / longest
+            Bitmap.createScaledBitmap(
+                frame,
+                (frame.width * ratio).toInt().coerceAtLeast(1),
+                (frame.height * ratio).toInt().coerceAtLeast(1),
+                true,
+            ).also { if (it !== frame) frame.recycle() }
+        } else {
+            frame
+        }
+        BitmapCache.put(key, scaled)
+        return scaled
+    }
+    return null
+}
 
 /** 聊天/文件列表里的媒体缩略图;未下载时显示占位文案。 */
 @Composable
@@ -205,6 +270,9 @@ internal fun MediaPreviewDialog(
         initialPage = initialIndex.coerceIn(0, media.size - 1),
     ) { media.size }
     var showInfo by remember { mutableStateOf(false) }
+    // 当前页缩放>1 时禁用 Pager 滑动(拖动平移图片),
+    // 缩放=1 时左右滑动切换媒体,不被图片手势吞掉。
+    var currentScale by remember { mutableStateOf(1f) }
     val current = media[pagerState.currentPage.coerceIn(0, media.size - 1)]
 
     Dialog(
@@ -217,6 +285,8 @@ internal fun MediaPreviewDialog(
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
+                beyondViewportPageCount = 1,
+                userScrollEnabled = currentScale <= 1.01f,
             ) { page ->
                 MediaPage(
                     message = media[page],
@@ -224,6 +294,11 @@ internal fun MediaPreviewDialog(
                     ready = ready,
                     repository = repository,
                     onNotice = onNotice,
+                    onScaleChange = { scale ->
+                        if (page == pagerState.currentPage) {
+                            currentScale = scale
+                        }
+                    },
                 )
             }
             // 顶栏:左关闭,右感叹号(信息参数)+ 计数。
@@ -280,6 +355,7 @@ private fun MediaPage(
     ready: EngineState.Ready?,
     repository: EngineRepository,
     onNotice: (String) -> Unit,
+    onScaleChange: (Float) -> Unit = {},
 ) {
     val file = plainFile(message)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -347,20 +423,33 @@ private fun MediaPage(
                 }
             }
             message.isVideoMedia() -> VideoPage(file, active)
-            else -> ImagePage(file)
+            else -> ImagePage(file, onScaleChange)
         }
     }
 }
 
 @Composable
-private fun ImagePage(file: File) {
-    val bitmap by produceState<Bitmap?>(null, file.absolutePath) {
-        value = withContext(Dispatchers.IO) {
-            decodeSampled(file.absolutePath, 2048)
+private fun ImagePage(file: File, onScaleChange: (Float) -> Unit = {}) {
+    // 解码到屏幕显示尺寸(封顶 2048),后台线程 + LruCache,
+    // 高清图滑动切换不全尺寸解码、不重复解码。
+    val configuration = LocalConfiguration.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val maxDim = with(density) {
+        maxOf(configuration.screenWidthDp.dp, configuration.screenHeightDp.dp)
+            .roundToPx()
+    }.coerceIn(720, 2048)
+    val bitmap by produceState<Bitmap?>(
+        BitmapCache.get(cacheKey(file, maxDim)), file.absolutePath, maxDim,
+    ) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                decodeSampled(file.absolutePath, maxDim)
+            }
         }
     }
     var scale by remember(file.absolutePath) { mutableStateOf(1f) }
     var offset by remember(file.absolutePath) { mutableStateOf(Offset.Zero) }
+    LaunchedEffect(scale) { onScaleChange(scale) }
     val current = bitmap
     if (current == null) {
         Text("图片加载中…", color = Color.White)
@@ -372,12 +461,36 @@ private fun ImagePage(file: File) {
         contentScale = ContentScale.Fit,
         modifier = Modifier.fillMaxSize()
             .pointerInput(file.absolutePath) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    scale = (scale * zoom).coerceIn(1f, 6f)
-                    offset = if (scale <= 1f) {
-                        Offset.Zero
-                    } else {
-                        offset + pan
+                // 手势分工:单指且未放大时不消费事件,交给
+                // HorizontalPager 左右滑动切图;双指缩放、
+                // 放大后单指平移才消费。
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        when {
+                            pressed.size >= 2 -> {
+                                val (a, b) = pressed[0] to pressed[1]
+                                val prevDistance = (a.previousPosition -
+                                    b.previousPosition).getDistance()
+                                val distance = (a.position - b.position)
+                                    .getDistance()
+                                if (prevDistance > 0f && distance > 0f) {
+                                    val zoom = distance / prevDistance
+                                    scale = (scale * zoom).coerceIn(1f, 6f)
+                                    if (scale <= 1f) offset = Offset.Zero
+                                }
+                                val pan = (a.positionChange() +
+                                    b.positionChange()) / 2f
+                                if (scale > 1f) offset += pan
+                                pressed.forEach { it.consume() }
+                            }
+                            pressed.size == 1 && scale > 1f -> {
+                                offset += pressed[0].positionChange()
+                                pressed[0].consume()
+                            }
+                            else -> Unit // 交给 Pager 滑动切换
+                        }
                     }
                 }
             }

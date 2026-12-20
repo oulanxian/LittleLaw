@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * 流程:信令层(内核 remote 状态机,待接)收到申请 ->
  * [onRemoteRequest] 卡已配对 -> UI 弹窗显示申请方与安全码 ->
  * 用户批准 [approve] -> 请求 MediaProjection 系统授权 ->
- * 授权结果交给 ScreenCaptureService -> 帧走 WebRTC(待接),
+ * 授权结果交给 ScreenCaptureService -> 帧 JPEG 编码经 remote.sendMediaFrame 上行,
  * 对端键鼠事件经 [injectTap] 等接口过门控后注入。
  * 任一环节失败/用户断开 -> [disconnect] 全量收尾。
  */
@@ -22,17 +22,45 @@ object RemoteSessionController {
     private val _state = MutableStateFlow<RemoteGate.State>(RemoteGate.State.Idle)
     val state: StateFlow<RemoteGate.State> = _state.asStateFlow()
 
-    /** 截屏帧消费者(WebRTC 视频轨接入点);骨架阶段为空,帧直接丢弃计数。 */
+    /**
+     * 截屏 JPEG 帧出口(EngineRepository 注册):返回 null=内核
+     * 已接受,否则丢弃原因。未注册时帧丢弃计数,不假装已发送。
+     */
     @Volatile
-    var frameSink: ((width: Int, height: Int, timestampNs: Long) -> Unit)? = null
+    var frameSink: ((jpeg: ByteArray, width: Int, height: Int,
+        sequence: Long) -> String?)? = null
+
+    /** 通知栏一键断开回调(EngineRepository 注册 -> remote.end)。 */
+    @Volatile
+    var onDisconnectRequest: (() -> Unit)? = null
 
     @Volatile
     var droppedFrames: Long = 0
         private set
 
-    fun onFrame(width: Int, height: Int, timestampNs: Long) {
+    @Volatile
+    var sentFrames: Long = 0
+        private set
+
+    @Volatile
+    var lastFrameError: String? = null
+        private set
+
+    fun onFrame(jpeg: ByteArray, width: Int, height: Int, sequence: Long) {
         val sink = frameSink
-        if (sink == null) droppedFrames++ else sink(width, height, timestampNs)
+        if (sink == null) {
+            droppedFrames++
+            lastFrameError = "帧出口未注册(引擎未启动)"
+            return
+        }
+        val error = sink(jpeg, width, height, sequence)
+        if (error == null) {
+            sentFrames++
+            lastFrameError = null
+        } else {
+            droppedFrames++
+            lastFrameError = error
+        }
     }
 
     fun onRemoteRequest(

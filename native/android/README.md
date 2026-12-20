@@ -29,8 +29,10 @@ JNI 桥已用 NDK clang 编译通过,资源已用 aapt2 编译/链接通过;
   全页真数据:扫码配对(Camera2 取帧 + ZXing core 解码,约 0.5MB
   纯 Java,不用 CameraX/embedded;LLQ3 分片重组、我的二维码轮播、
   粘贴/图片导入/手动 IP 兜底)、群创建/管理、消息搜索/编辑/删除/
-  反应/重发、文件打开/接收/取消、通话(call.*)、远控画面
-  (remote.frameLatest 拉帧,raw BGRA 直显)、公网临时协助
+  反应/重发、文件打开/接收/取消、通话(call.* 信令 +
+  AudioRecord PCM16/Camera2 前摄 JPEG 真媒体)、远控画面
+  (被控 MediaProjection 截屏 JPEG 上行,主控 frameLatest
+  拉 jpeg 显示)、公网临时协助
   (remote.public*)、备份恢复(LLBK,与 Flutter/Qt 同格式)、
   通知偏好持久化 + 后台事件通知。本地 API 内核尚无入口,
   设置页如实说明不可用,不放假开关;无人值守密码未接,
@@ -101,9 +103,11 @@ gradle wrapper --gradle-version 8.9   # 生成 gradlew 等,生成后入库
       均未真机验证;厂商 ROM 杀服务、银行类 App 屏蔽、Android 14+
       授权单次使用与前台服务类型、Android 15 dataSync 6 小时上限
       的实际表现都未测。
-- [ ] 远控信令已接内核 remote 状态机,画面经
-      remote.frameLatest 拉帧显示;本机截屏帧上行(WebRTC
-      硬编直推)未接,截屏帧只计数丢弃。
+- [ ] 远控信令已接内核 remote 状态机;被控截屏降采样
+      JPEG 经 remote.sendMediaFrame 上行(内核自动投递),
+      主控 frameLatest 拉 jpeg 显示;通话音频 PCM16 16k +
+      前摄 JPEG 经 call.sendMediaFrame,对端 callMediaFrame
+      播放/显示。均未真机验证帧率与回声表现。
 - [ ] 无人值守独立密码的设置与校验未接(门控只收校验结论)。
 - [ ] `RemoteGateTest` 未运行(无 JDK)。
 

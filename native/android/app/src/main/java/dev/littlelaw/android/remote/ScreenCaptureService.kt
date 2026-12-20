@@ -5,6 +5,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -12,33 +13,46 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import dev.littlelaw.android.LittleLawApp
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * MediaProjection 截屏服务骨架。
+ * MediaProjection 截屏服务:真实采集 -> 降采样 -> JPEG ->
+ * RemoteSessionController.frameSink(EngineRepository 注册,
+ * remote.sendMediaFrame codec=jpeg,内核自动投递给主控)。
  *
  * 合规顺序(Android 14+ 硬要求):
- * 1. 每次会话都经系统授权弹窗(MediaProjectionManager.createScreenCaptureIntent),
- *    授权结果(resultCode+data)只用一次,不可缓存复用;
+ * 1. 每次会话都经系统授权弹窗,授权结果只用一次不可缓存;
  * 2. 先以 mediaProjection 类型 startForeground,再 getMediaProjection;
  * 3. createVirtualDisplay 前先 registerCallback。
  *
- * 帧管线:ImageReader 收帧 -> RemoteSessionController.onFrame
- * (WebRTC 硬编直推接入点,骨架阶段只计数丢弃,不落盘、不进内核)。
- * 常驻通知带一键断开;projection 被系统收回时自动收尾清门控。
+ * 编码参数取 EngineRepository.capture*(主控工具栏画质/帧率):
+ * 长边封顶、帧率封顶 15fps(JPEG 软编,更高只会发热卡顿),
+ * 采集/编码/发送全在独立 HandlerThread,不堵主线程。
+ * 常驻通知带一键断开;projection 被系统收回时自动收尾。
  */
 class ScreenCaptureService : Service() {
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var captureThread: HandlerThread? = null
+    private val sequence = AtomicLong(0)
+    @Volatile private var lastFrameAtMs = 0L
+    @Volatile private var sending = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             // 系统收回授权(用户在系统 UI 停止/锁屏策略等):全量收尾。
             RemoteSessionController.disconnect(this@ScreenCaptureService, "系统收回截屏授权")
+            RemoteSessionController.onDisconnectRequest?.invoke()
             stopSelf()
         }
     }
@@ -49,6 +63,7 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 RemoteSessionController.disconnect(this, "通知栏一键断开")
+                RemoteSessionController.onDisconnectRequest?.invoke()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -62,7 +77,6 @@ class ScreenCaptureService : Service() {
                 }
                 val peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: "已配对设备"
                 if (resultCode != Activity.RESULT_OK || data == null) {
-                    // 未拿到系统授权绝不截屏;把失败原因留给 UI 展示。
                     lastError = "截屏授权未通过(resultCode=$resultCode),已取消远控画面"
                     RemoteSessionController.disconnect(this, "截屏授权未通过")
                     stopSelf()
@@ -75,7 +89,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startCapture(resultCode: Int, data: Intent, peerName: String) {
-        // 1) 先前台服务(常驻指示+断开入口),类型 mediaProjection。
+        stopCapturePipeline()
         val notification = RemoteNotifications.screenCapture(this, peerName)
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
@@ -85,8 +99,6 @@ class ScreenCaptureService : Service() {
         } else {
             startForeground(RemoteNotifications.ID_SCREEN_CAPTURE, notification)
         }
-
-        // 2) 再取 projection 并注册回调。
         val manager = getSystemService(MediaProjectionManager::class.java)
         val proj = manager?.getMediaProjection(resultCode, data)
         if (proj == null) {
@@ -98,33 +110,91 @@ class ScreenCaptureService : Service() {
         projection = proj
         proj.registerCallback(projectionCallback, null)
 
-        // 3) VirtualDisplay -> ImageReader。分辨率取真实屏幕,
-        //    正式版按对端能力降采样并走硬编,这里只验证通路。
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         (getSystemService(WindowManager::class.java))?.defaultDisplay?.getRealMetrics(metrics)
-        val width = metrics.widthPixels.coerceAtLeast(1)
-        val height = metrics.heightPixels.coerceAtLeast(1)
+        val repository = (application as? LittleLawApp)?.repository
+        val maxW = repository?.captureMaxWidth ?: 1280
+        val maxH = repository?.captureMaxHeight ?: 720
+        // 按屏幕真实比例降采样到画质上限内(不拉伸)。
+        val scale = minOf(
+            1f,
+            maxW.toFloat() / metrics.widthPixels.coerceAtLeast(1),
+            maxH.toFloat() / metrics.heightPixels.coerceAtLeast(1),
+        ).coerceAtLeast(0.1f)
+        // JPEG 编码要求偶数尺寸更稳妥。
+        val width = ((metrics.widthPixels * scale).toInt() / 2 * 2).coerceAtLeast(2)
+        val height = ((metrics.heightPixels * scale).toInt() / 2 * 2).coerceAtLeast(2)
+        captureWidth = width
+        captureHeight = height
+
+        val thread = HandlerThread("littlelaw-capture").apply { start() }
+        captureThread = thread
+        val handler = Handler(thread.looper)
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         reader.setOnImageAvailableListener({ r ->
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
-                RemoteSessionController.onFrame(image.width, image.height, image.timestamp)
+                val fps = (repository?.captureFps ?: 15).coerceIn(1, 15)
+                val now = System.currentTimeMillis()
+                if (sending || now - lastFrameAtMs < 1000 / fps) return@setOnImageAvailableListener
+                lastFrameAtMs = now
+                sending = true
+                try {
+                    val jpeg = imageToJpeg(image.planes[0].buffer, width, height,
+                        image.planes[0].rowStride, image.planes[0].pixelStride)
+                    if (jpeg != null) {
+                        RemoteSessionController.onFrame(
+                            jpeg, width, height, sequence.incrementAndGet(),
+                        )
+                        lastError = RemoteSessionController.lastFrameError
+                            ?.let { "画面帧未送达:$it" }
+                    }
+                } finally {
+                    sending = false
+                }
+            } catch (e: Exception) {
+                lastError = "截屏编码失败:${e.message}"
             } finally {
                 image.close()
             }
-        }, null)
+        }, handler)
         virtualDisplay = proj.createVirtualDisplay(
             "LittleLawRemote",
             width, height, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface, null, null,
+            reader.surface, null, handler,
         )
+        isCapturing = true
         lastError = null
     }
 
-    override fun onDestroy() {
+    /** RGBA 平面(带 rowStride 填充)-> Bitmap -> JPEG 70。 */
+    private fun imageToJpeg(
+        buffer: ByteBuffer, width: Int, height: Int,
+        rowStride: Int, pixelStride: Int,
+    ): ByteArray? {
+        val bitmap: Bitmap = if (pixelStride == 4 && rowStride == width * 4) {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                copyPixelsFromBuffer(buffer)
+            }
+        } else {
+            // 行尾有填充:按 padded 宽度建图再裁剪。
+            val paddedWidth = rowStride / pixelStride.coerceAtLeast(1)
+            val padded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            padded.copyPixelsFromBuffer(buffer)
+            val cropped = Bitmap.createBitmap(padded, 0, 0, width, height)
+            if (cropped !== padded) padded.recycle()
+            cropped
+        }
+        val out = ByteArrayOutputStream()
+        val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
+        bitmap.recycle()
+        return if (ok) out.toByteArray() else null
+    }
+
+    private fun stopCapturePipeline() {
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
@@ -132,6 +202,13 @@ class ScreenCaptureService : Service() {
         projection?.unregisterCallback(projectionCallback)
         projection?.stop()
         projection = null
+        captureThread?.quitSafely()
+        captureThread = null
+        isCapturing = false
+    }
+
+    override fun onDestroy() {
+        stopCapturePipeline()
         super.onDestroy()
     }
 
@@ -147,10 +224,13 @@ class ScreenCaptureService : Service() {
         var lastError: String? = null
             private set
 
-        /**
-         * 系统授权弹窗通过后调用:把一次性授权交给截屏服务。
-         * 调用前必须已过 RemoteGate 批准(或本机自检时用户主动发起)。
-         */
+        @Volatile var isCapturing: Boolean = false
+            private set
+        @Volatile var captureWidth: Int = 0
+            private set
+        @Volatile var captureHeight: Int = 0
+            private set
+
         fun start(context: Context, resultCode: Int, data: Intent, peerName: String) {
             val intent = Intent(context, ScreenCaptureService::class.java)
                 .setAction(ACTION_START)

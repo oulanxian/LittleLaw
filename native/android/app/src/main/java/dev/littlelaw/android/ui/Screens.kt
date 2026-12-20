@@ -2,7 +2,6 @@ package dev.littlelaw.android.ui
 
 import android.app.Activity
 import android.content.Intent
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -1717,27 +1716,6 @@ fun AssistScreen(
     onNotice: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
-    val gateState by RemoteSessionController.state.collectAsState()
-    var notice by remember { mutableStateOf<String?>(null) }
-    var permInput by remember { mutableStateOf(repository.permInput) }
-    var permClipboard by remember { mutableStateOf(repository.permClipboard) }
-    var permFile by remember { mutableStateOf(repository.permFile) }
-
-    val captureLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        val data = result.data
-        if (result.resultCode == Activity.RESULT_OK && data != null) {
-            val peerName = (gateState as? dev.littlelaw.android.remote.RemoteGate.State.Active)
-                ?.peer?.deviceName ?: "本机自检"
-            ScreenCaptureService.start(context, result.resultCode, data, peerName)
-            notice = "截屏已启动,常驻通知中可一键断开"
-        } else {
-            notice = "你取消了截屏授权,远控画面未启动"
-            RemoteSessionController.disconnect(context, "用户取消截屏授权")
-        }
-    }
-
     PageColumn {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("‹ 返回", modifier = Modifier.clickable(onClick = onBack)
@@ -1874,40 +1852,24 @@ fun AssistScreen(
                     "${remote.queuedSignals} 条(中转连上后自动发出)",
                 )
             }
-            if (remote.state == "incoming" && remote.peerId.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(onClick = {
-                        repository.remoteRespond(
-                            remote.peerId, accept = true,
-                            input = permInput,
-                            clipboard = permClipboard,
-                            file = permFile,
-                        )
-                    }) { Text("接受") }
-                    OutlinedButton(onClick = {
-                        repository.remoteRespond(remote.peerId, accept = false)
-                    }) { Text("拒绝") }
-                }
-            }
-            if (remote.state != "idle") {
-                OutlinedButton(onClick = { repository.remoteEnd() }) {
-                    Text(if (remote.state == "requesting") "取消申请" else "断开")
-                }
-            }
-            if (remote.state == "active" && remote.peerId.isNotEmpty()) {
+            // 接受/拒绝/断开只在邀请弹窗与独立远控/被控界面,
+            // 协助页只留状态与进入入口,不重复操作区。
+            if (remote.state != "idle" && remote.peerId.isNotEmpty()) {
                 Button(onClick = onOpenRemote) {
                     Text(
-                        if (remote.role == "controller") {
-                            "进入远控界面(画面/操作/工具栏)"
-                        } else {
-                            "进入被控界面(共享状态/断开)"
+                        when {
+                            remote.state == "incoming" -> "查看协助邀请"
+                            remote.state == "requesting" -> "查看申请状态"
+                            remote.role == "controller" ->
+                                "进入远控界面(画面/操作/工具栏)"
+                            else -> "进入被控界面(共享状态/权限/断开)"
                         },
                     )
                 }
             } else {
                 Text(
-                    "信令经中转加密通道真路由;会话建立后画面帧经 " +
-                        "remote.frameLatest 拉取显示,不显示假画面。",
+                    "会话建立后自动打开独立界面:主控看画面操作," +
+                        "被控看共享状态与权限;不显示假画面。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1918,69 +1880,6 @@ fun AssistScreen(
         // 未配对也能临时协助,默认关、每次需本机确认)。
         SectionTitle("临时协助(未配对)")
         PublicAssistSection(state = state, repository = repository)
-
-        // 本机被控门控(壳侧第二道门 + 截屏/无障碍)。
-        when (val s = gateState) {
-            is dev.littlelaw.android.remote.RemoteGate.State.Pending -> {
-                SectionTitle("待批准申请(本机门控)")
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("${s.peer.deviceName} 请求控制本机",
-                            style = MaterialTheme.typography.titleMedium)
-                        Text("安全码 ${s.peer.fingerprint.take(8)} · 请与对方口头核对后再批准",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = {
-                                when (val r = RemoteSessionController.approve()) {
-                                    is dev.littlelaw.android.remote.RemoteGate.Result.Rejected ->
-                                        notice = r.detail
-                                    dev.littlelaw.android.remote.RemoteGate.Result.Ok -> {
-                                        val manager = context.getSystemService(
-                                            MediaProjectionManager::class.java,
-                                        )
-                                        if (manager == null) {
-                                            notice = "系统不支持截屏(MediaProjectionManager 不可用)"
-                                        } else {
-                                            captureLauncher.launch(
-                                                manager.createScreenCaptureIntent(),
-                                            )
-                                        }
-                                    }
-                                }
-                            }) { Text("批准并共享屏幕") }
-                            OutlinedButton(onClick = {
-                                RemoteSessionController.deny()
-                                notice = "已拒绝该申请"
-                            }) { Text("拒绝") }
-                        }
-                    }
-                }
-            }
-            is dev.littlelaw.android.remote.RemoteGate.State.Active -> {
-                SectionTitle("进行中(本机门控)")
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("${s.peer.deviceName} 正在查看并操作本机",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onErrorContainer)
-                        Button(onClick = {
-                            RemoteSessionController.disconnect(context)
-                            repository.remoteEnd()
-                            notice = "已断开远程协助"
-                        }) { Text("一键断开") }
-                    }
-                }
-            }
-            dev.littlelaw.android.remote.RemoteGate.State.Idle -> Unit
-        }
 
         notice?.let {
             Text(it, style = MaterialTheme.typography.bodySmall,
@@ -2001,11 +1900,10 @@ fun AssistScreen(
         ) {
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
-        ListRow("屏幕共享", "每次会话经系统弹窗授权,不缓存授权") {
-            val manager = context.getSystemService(MediaProjectionManager::class.java)
-            if (manager == null) notice = "系统不支持截屏(MediaProjectionManager 不可用)"
-            else captureLauncher.launch(manager.createScreenCaptureIntent())
-        }
+        ListRow(
+            "屏幕共享",
+            "被控会话建立后在被控界面开启,每次经系统弹窗授权,不缓存授权",
+        )
 
         SectionTitle("无人值守")
         Row(

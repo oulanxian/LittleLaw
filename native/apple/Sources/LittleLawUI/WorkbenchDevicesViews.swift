@@ -205,16 +205,8 @@ struct WorkbenchView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button {
-                showingScan = true
-            } label: {
-                Image(systemName: "qrcode.viewfinder")
-                    .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("扫一扫")
+            // 扫码入口只保留快捷动作一排里的「扫码配对」
+            // 一个（此前个人卡图标与快捷行重复）。
         }
         .padding(12)
         .background(state.skin.personalCard, in: RoundedRectangle(cornerRadius: 16))
@@ -658,15 +650,14 @@ struct DeviceDetailView: View {
         List {
             Section {
                 if let conversation {
+                    // 发消息与传文件同进会话（附件在输入栏），
+                    // 只留一个入口，不放两个同目的地按钮。
                     NavigationLink {
                         ChatView(item: conversation)
                     } label: {
-                        IconLabel(title: "发消息", systemImage: "bubble.left")
-                    }
-                    NavigationLink {
-                        ChatView(item: conversation)
-                    } label: {
-                        IconLabel(title: "传文件", systemImage: "doc.badge.plus")
+                        IconLabel(
+                            title: "发消息 / 传文件",
+                            systemImage: "bubble.left")
                     }
                 }
                 Button {
@@ -689,7 +680,7 @@ struct DeviceDetailView: View {
                 } label: {
                     IconLabel(title: "视频通话", systemImage: "video")
                 }
-                Text("通话需对方在线；媒体管线联调中，接通状态以通话界面为准")
+                Text("通话需对方在线；接通后麦克风/摄像头媒体实时传输，状态以通话界面为准")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

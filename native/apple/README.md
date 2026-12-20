@@ -80,7 +80,8 @@ native/apple/
 - **iOS 看屏指导上限**：iOS 系统禁止注入触控/按键，被控只能
   ReplayKit 共享画面 + 主控方标注/语音指导，操作由机主本人完成。
   UI 文案已如实标注；macOS 被控键鼠注入已接 CGEvent
-  （需辅助功能权限），截屏帧源待内核帧管线。
+  （需辅助功能权限），截屏帧源已接（mac 定时截屏/
+  iOS 应用内 ReplayKit，JPEG 经 remote.sendMediaFrame 上行）。
 
 ## 构建（Mac 上）
 
@@ -138,8 +139,8 @@ cd native/apple
 | 群聊建群/成员/改名/退群/解散 | 已接 engine.*Group。未编译验证 | 真机建群与现版互通 |
 | 发文件/接收/进度/打开分享 | 已接 transfer + ShareLink。未真机验证 | 真机互传大文件看进度 |
 | 剪贴板同步 | 已接发送+接收落本机剪贴板+本地历史。未真机验证 | 双机互同步 |
-| 语音/视频通话 | UI 完整（来电/呼叫/静音/扬声器/摄像头/计时），信令按约定 call.request/respond/end/state 接；内核未上线时发起如实失败 | 待内核 call facade + WebRTC 媒体 |
-| 协助远控 | 信令/授权/断开/输入/标注已接真 facade；公网远控（ID+验证码）全接；画面帧按约定 remote.frameLatest 轮询，内核未上线时如实标注等待帧 | 待帧管线联调 |
+| 语音/视频通话 | 信令 call.* + 真实媒体：麦克风 PCM16 16k 分片、 前摄 JPEG 帧经 call.sendMediaFrame 上行，callMediaFrame 事件播放/显示；阶段呼叫中/响铃/连接中/已接通计时 | 真机双机联调音质/延迟 |
+| 协助远控 | 信令/授权/输入/标注 + 公网远控全接；被控真实采集 JPEG 上行（remote.sendMediaFrame），主控 frameLatest 后台解码显示；主控/被控界面分离 | 真机联调帧率/权限 |
 | App 图标 | 现版 base64 源解码生成 AppIcon/AppIconMac，package.sh 自动解码 | 打包后看主屏/Dock 图标 |
 | ReplayKit 扩展安装与推流 | 占位计数丢帧，未推流 | 真机建扩展 target 后实测内存与帧率 |
 | 备份/恢复 | 壳侧数据目录导出/导入（停引擎拷贝、恢复留底回滚）已接，未真机验证 | 真机导出后删数据再恢复核对身份 |

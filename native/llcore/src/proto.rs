@@ -75,7 +75,10 @@ fn put_u32(out: &mut Vec<u8>, field: u32, v: u32, force: bool) {
 fn put_bool(out: &mut Vec<u8>, field: u32, v: bool, force: bool) {
     if v || force {
         put_tag(out, field, 0);
-        out.push(1);
+        // 显式存在(force)的 false 必须写 0:曾恒写 1,
+        // ChatDeleted.clear_all=false 被对端解成 true,
+        // 删单条变整会话清空(iOS 删一条 Mac 全清)。
+        out.push(v as u8);
     }
 }
 
@@ -1723,6 +1726,29 @@ mod tests {
         };
         assert_eq!(env.encode(), vec![0x12, 0x00]);
         assert_eq!(Envelope::decode(&[0x12, 0x00]).unwrap(), env);
+    }
+
+    #[test]
+    fn explicit_false_bool_roundtrips_as_false() {
+        // 回归:present 位强制写出的 false 不得变 true
+        // (clear_all/accepted/video 等所有 bool 字段)。
+        let del = ChatDeleted {
+            op_seq: 0,
+            msg_ids: vec!["m1".to_owned()],
+            clear_all: false,
+            conv_peer: String::new(),
+            group_id: String::new(),
+            present: (1 << 2) | (1 << 3) | (1 << 4),
+            unknown: Vec::new(),
+        };
+        let back = ChatDeleted::decode(&del.encode()).unwrap();
+        assert!(!back.clear_all, "clear_all=false 不得上线变 true");
+        assert_eq!(back.msg_ids, vec!["m1".to_owned()]);
+        let clear = ChatDeleted {
+            clear_all: true,
+            ..del.clone()
+        };
+        assert!(ChatDeleted::decode(&clear.encode()).unwrap().clear_all);
     }
 
     #[test]

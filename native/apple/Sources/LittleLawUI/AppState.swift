@@ -73,6 +73,15 @@ public struct RemoteIncoming: Identifiable, Equatable, Sendable {
     public var id: String { peerId }
 }
 
+/// 删除同步通知（messagesDeleted 事件）：聊天页据此
+/// 只移除对应 msgId，不靠全量重拉猜删了哪条。
+public struct DeletedNotice: Identifiable, Equatable, Sendable {
+    public var id = UUID()
+    public var peerId: String
+    public var msgIds: [String]
+    public var clearAll: Bool
+}
+
 /// 一次性提示（配对结果/发送结果/失败原因），RootView 顶部横幅展示。
 public struct NoticeItem: Identifiable, Equatable, Sendable {
     public var id = UUID()
@@ -183,6 +192,8 @@ public final class AppState: ObservableObject {
     /// 协助授权弹窗（remoteRequested 到达时置位）。
     @Published public var remoteAlert: RemoteIncoming?
     @Published public var notice: NoticeItem?
+    /// 最近一次删除同步（聊天页增量移除用）。
+    @Published public private(set) var deletedNotice: DeletedNotice?
     @Published public private(set) var lastError: String?
     /// 当前生效的 transport 配置（启动时从 UserDefaults 读）。
     @Published public private(set) var transportSettings = TransportSettings.load()
@@ -204,11 +215,18 @@ public final class AppState: ObservableObject {
     @Published public private(set) var publicAudit: [String] = []
     /// 公网远控待确认弹窗（publicRequested 事件）。
     @Published public var publicAlert: RemoteIncoming?
-    /// 远控画面最新帧（约定 remote.frameLatest 轮询；
-    /// 内核帧管线未上线时为 nil，界面如实标注等待帧）。
-    @Published public private(set) var remoteFrameData: Data?
+    /// 远控画面最新帧（remote.frameLatest 轮询，后台
+    /// 降采样解码后发布 CGImage；主线程不解整帧）。
+    @Published public private(set) var remoteFrameImage: CGImage?
     @Published public private(set) var remoteFrameAtMs: Int64?
     @Published public private(set) var remoteFrameNote: String?
+    /// 被控采集状态文案（权限/停帧原因如实展示）。
+    @Published public private(set) var screenCaptureNote: String?
+    /// 通话对端视频最新帧 / 本地预览帧（后台解码）。
+    @Published public private(set) var callRemoteVideoImage: CGImage?
+    @Published public private(set) var callLocalVideoImage: CGImage?
+    /// 通话媒体状态文案（权限失败/无帧原因；nil=正常）。
+    @Published public private(set) var callMediaNote: String?
     /// 通话 UI 状态（约定 call.*；内核未上线时发起会
     /// 如实失败，不假装接通）。
     @Published public private(set) var callState: CallStateInfo = .idle
@@ -260,6 +278,14 @@ public final class AppState: ObservableObject {
     private var remoteRequestSince: Date?
     private var publicRequestSince: Date?
     private var sessionPolling = false
+    /// 真实媒体引擎（懒建：首次通话 active / 被控 active
+    /// 才创建并接回调，避免启动期占麦克风/摄像头）。
+    private var callMedia: CallMediaEngine?
+    private var callMediaActive = false
+    private var screenCapture: ScreenCaptureEngine?
+    /// 媒体帧上行失败计数（节流提示，不逐帧刷 toast）。
+    private var mediaSendFailures = 0
+    private var lastRemoteFrameAtMs: Int64?
 
     public init() {
         loadLocalFeatures()
@@ -492,6 +518,9 @@ public final class AppState: ObservableObject {
         eventTask?.cancel()
         eventTask = nil
         stopFramePolling()
+        callMedia?.stop()
+        callMediaActive = false
+        screenCapture?.stop()
         engine?.close()
         engine = nil
     }
@@ -763,6 +792,9 @@ public final class AppState: ObservableObject {
         }
         if new.state == "incoming", prev.state != "incoming" {
             callLocalEnd = false
+            callMuted = false
+            callCameraOn = true
+            callSpeaker = new.video
             postLocalNotification(
                 title: new.video ? "视频通话" : "语音通话",
                 body: "\(peerName(new.peerId ?? "")) 正在呼叫你")
@@ -770,6 +802,9 @@ public final class AppState: ObservableObject {
         if new.state == "outgoing", prev.state != "outgoing" {
             callLocalEnd = false
             if callOutgoingSince == nil { callOutgoingSince = Date() }
+        }
+        if new.state == "connecting", callOutgoingSince == nil {
+            callOutgoingSince = Date()
         }
         if new.state == "active" {
             callOutgoingSince = nil
@@ -779,7 +814,7 @@ public final class AppState: ObservableObject {
             let reason = (new.reason?.isEmpty == false) ? new.reason! : nil
             if !callLocalEnd {
                 switch prev.state {
-                case "outgoing":
+                case "outgoing", "connecting":
                     showNotice(
                         reason.map { "呼叫「\(name)」失败：\($0)" }
                             ?? "呼叫「\(name)」未接通：对方拒绝、无应答或已离线（当前连接：\(routeInfo(peerId: prev.peerId ?? "").label)）。请确认对方在线并打开了 LittleLaw",
@@ -810,6 +845,7 @@ public final class AppState: ObservableObject {
             merged.video = new.video || prev.video
         }
         callState = merged
+        syncCallMedia()
     }
 
     func applyRemoteState(_ new: RemoteStateInfo) {
@@ -846,6 +882,7 @@ public final class AppState: ObservableObject {
         remoteState = new
         surfaceRemoteAlertIfNeeded()
         syncFramePolling()
+        syncScreenCapture()
     }
 
     func applyPublicState(_ new: PublicRemoteState) {
@@ -906,6 +943,7 @@ public final class AppState: ObservableObject {
         publicRemote = new
         surfacePublicAlertIfNeeded()
         syncFramePolling()
+        syncScreenCapture()
     }
 
     /// 远控会话是否进行中/申请中（独立界面与悬浮条口径）。
@@ -938,7 +976,8 @@ public final class AppState: ObservableObject {
     private func enforceSessionTimeouts(engine: LittleLawEngine) async {
         let now = Date()
         // 呼叫 45 秒无应答：主动挂断并说明原因，不无限转圈。
-        if callState.state == "outgoing", let since = callOutgoingSince,
+        if ["outgoing", "connecting"].contains(callState.state),
+           let since = callOutgoingSince,
            now.timeIntervalSince(since) > 45 {
             let name = peerName(callState.peerId ?? "")
             let label = routeInfo(peerId: callState.peerId ?? "").label
@@ -2080,35 +2119,58 @@ public final class AppState: ObservableObject {
                 guard let self, let engine = self.engine else { return }
                 do {
                     if let frame = try await engine.remoteFrameLatest(
-                        peerId: peerId),
-                       let data = Data(base64Encoded: frame.dataBase64) {
-                        if frame.format == "jpeg" || frame.format == "png" {
-                            self.remoteFrameData = data
-                            self.remoteFrameAtMs = frame.atMs
-                            self.remoteFrameNote = nil
-                        } else {
-                            // vp8/raw 等编码帧需解码器，壳暂不能
-                            // 直显；如实标注格式，不放假画面。
-                            self.remoteFrameNote =
-                                "已收到画面帧（\(frame.format) \(frame.width)×\(frame.height)），本机解码未接"
-                        }
+                        peerId: peerId) {
+                        await self.ingestRemoteFrame(frame)
                     }
                     failures = 0
-                    let interval = self.remoteMediaFps >= 30
-                        ? 100_000_000
-                        : (self.remoteMediaFps >= 15
-                            ? 200_000_000 : 500_000_000)
-                    try? await Task.sleep(nanoseconds: UInt64(interval))
+                    // 轮询间隔跟随所选帧率（15fps->66ms），
+                    // 下限 50ms 防引擎串行队列被帧请求占满、
+                    // 饿死信令与输入。
+                    let fps = max(5, min(30, self.remoteMediaFps))
+                    let intervalMs = max(50, 1000 / fps)
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(intervalMs) * 1_000_000)
                 } catch {
                     failures += 1
                     if failures == 1 {
                         self.remoteFrameNote =
-                            "画面帧未接通：内核帧管线（remote.frameLatest）尚未上线，信令与输入已通"
+                            "画面帧拉取失败：\(self.failureText("remote.frameLatest", error))。信令与输入已通，正在重试"
                     }
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }
         }
+    }
+
+    /// 主控帧入站：atMs 未变不重复解码；JPEG/PNG 后台
+    /// 降采样解码（上限 1920，显示足够）后发布。
+    private func ingestRemoteFrame(_ frame: RemoteFrame) async {
+        if let atMs = frame.atMs, atMs == lastRemoteFrameAtMs,
+           remoteFrameImage != nil {
+            return
+        }
+        guard frame.format == "jpeg" || frame.format == "jpg"
+            || frame.format == "png" else {
+            // vp8/raw 等编码帧需解码器，壳暂不能直显；
+            // 如实标注格式，不放假画面。
+            remoteFrameNote =
+                "已收到画面帧（\(frame.format) \(frame.width)×\(frame.height)），本机解码未接"
+            return
+        }
+        guard let data = Data(base64Encoded: frame.dataBase64) else {
+            remoteFrameNote = "画面帧数据损坏（base64 解码失败）"
+            return
+        }
+        let image = await ImageDownsampler.load(
+            data: data, maxPixel: 1920)
+        guard let image else {
+            remoteFrameNote = "画面帧解码失败（\(frame.format)）"
+            return
+        }
+        remoteFrameImage = image
+        remoteFrameAtMs = frame.atMs
+        lastRemoteFrameAtMs = frame.atMs
+        remoteFrameNote = nil
     }
 
     private func stopFramePolling() {
@@ -2119,9 +2181,206 @@ public final class AppState: ObservableObject {
             Task { _ = try? await engine.remoteFrameStop(peerId: peerId) }
         }
         framePeerId = nil
-        remoteFrameData = nil
+        remoteFrameImage = nil
         remoteFrameAtMs = nil
         remoteFrameNote = nil
+        lastRemoteFrameAtMs = nil
+    }
+
+    // MARK: - 被控采集上行（截屏 -> remote.sendMediaFrame）
+
+    /// 被控 active（已配对 host 或公网 host）时启动
+    /// 真实采集；离开 active 立即停。主控侧不采集。
+    private func syncScreenCapture() {
+        let hosting = (remoteState.state == "active"
+                && remoteState.role != "controller")
+            || publicRemote.hostState == "active"
+        guard hosting else {
+            if screenCapture?.isRunning == true {
+                screenCapture?.stop()
+                appendRemoteLog("被控采集已停止")
+            }
+            screenCaptureNote = nil
+            return
+        }
+        let capture = ensureScreenCapture()
+        capture.setTarget(
+            width: remoteMediaWidth, fps: min(remoteMediaFps, 15))
+        if !capture.isRunning {
+            capture.start()
+            appendRemoteLog("被控采集已启动，画面帧上行中")
+            #if os(iOS)
+            screenCaptureNote =
+                "正在共享本机画面（仅 App 内；切到后台/锁屏会停帧，回前台恢复）"
+            #else
+            screenCaptureNote = "正在共享本机屏幕"
+            #endif
+        }
+    }
+
+    private func ensureScreenCapture() -> ScreenCaptureEngine {
+        if let screenCapture { return screenCapture }
+        let capture = ScreenCaptureEngine()
+        capture.onFrame = { [weak self] data, width, height, sequence in
+            Task { @MainActor [weak self] in
+                await self?.sendScreenFrame(
+                    data: data, width: width,
+                    height: height, sequence: sequence)
+            }
+        }
+        capture.onError = { [weak self] text in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.screenCaptureNote = text
+                self.appendRemoteLog(text)
+            }
+        }
+        screenCapture = capture
+        return capture
+    }
+
+    private func sendScreenFrame(
+        data: Data, width: Int, height: Int, sequence: Int64
+    ) async {
+        guard let engine else { return }
+        do {
+            _ = try await engine.remoteSendMediaFrame(
+                sequence: sequence, width: width, height: height,
+                payloadBase64: data.base64EncodedString())
+            if mediaSendFailures > 0 {
+                mediaSendFailures = 0
+                #if os(iOS)
+                screenCaptureNote =
+                    "正在共享本机画面（仅 App 内；切到后台/锁屏会停帧，回前台恢复）"
+                #else
+                screenCaptureNote = "正在共享本机屏幕"
+                #endif
+            }
+        } catch {
+            mediaSendFailures += 1
+            if mediaSendFailures == 1 || mediaSendFailures % 100 == 0 {
+                let text = failureText("画面帧上行", error)
+                screenCaptureNote = text
+                appendRemoteLog(text)
+            }
+        }
+    }
+
+    // MARK: - 通话媒体（采集/播放 <-> call.sendMediaFrame）
+
+    /// 通话 active 时启动真实媒体（麦克风/摄像头/播放），
+    /// 离开 active 立即停并清帧。呼叫/响铃阶段不开麦，
+    /// 避免未接通先占设备与隐私指示灯误报。
+    private func syncCallMedia() {
+        guard callState.state == "active" else {
+            if callMediaActive {
+                callMedia?.stop()
+                callMediaActive = false
+                callRemoteVideoImage = nil
+                callLocalVideoImage = nil
+                callMediaNote = nil
+            }
+            return
+        }
+        guard !callMediaActive else { return }
+        callMediaActive = true
+        let media = ensureCallMedia()
+        media.setMuted(callMuted)
+        let video = callState.video && callCameraOn
+        let speaker = callSpeaker
+        Task { [weak self] in
+            let failure = await media.start(
+                video: video, speaker: speaker)
+            guard let self, self.callMediaActive else {
+                media.stop()
+                return
+            }
+            if let failure {
+                self.callMediaNote = failure
+                self.showNotice(failure, seconds: 7)
+            } else {
+                self.callMediaNote = nil
+            }
+        }
+    }
+
+    private func ensureCallMedia() -> CallMediaEngine {
+        if let callMedia { return callMedia }
+        let media = CallMediaEngine()
+        media.onAudioFrame = { [weak self] data in
+            Task { @MainActor [weak self] in
+                await self?.sendCallMedia(
+                    kind: "audio", codec: "pcm16", data: data)
+            }
+        }
+        media.onVideoFrame = { [weak self] data, width, height in
+            Task { @MainActor [weak self] in
+                await self?.sendCallMedia(
+                    kind: "video", codec: "jpeg", data: data,
+                    width: width, height: height)
+            }
+        }
+        media.onLocalPreview = { [weak self] data in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.callLocalVideoImage = await ImageDownsampler.load(
+                    data: data, maxPixel: 640)
+            }
+        }
+        media.onError = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.callMediaNote = text
+                self?.showNotice(text, seconds: 7)
+            }
+        }
+        callMedia = media
+        return media
+    }
+
+    private func sendCallMedia(
+        kind: String, codec: String, data: Data,
+        width: Int = 0, height: Int = 0
+    ) async {
+        guard let engine, callState.state == "active" else { return }
+        if kind == "audio", callMuted { return }
+        if kind == "video", !callCameraOn { return }
+        do {
+            _ = try await engine.callSendMediaFrame(
+                kind: kind, codec: codec,
+                payloadBase64: data.base64EncodedString(),
+                width: width, height: height)
+        } catch {
+            mediaSendFailures += 1
+            if mediaSendFailures == 1 {
+                callMediaNote = failureText("通话媒体上行", error)
+            }
+        }
+    }
+
+    /// 对端通话媒体帧（callMediaFrame 事件）：音频直接
+    /// 播放，视频后台解码显示。非 pcm16/jpeg 如实标注。
+    private func ingestCallMediaFrame(_ payload: JSONValue) {
+        let kind = payload["kind"]?.stringValue ?? ""
+        let codec = payload["codec"]?.stringValue ?? ""
+        guard let encoded = payload["payloadBase64"]?.stringValue,
+              let data = Data(base64Encoded: encoded) else {
+            return
+        }
+        switch (kind, codec) {
+        case ("audio", "pcm16"):
+            callMedia?.playRemoteAudio(data)
+        case ("video", "jpeg"), ("video", "jpg"):
+            Task { [weak self] in
+                let image = await ImageDownsampler.load(
+                    data: data, maxPixel: 1280)
+                guard let self, let image,
+                      self.callState.state == "active" else { return }
+                self.callRemoteVideoImage = image
+            }
+        default:
+            callMediaNote =
+                "收到通话媒体帧（\(kind)/\(codec)），本机解码未接"
+        }
     }
 
     /// 主控输入（已配对走 remote.sendInput，公网走
@@ -2226,6 +2485,7 @@ public final class AppState: ObservableObject {
                 callState = CallStateInfo(
                     state: "active", peerId: peerId, video: callState.video,
                     startedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+                syncCallMedia()
             } else {
                 callState = .idle
                 callLocalEnd = false
@@ -2242,6 +2502,7 @@ public final class AppState: ObservableObject {
     /// setCameraOff（内核据此丢弃上行帧）。
     public func setCallMuted(_ muted: Bool) async {
         callMuted = muted
+        callMedia?.setMuted(muted)
         if let engine {
             _ = try? await engine.callSetMuted(muted)
         }
@@ -2249,9 +2510,18 @@ public final class AppState: ObservableObject {
 
     public func setCallCameraOn(_ on: Bool) async {
         callCameraOn = on
+        if !on { callLocalVideoImage = nil }
+        callMedia?.setCameraOn(on)
         if let engine {
             _ = try? await engine.callSetCameraOff(!on)
         }
+    }
+
+    /// 扬声器开关：iOS 切音频路由，macOS 系统输出设备
+    /// 由系统决定（开关保留状态、不假装切换）。
+    public func setCallSpeaker(_ on: Bool) {
+        callSpeaker = on
+        callMedia?.setSpeaker(on)
     }
 
     public func endCall() async {
@@ -2267,6 +2537,7 @@ public final class AppState: ObservableObject {
         callState = .idle
         callOutgoingSince = nil
         callLocalEnd = false
+        syncCallMedia()
         showNotice(wasActive ? "通话已结束" : "已取消呼叫")
     }
 
@@ -2285,6 +2556,10 @@ public final class AppState: ObservableObject {
             remoteMediaWidth = width
             remoteMediaHeight = height
             remoteMediaFps = fps
+            // 本机被控采集同步新档位（采集帧率上限 15，
+            // 中继带宽优先；主控轮询按所选帧率拉帧）。
+            screenCapture?.setTarget(
+                width: width, fps: min(fps, 15))
             appendRemoteLog("画质已切换 \(width)×\(height) · \(fps)fps")
             showNotice("画质已切换：\(height)p · \(fps)fps")
         } catch {
@@ -2496,6 +2771,13 @@ public final class AppState: ObservableObject {
             appendRemoteLog("协助会话已结束\(message.isEmpty ? "" : "：\(message)")")
             remoteAlert = nil
             await refresh()
+        case "remoteMediaFrame":
+            // 内核若以事件推帧（与 frameLatest 二选一），
+            // 同形状入站解码；轮询去重靠 atMs。
+            let frame = RemoteFrame(raw: event.payload)
+            if let frame {
+                await ingestRemoteFrame(frame)
+            }
         case "remoteInput":
             // 门控通过的键鼠事件交平台注入层：macOS 走
             // CGEvent 真注入（需辅助功能权限，未授权如实
@@ -2565,8 +2847,10 @@ public final class AppState: ObservableObject {
                 ?? event.payload["message"]?.stringValue
             switch stateText {
             case "incoming", "outgoing", "connecting", "active":
+                // connecting 是真实阶段（对方已接、媒体
+                // 建连中），不并入 outgoing，界面如实显示。
                 applyCallState(CallStateInfo(
-                    state: stateText == "connecting" ? "outgoing" : stateText,
+                    state: stateText,
                     peerId: peerId, video: video,
                     startedAtMs: stateText == "active"
                         ? callState.startedAtMs : nil))
@@ -2575,6 +2859,8 @@ public final class AppState: ObservableObject {
                     state: "idle", peerId: peerId, video: video,
                     startedAtMs: nil, reason: reason))
             }
+        case "callMediaFrame":
+            ingestCallMediaFrame(event.payload)
         case "callRejected", "callEnded", "callEndReceived":
             let message = event.payload["message"]?.stringValue
                 ?? event.payload["reason"]?.stringValue
@@ -2582,6 +2868,17 @@ public final class AppState: ObservableObject {
                 state: "idle", peerId: callState.peerId,
                 video: callState.video, startedAtMs: nil,
                 reason: (message?.isEmpty == false) ? message : nil))
+        case "messagesDeleted":
+            // 只记录删了哪几条并刷新摘要；聊天页增量
+            // 移除对应 msgId 后再重拉核对。绝不在此
+            // 清空任何消息列表（删一条全清的来源之一
+            // 就是事件后全量替换到瞬时空结果）。
+            deletedNotice = DeletedNotice(
+                peerId: event.payload["peerId"]?.stringValue ?? "",
+                msgIds: (event.payload["msgIds"]?.arrayValue ?? [])
+                    .compactMap { $0.stringValue },
+                clearAll: event.payload["clearAll"]?.boolValue ?? false)
+            await refresh()
         case "progress":
             if let fileId = event.payload["fileId"]?.stringValue {
                 let done = event.payload["doneBytes"]?.intValue ?? 0
@@ -2602,7 +2899,7 @@ public final class AppState: ObservableObject {
                 await refresh()
             }
         case "peersChanged", "peerPaired", "peerRemoved",
-             "messagesDeleted", "receiptsUpdated",
+             "receiptsUpdated",
              "reactionsChanged", "messageStateChanged", "profileReceived",
              "groupSynced", "groupAvatarReceived", "unpairNoticeReceived",
              "fileMessageArrived", "fileCancelled", "fileStateChanged",

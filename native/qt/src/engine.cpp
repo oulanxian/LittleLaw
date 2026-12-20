@@ -1,5 +1,6 @@
 #include "engine.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <cstring>
 #include <QJsonArray>
@@ -361,4 +362,54 @@ QJsonObject Engine::refreshInfo() {
   if (!fresh.isEmpty())
     info_ = fresh;
   return info_;
+}
+
+QString Engine::remoteSendMediaFrame(const QByteArray &jpeg, int width,
+                                     int height, qint64 sequence) {
+  QString err;
+  const QJsonObject out = call(
+      QStringLiteral("remote.sendMediaFrame"),
+      QJsonObject{{"codec", QStringLiteral("jpeg")},
+                  {"keyframe", true},
+                  {"sequence", sequence},
+                  {"width", width},
+                  {"height", height},
+                  {"timestampMs", QDateTime::currentMSecsSinceEpoch()},
+                  {"payloadBase64",
+                   QString::fromLatin1(jpeg.toBase64())}},
+      &err);
+  if (!err.isEmpty())
+    return err;
+  const QString dropped = out.value("droppedReason").toString();
+  if (!dropped.isEmpty())
+    return dropped;
+  if (out.contains("sent") && !out.value("sent").toBool())
+    return QStringLiteral("内核未接受该帧");
+  return {};
+}
+
+QString Engine::callSendMediaFrame(const QString &kind,
+                                   const QString &codec,
+                                   const QByteArray &payload, int width,
+                                   int height) {
+  QString err;
+  const QJsonObject out = call(
+      QStringLiteral("call.sendMediaFrame"),
+      QJsonObject{{"kind", kind},
+                  {"codec", codec},
+                  {"keyframe", kind == QStringLiteral("video")},
+                  {"width", width},
+                  {"height", height},
+                  {"timestampMs", QDateTime::currentMSecsSinceEpoch()},
+                  {"payloadBase64",
+                   QString::fromLatin1(payload.toBase64())}},
+      &err);
+  if (!err.isEmpty())
+    return err;
+  const QString dropped = out.value("droppedReason").toString();
+  if (!dropped.isEmpty())
+    return dropped;
+  if (out.contains("accepted") && !out.value("accepted").toBool())
+    return QStringLiteral("内核未接受该帧");
+  return {};
 }

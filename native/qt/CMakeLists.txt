@@ -9,7 +9,7 @@ set(CMAKE_AUTORCC ON)
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 # 摄像头扫码可选:有 Qt Multimedia 才启用(Windows 官方 Qt 包带,
 # Linux CI 的 qt6-base-dev 不带,此时扫码走图片导入/粘贴兜底)。
-find_package(Qt6 COMPONENTS Multimedia QUIET)
+find_package(Qt6 COMPONENTS Multimedia MultimediaWidgets QUIET)
 
 # Rust 内核 llcore(C ABI)。默认链接 native/target/debug 的 debug 产物,
 # 可用 -DLLCORE_LIB=/path/to/<库> 覆盖(例如 release 构建)。
@@ -58,6 +58,8 @@ set(LL_QT_SOURCES
   src/engine.cpp
   src/mainwindow.cpp
   src/dialogs.cpp
+  src/media.cpp
+  src/media.h
   src/qrcode.cpp
   src/backup.cpp
   src/engine.h
@@ -82,6 +84,9 @@ target_include_directories(littlelaw-qt PRIVATE
 target_link_libraries(littlelaw-qt PRIVATE Qt6::Widgets Qt6::Network "${LLCORE_LIB}")
 if(Qt6Multimedia_FOUND)
   target_link_libraries(littlelaw-qt PRIVATE Qt6::Multimedia)
+  if(Qt6MultimediaWidgets_FOUND)
+    target_link_libraries(littlelaw-qt PRIVATE Qt6::MultimediaWidgets)
+  endif()
   target_compile_definitions(littlelaw-qt PRIVATE LL_HAVE_QT_MULTIMEDIA=1)
   message(STATUS "Qt Multimedia 已启用:摄像头扫码可用")
 else()

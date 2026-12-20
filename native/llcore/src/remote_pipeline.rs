@@ -361,10 +361,18 @@ impl FrameSource for SyntheticFrameSource {
 
 /// 编码载荷种类。原始帧与协商 codec 码流严格区分:
 /// 原始帧不冒充 H264 等码流,放行需显式开关。
+/// Jpeg/Png 为静图帧(每帧独立完整图片,无帧间依赖):
+/// 壳截屏直编 JPEG 是无硬编/无 DataChannel 时的画面
+/// 通道,经信令逐分片投递亦可承载;不进 VideoCodec
+/// 协商集(WebRTC RTP 轨不承载,llwebrtc 穷举匹配
+/// 不受影响),由 mediaConfigure 显式选定后收发端
+/// 按 still_image 门控放行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadKind {
     RawBgra,
     Bitstream(VideoCodec),
+    Jpeg,
+    Png,
 }
 
 impl PayloadKind {
@@ -374,6 +382,24 @@ impl PayloadKind {
         match self {
             PayloadKind::RawBgra => 255,
             PayloadKind::Bitstream(c) => c as u8,
+            // 5/6 为新增值,旧值 0..=4/255 不变(wire 兼容:
+            // 旧端收到 5/6 报 unknown codec byte 丢帧,
+            // 不会误解为其它 codec)。
+            PayloadKind::Jpeg => 5,
+            PayloadKind::Png => 6,
+        }
+    }
+    /// 静图帧:每帧自包含,恒按关键帧处理(不等待关键
+    /// 帧、不受 fps 门控丢弃,见 MediaSender::send_encoded)。
+    pub fn is_still_image(self) -> bool {
+        matches!(self, PayloadKind::Jpeg | PayloadKind::Png)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PayloadKind::RawBgra => "raw",
+            PayloadKind::Bitstream(c) => c.as_str(),
+            PayloadKind::Jpeg => "jpeg",
+            PayloadKind::Png => "png",
         }
     }
     pub fn from_wire_byte(v: u8) -> Result<Self> {
@@ -383,6 +409,8 @@ impl PayloadKind {
             2 => PayloadKind::Bitstream(VideoCodec::Av1),
             3 => PayloadKind::Bitstream(VideoCodec::H264),
             4 => PayloadKind::Bitstream(VideoCodec::H265),
+            5 => PayloadKind::Jpeg,
+            6 => PayloadKind::Png,
             255 => PayloadKind::RawBgra,
             _ => return Err(Error::Format("unknown media codec byte")),
         })
@@ -459,8 +487,7 @@ impl FallbackEncoder {
         chain: Vec<NegotiatedCodec>,
         encoders: Vec<(NegotiatedCodec, Box<dyn VideoEncoder>)>,
     ) -> Result<Self> {
-        let fallback =
-            EncoderFallback::new(chain).ok_or(Error::Arg("empty encoder chain"))?;
+        let fallback = EncoderFallback::new(chain).ok_or(Error::Arg("empty encoder chain"))?;
         let mut me = FallbackEncoder {
             fallback,
             encoders,
@@ -498,11 +525,7 @@ impl FallbackEncoder {
     }
     /// 喂编码耗时做性能降级判定;降级发生返回新档位,
     /// 下一帧起用新编码器且强制关键帧。
-    pub fn on_encode_sample(
-        &mut self,
-        encode_ms: u32,
-        target_fps: u32,
-    ) -> Option<NegotiatedCodec> {
+    pub fn on_encode_sample(&mut self, encode_ms: u32, target_fps: u32) -> Option<NegotiatedCodec> {
         let next = self.fallback.on_encode_sample(encode_ms, target_fps)?;
         // 新档无实例则继续降,链尽保持原档返回 None。
         let mut cur = next;
@@ -529,8 +552,7 @@ impl VideoEncoder for FallbackEncoder {
             match self.encoders[idx].1.encode(frame, policy, force) {
                 Ok(Some(encoded)) => {
                     // 产出 codec 必须与当前档一致,不冒充。
-                    if encoded.payload_kind
-                        != PayloadKind::Bitstream(self.fallback.current().codec)
+                    if encoded.payload_kind != PayloadKind::Bitstream(self.fallback.current().codec)
                     {
                         return Err(Error::Format("encoder output codec mismatch"));
                     }
@@ -1011,6 +1033,9 @@ pub struct MediaSender {
     policy: QosPolicy,
     backpressure: BackpressureConfig,
     allow_raw_fallback: bool,
+    /// 显式选定的静图 codec(Jpeg/Png);None 时静图帧
+    /// 按 codec_mismatch 丢弃,与码流帧同口径门控。
+    still_image: Option<PayloadKind>,
     next_msg_id: u32,
     last_sent_ms: Option<i64>,
     waiting_keyframe: bool,
@@ -1042,6 +1067,7 @@ impl MediaSender {
             policy,
             backpressure,
             allow_raw_fallback,
+            still_image: None,
             next_msg_id: 1,
             last_sent_ms: None,
             waiting_keyframe: true,
@@ -1072,6 +1098,14 @@ impl MediaSender {
     }
     pub fn negotiated(&self) -> Option<NegotiatedCodec> {
         self.negotiated
+    }
+    /// 设定静图 codec(mediaConfigure codec=jpeg/png);
+    /// 只接受 Jpeg/Png,其余归一为 None。
+    pub fn set_still_image(&mut self, kind: Option<PayloadKind>) {
+        self.still_image = kind.filter(|k| k.is_still_image());
+    }
+    pub fn still_image(&self) -> Option<PayloadKind> {
+        self.still_image
     }
     pub fn policy(&self) -> QosPolicy {
         self.policy
@@ -1178,14 +1212,22 @@ impl MediaSender {
                 Some(n) if n.codec == codec => {}
                 _ => return Ok(self.drop(DropReason::CodecMismatch)),
             },
+            PayloadKind::Jpeg | PayloadKind::Png => {
+                if self.still_image != Some(frame.payload_kind) {
+                    return Ok(self.drop(DropReason::CodecMismatch));
+                }
+            }
         }
+        // 静图每帧自包含:恒关键帧,不被 waiting_keyframe/
+        // fps 门控吞掉(壳漏标 keyframe 也不黑屏)。
+        let keyframe = frame.keyframe || frame.payload_kind.is_still_image();
         let envelope_bytes = MEDIA_HEADER_BYTES + frame.payload.len();
         let decision = decide_frame(
             &self.policy,
             &self.backpressure,
             channel.buffered_amount(),
             envelope_bytes,
-            frame.keyframe,
+            keyframe,
             self.waiting_keyframe,
             self.last_sent_ms.map(|t| now_ms - t),
         );
@@ -1198,7 +1240,7 @@ impl MediaSender {
         let msg = MediaMessage::Frame(ReceivedFrame {
             session_id,
             payload_kind: frame.payload_kind,
-            keyframe: frame.keyframe,
+            keyframe,
             display_id: frame.display_id,
             width: frame.width,
             height: frame.height,
@@ -1223,7 +1265,7 @@ impl MediaSender {
         self.stats.bytes_sent += sent_bytes as u64;
         self.stats.fragments_sent += fragments.len() as u64;
         self.last_sent_ms = Some(now_ms);
-        if frame.keyframe {
+        if keyframe {
             self.waiting_keyframe = false;
             self.pending_force_keyframe = false;
         }
@@ -1298,6 +1340,8 @@ pub struct MediaReceiver {
     session: Option<SessionInfo>,
     negotiated: Option<NegotiatedCodec>,
     allow_raw_fallback: bool,
+    /// 显式选定的静图 codec,口径同 MediaSender。
+    still_image: Option<PayloadKind>,
     reassembler: Reassembler,
     last_frame_seq: u64,
     stats: MediaReceiverStats,
@@ -1309,6 +1353,7 @@ impl MediaReceiver {
             session: None,
             negotiated,
             allow_raw_fallback,
+            still_image: None,
             reassembler: Reassembler::new(),
             last_frame_seq: 0,
             stats: MediaReceiverStats::default(),
@@ -1328,6 +1373,9 @@ impl MediaReceiver {
 
     pub fn is_authorized(&self) -> bool {
         self.session.is_some()
+    }
+    pub fn set_still_image(&mut self, kind: Option<PayloadKind>) {
+        self.still_image = kind.filter(|k| k.is_still_image());
     }
     pub fn stats(&self) -> MediaReceiverStats {
         self.stats
@@ -1372,6 +1420,12 @@ impl MediaReceiver {
                     return Ok(ReceiveOutcome::Dropped(DropReason::CodecMismatch));
                 }
             },
+            PayloadKind::Jpeg | PayloadKind::Png => {
+                if self.still_image != Some(received.payload_kind) {
+                    self.stats.dropped_codec += 1;
+                    return Ok(ReceiveOutcome::Dropped(DropReason::CodecMismatch));
+                }
+            }
         }
         self.last_frame_seq = received.sequence;
         self.stats.frames_received += 1;
@@ -2391,7 +2445,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(enc.current().codec, VideoCodec::H264);
-        let frame = SyntheticFrameSource::new(64, 64).next_frame().unwrap().unwrap();
+        let frame = SyntheticFrameSource::new(64, 64)
+            .next_frame()
+            .unwrap()
+            .unwrap();
         let policy = VideoQos::new(VideoCodec::H264, 64, 64, 30).policy();
         let out = enc.encode(&frame, &policy, false).unwrap().unwrap();
         assert_eq!(out.payload_kind, PayloadKind::Bitstream(VideoCodec::Vp9));
@@ -2415,7 +2472,10 @@ mod tests {
             )],
         )
         .unwrap();
-        let frame = SyntheticFrameSource::new(64, 64).next_frame().unwrap().unwrap();
+        let frame = SyntheticFrameSource::new(64, 64)
+            .next_frame()
+            .unwrap()
+            .unwrap();
         let policy = VideoQos::new(VideoCodec::Vp8, 64, 64, 30).policy();
         assert!(enc.encode(&frame, &policy, false).is_err());
         // 空链/无实例构造即报错,不假装可用。

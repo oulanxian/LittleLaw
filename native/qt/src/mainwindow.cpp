@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QButtonGroup>
 #include <QClipboard>
+#include <QImageReader>
 #include <QInputDialog>
 #include <QMenu>
 #include <QSystemTrayIcon>
@@ -315,6 +316,11 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
       demoMode_(demoMode) {
   setWindowTitle(QStringLiteral("LittleLaw"));
   resize(1320, 840);
+  screenCapture_ = new ScreenCapture(engine_, this);
+  callMedia_ = new CallMedia(engine_, this);
+  callMedia_->onRemoteVideo = [this](const QImage &image) {
+    remoteVideoFrame_ = QPixmap::fromImage(image);
+  };
   setMinimumSize(1060, 660);
 
   loadData();
@@ -376,15 +382,24 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
   // transport 事件轮询:真节点事件(新消息/在线变化/配对/发现)
   // 驱动刷新,设备真在线、消息到达即显示,不再靠手动刷新。
   if (realMode()) {
-    auto *timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, &MainWindow::pollEvents);
-    timer->start(1000);
+    pollTimer_ = new QTimer(this);
+    connect(pollTimer_, &QTimer::timeout, this, &MainWindow::pollEvents);
+    pollTimer_->start(1000);
   }
 }
 
 void MainWindow::pollEvents() {
   if (!realMode())
     return;
+  ++pollRounds_;
+  // 通话/远控媒体帧经 pollEvents 到达:会话期间 50ms drain,
+  // 否则音频帧被 1s 批量卡顿;状态回放/发现检查/全量刷新
+  // 仍按约 1s 节流,不把界面刷卡。
+  const bool mediaActive = callMedia_->isRunning() ||
+                           remoteState_ == RemoteState::Active;
+  if (pollTimer_)
+    pollTimer_->setInterval(mediaActive ? 50 : 1000);
+  const bool slowRound = !mediaActive || pollRounds_ % 20 == 0;
   QString err;
   const QJsonObject out =
       engine_->call(QStringLiteral("engine.pollEvents"), {}, &err);
@@ -431,6 +446,16 @@ void MainWindow::pollEvents() {
       notifyDesktop(QStringLiteral("LittleLaw 配对请求"),
                     QStringLiteral("有人请求与你配对,请核对安全码"),
                     QStringLiteral("pair"));
+    if (type == QStringLiteral("callMediaFrame")) {
+      // 对端音/视频帧直送播放器,不触发刷新。
+      callMedia_->onRemoteFrame(
+          e.value("kind").toString(), e.value("codec").toString(),
+          QByteArray::fromBase64(
+              e.value("payloadBase64").toString().toLatin1()));
+      continue;
+    }
+    if (type == QStringLiteral("remoteMediaFrame"))
+      continue; // 主控画面走 frameLatest 拉取,不重复渲染
     // 通话事件:来电非模态弹窗(此前 QMessageBox::question
     // 模态阻塞 poll 循环,后续事件/进度全被堵住);结束带
     // reason 明示失败原因。状态回放见 syncCallRemoteState。
@@ -559,6 +584,11 @@ void MainWindow::pollEvents() {
     // 其余事件(消息/在线/配对/传输终态)直接刷新。
     if (type != QStringLiteral("deviceDiscovered"))
       relevant = true;
+  }
+  if (!slowRound) {
+    if (!note.isEmpty())
+      hint(note);
+    return;
   }
   // 状态回放兜底:事件错过时靠 call.state/remote.state
   // 补来电/邀请弹窗并同步远控会话状态。
@@ -2286,10 +2316,17 @@ void MainWindow::refreshChat() {
       if (m.isMedia() && !m.filePath.isEmpty() &&
           QFileInfo::exists(m.filePath) && !m.isVideo()) {
         auto *thumb = new QLabel;
-        QPixmap pix(m.filePath);
+        // QImageReader 降采样解码到缩略图尺寸,高清图不全尺寸
+        // 解码卡列表(2x 供高分屏)。
+        QImageReader reader(m.filePath);
+        reader.setAutoTransform(true);
+        const QSize orig = reader.size();
+        if (orig.isValid())
+          reader.setScaledSize(
+              orig.scaled(240, 168, Qt::KeepAspectRatioByExpanding));
+        const QPixmap pix = QPixmap::fromImage(reader.read());
         if (!pix.isNull()) {
-          thumb->setPixmap(pix.scaled(120, 84, Qt::KeepAspectRatioByExpanding,
-                                      Qt::SmoothTransformation));
+          thumb->setPixmap(pix);
           thumb->setFixedSize(120, 84);
           thumb->setScaledContents(true);
         } else {
@@ -3014,7 +3051,7 @@ QWidget *MainWindow::buildAssist() {
   }
   dl->addWidget(apply);
 
-  // 远控会话:状态 + 断开 + 画面区(媒体未接,如实标注,不放假画面)
+  // 远控会话:只留状态与进入独立界面入口(画面/操作不重复)
   auto *session = card();
   auto *ssl = vbox(session, 20, 10);
   ssl->setContentsMargins(20, 14, 20, 14);
@@ -3036,106 +3073,33 @@ QWidget *MainWindow::buildAssist() {
                           ? QColor("#e2f2e7")
                           : QColor("#edf1ef")));
   shl->addStretch();
-  if (remoteState_ == RemoteState::Incoming) {
-    auto *accept = primaryBtn(QStringLiteral("接受"));
-    auto *reject = ghostBtn(QStringLiteral("拒绝"));
-    connect(accept, &QPushButton::clicked, this,
-            [this] { remoteRespond(true); });
-    connect(reject, &QPushButton::clicked, this,
-            [this] { remoteRespond(false); });
-    shl->addWidget(accept);
-    shl->addWidget(reject);
-  }
-  if (remoteState_ == RemoteState::Active) {
-    auto *open = primaryBtn(QStringLiteral("进入远控界面"));
+  // 接受/拒绝/断开只在邀请弹窗与独立远控/被控窗口,协助页
+  // 只留状态与进入入口,不再重复画面区与操作区。
+  if (remoteState_ != RemoteState::Idle) {
+    auto *open = primaryBtn(
+        remoteState_ == RemoteState::Incoming
+            ? QStringLiteral("查看协助邀请")
+        : remoteState_ == RemoteState::Requesting
+            ? QStringLiteral("查看申请状态")
+        : remoteRole_ == QStringLiteral("host")
+            ? QStringLiteral("进入被控界面(共享状态/权限/断开)")
+            : QStringLiteral("进入远控界面(画面/操作/工具栏)"));
     connect(open, &QPushButton::clicked, this,
             [this] { showRemoteWindow(); });
     shl->addWidget(open);
   }
-  if (remoteState_ != RemoteState::Idle) {
-    auto *end = ghostBtn(remoteState_ == RemoteState::Requesting
-                             ? QStringLiteral("取消申请")
-                             : QStringLiteral("断开"));
-    connect(end, &QPushButton::clicked, this, [this] { remoteEnd(); });
-    shl->addWidget(end);
-  }
   ssl->addWidget(sHead);
-  remoteCanvas_ = new QWidget;
-  remoteCanvas_->setFixedHeight(
-      remoteState_ == RemoteState::Active ? 220 : 104);
-  remoteCanvas_->setFocusPolicy(Qt::StrongFocus);
-  remoteCanvas_->setStyleSheet(
-      QStringLiteral("background:rgba(255,255,255,0.55);"
-                     "border:1px dashed #c4d4cc;border-radius:12px;"));
-  auto *canvasLay = vbox(remoteCanvas_, 16, 4);
-  canvasLay->addStretch();
-  auto *canvasNote = muted(
+  ssl->addWidget(muted(
       remoteState_ == RemoteState::Active
-          ? QStringLiteral("正在拉取对方画面(remote.frameLatest)…\n"
-                           "在此区域点击/按键,键鼠事件经 remote.sendInput 发出。")
-          : QStringLiteral("协助建立后在此显示对方画面,不显示假画面。\n"
-                           "信令已通:申请经中转加密通道发出,结果见下方日志。"),
-      12);
-  canvasNote->setObjectName(QStringLiteral("remoteFrameNote"));
-  canvasNote->setAlignment(Qt::AlignCenter);
-  canvasNote->setWordWrap(true);
-  canvasNote->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-  canvasLay->addWidget(canvasNote);
-  canvasLay->addStretch();
-  remoteCanvas_->setMouseTracking(true);
-  remoteCanvas_->installEventFilter(this);
-  ssl->addWidget(remoteCanvas_);
+          ? (remoteRole_ == QStringLiteral("host")
+                 ? QStringLiteral("你正在被协助:共享状态、已授予权限与"
+                                  "一键断开在被控窗口。")
+                 : QStringLiteral("协助中:对方画面与操作工具栏在远控窗口"
+                                  "(横屏)。"))
+          : QStringLiteral("会话建立后自动打开独立界面:主控看画面操作,"
+                           "被控看共享状态与权限;不显示假画面。"),
+      12));
   dl->addWidget(session);
-  if (remoteState_ == RemoteState::Active && realMode()) {
-    // 约定 remote.frameLatest{peerId}->{frame{width,height,format,
-    // dataBase64,atMs}|null};内核未提供时把报错原文显示在画布上。
-    auto *frameTimer = new QTimer(remoteCanvas_);
-    auto *noteLabel = canvasNote;
-    const QString peerId = remotePeerId_;
-    connect(frameTimer, &QTimer::timeout, this,
-            [this, noteLabel, peerId] {
-              QString err;
-              const QJsonObject out = engine_->call(
-                  QStringLiteral("remote.frameLatest"),
-                  QJsonObject{{"peerId", peerId}}, &err);
-              if (!err.isEmpty()) {
-                noteLabel->setText(
-                    QStringLiteral("画面暂不可用:%1\n键鼠事件仍可发出。")
-                        .arg(err));
-                return;
-              }
-              const QJsonObject frame =
-                  out.value(QStringLiteral("frame")).toObject();
-              if (frame.isEmpty()) {
-                noteLabel->setText(QStringLiteral("等待对方第一帧画面…"));
-                return;
-              }
-              const QByteArray bytes = QByteArray::fromBase64(
-                  frame.value("dataBase64").toString().toLatin1());
-              QPixmap pixmap;
-              const QString format = frame.value("format").toString();
-              const int fw = frame.value("width").toInt();
-              const int fh = frame.value("height").toInt();
-              if (format == QStringLiteral("raw") && fw > 0 && fh > 0 &&
-                  bytes.size() >= fw * fh * 4) {
-                // 内核原始帧为 BGRA。
-                const QImage image(
-                    reinterpret_cast<const uchar *>(bytes.constData()), fw,
-                    fh, fw * 4, QImage::Format_ARGB32);
-                pixmap = QPixmap::fromImage(image.copy());
-              } else if (!pixmap.loadFromData(bytes)) {
-                noteLabel->setText(
-                    QStringLiteral("收到帧但解码失败(format=%1,%2 字节)")
-                        .arg(frame.value("format").toString())
-                        .arg(bytes.size()));
-                return;
-              }
-              noteLabel->setPixmap(pixmap.scaled(
-                  640, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            });
-    frameTimer->start(500);
-  }
-
 
   // 公网临时协助(remote.public* 真 facade):ID + 一次性验证码,
   // 对方无需配对即可申请;默认关,开启需中转已配置。
@@ -3382,7 +3346,7 @@ QWidget *MainWindow::buildAssist() {
 // 壳真调用 remote.request/respond/end/sendInput,内核返回
 // 错误就如实进日志+提示,绝不假装已发出;事件经
 // engine.pollEvents 的 module=remote 回来(见 pollEvents)。
-// 画面媒体仍未接,协助页不放假画面。
+// 画面媒体:被控截屏 JPEG 上行,主控 frameLatest 拉帧显示。
 void MainWindow::remoteLog(const QString &text) {
   remoteLog_.push_back(
       QStringLiteral("%1  %2")
@@ -3477,11 +3441,15 @@ void MainWindow::remoteRespond(bool accept) {
                    : QStringLiteral("已拒绝 %1 的协助请求").arg(remotePeerName_));
   refreshAll();
   showPage(4);
-  if (accept)
+  if (accept) {
+    // 被控真实采集:截屏 JPEG 帧上行(状态见被控窗口)。
+    screenCapture_->start();
     showRemoteWindow();
+  }
 }
 
 void MainWindow::remoteEnd() {
+  screenCapture_->stop();
   QString frameErr;
   engine_->call(QStringLiteral("remote.frameStop"),
                 QJsonObject{{"peerId", remotePeerId_}}, &frameErr);
@@ -3519,52 +3487,6 @@ void MainWindow::remoteSendInput(const QJsonObject &event) {
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
-  if (watched == remoteCanvas_ && remoteCanvas_) {
-    if (event->type() == QEvent::MouseButtonPress ||
-        event->type() == QEvent::MouseButtonRelease) {
-      auto *me = static_cast<QMouseEvent *>(event);
-      const qreal w = qMax(1, remoteCanvas_->width());
-      const qreal h = qMax(1, remoteCanvas_->height());
-      remoteSendInput(QJsonObject{
-          {"kind", event->type() == QEvent::MouseButtonPress
-                       ? QStringLiteral("pointerDown")
-                       : QStringLiteral("pointerUp")},
-          {"x", me->position().x() / w},
-          {"y", me->position().y() / h},
-          {"button", int(me->button())}});
-      remoteCanvas_->setFocus();
-      return true;
-    }
-    if (event->type() == QEvent::MouseMove) {
-      auto *me = static_cast<QMouseEvent *>(event);
-      const qreal w = qMax(1, remoteCanvas_->width());
-      const qreal h = qMax(1, remoteCanvas_->height());
-      remoteSendInput(QJsonObject{{"kind", QStringLiteral("pointerMove")},
-                                  {"x", me->position().x() / w},
-                                  {"y", me->position().y() / h}});
-      return true;
-    }
-    if (event->type() == QEvent::Wheel) {
-      auto *we = static_cast<QWheelEvent *>(event);
-      remoteSendInput(QJsonObject{
-          {"kind", QStringLiteral("wheel")},
-          {"deltaX", we->angleDelta().x() / 120.0},
-          {"deltaY", we->angleDelta().y() / 120.0}});
-      return true;
-    }
-    if (event->type() == QEvent::KeyPress ||
-        event->type() == QEvent::KeyRelease) {
-      auto *ke = static_cast<QKeyEvent *>(event);
-      remoteSendInput(QJsonObject{
-          {"kind", event->type() == QEvent::KeyPress
-                       ? QStringLiteral("keyDown")
-                       : QStringLiteral("keyUp")},
-          {"key", ke->key()},
-          {"text", ke->text()},
-          {"modifiers", int(ke->modifiers())}});
-      return true;
-    }
-  }
   return QMainWindow::eventFilter(watched, event);
 }
 

@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.OpenableColumns
 import dev.littlelaw.android.remote.KeepAliveService
 import dev.littlelaw.android.remote.RemoteGate
+import dev.littlelaw.android.media.CallMediaController
 import dev.littlelaw.android.remote.RemoteSessionController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -348,6 +349,23 @@ class EngineRepository(context: Context) {
     @Volatile var permClipboard: Boolean = true
     @Volatile var permFile: Boolean = true
 
+    /** 通话媒体采集/播放(AudioRecord/AudioTrack/Camera2)。 */
+    val callMedia = CallMediaController(appContext, this)
+
+    /** 被控截屏编码参数(主控工具栏 mediaConfigure 同步更新)。 */
+    @Volatile var captureMaxWidth: Int = 1280
+    @Volatile var captureMaxHeight: Int = 720
+    @Volatile var captureFps: Int = 15
+
+    init {
+        // 截屏服务帧出口:JPEG 帧直送内核 remote.sendMediaFrame,
+        // 内核自动投递给主控(frameLatest jpeg),壳不搬运分片。
+        RemoteSessionController.frameSink = { jpeg, w, h, seq ->
+            remoteSendMediaFrame(jpeg, w, h, seq)
+        }
+        RemoteSessionController.onDisconnectRequest = { remoteEnd() }
+    }
+
     @Volatile
     private var engine: LlCore.Engine? = null
     private var pollJob: Job? = null
@@ -475,7 +493,14 @@ class EngineRepository(context: Context) {
         pollJob = scope.launch {
             var rounds = 0
             while (isActive) {
-                delay(500)
+                // 通话/远控媒体帧经 pollEvents 到达:会话期间
+                // 50ms drain,否则音频帧被 500ms 批量卡顿;
+                // 平时 500ms 省电。全量 refresh 仍按轮次节流。
+                val mediaActive = _callState.value.state in
+                    setOf("connecting", "active") ||
+                    (_state.value as? EngineState.Ready)
+                        ?.remote?.state == "active"
+                delay(if (mediaActive) 50 else 500)
                 if (engine !== current) break
                 val outcome = runCatching {
                     current.call("engine.pollEvents")
@@ -484,7 +509,7 @@ class EngineRepository(context: Context) {
                 }
                 rounds++
                 val relevant = outcome?.let { handleEvents(it) } ?: false
-                if (relevant || rounds % 10 == 0) {
+                if (relevant || rounds % (if (mediaActive) 100 else 10) == 0) {
                     refreshInternal()
                 }
             }
@@ -550,6 +575,14 @@ class EngineRepository(context: Context) {
                         },
                     )
                     relevant = true
+                }
+                "callMediaFrame" -> {
+                    // 对端音/视频帧:直送播放器,不触发全量 refresh
+                    // (高频事件,refresh 会把界面刷卡)。
+                    callMedia.onRemoteFrame(event)
+                }
+                "remoteMediaFrame" -> {
+                    // 主控画面走 frameLatest 拉取,事件帧不重复渲染。
                 }
                 "callRequested", "callAccepted", "callRejected",
                 "callEnded", "callStateChanged", "callMediaChanged",
@@ -918,6 +951,7 @@ class EngineRepository(context: Context) {
                 parseCallState(current.call("call.state"))
             }.getOrDefault(_callState.value)
             _callState.value = call
+            callMedia.sync(call)
             if (call.state == "incoming" && call.peerId.isNotEmpty()) {
                 if (_callAlert.value != call.peerId) {
                     _callAlert.value = call.peerId
@@ -1499,6 +1533,8 @@ class EngineRepository(context: Context) {
 
     /** 断开/取消协助(remote.end 幂等;本地状态以 remote.state 为准)。 */
     fun remoteEnd() {
+        // 本机被控截屏一并停(通知/门控/服务全收尾)。
+        RemoteSessionController.disconnect(appContext, "本机断开协助")
         val current = engine ?: return
         val peerId = (_state.value as? EngineState.Ready)?.remote?.peerId
             ?: _remoteAlert.value?.peerId ?: ""
@@ -1543,13 +1579,16 @@ class EngineRepository(context: Context) {
 
     /** 远控画质/帧率(remote.mediaConfigure;失败如实提示)。 */
     fun remoteMediaConfigure(maxFps: Int, width: Int, height: Int) {
+        captureMaxWidth = width
+        captureMaxHeight = height
+        captureFps = maxFps.coerceIn(1, 30)
         val current = engineOrNotice() ?: return
         scope.launch {
             runCatching {
                 current.call(
                     "remote.mediaConfigure",
                     JSONObject()
-                        .put("codec", "vp8")
+                        .put("codec", "jpeg")
                         .put("allowRawFallback", true)
                         .put("maxFps", maxFps)
                         .put("width", width)
@@ -2115,6 +2154,7 @@ class EngineRepository(context: Context) {
                 onSuccess = { outcome ->
                     val call = parseCallState(outcome)
                     _callState.value = call
+                    callMedia.sync(call)
                     if (call.state == "incoming" &&
                         call.peerId.isNotEmpty()
                     ) {
@@ -2277,13 +2317,17 @@ class EngineRepository(context: Context) {
             )
             val frame = outcome.optJSONObject("frame") ?: return@withContext null
             val data = frame.optString("dataBase64")
+                .ifEmpty { frame.optString("payloadBase64") }
             if (data.isEmpty()) return@withContext null
             RemoteFrameInfo(
                 width = frame.optInt("width"),
                 height = frame.optInt("height"),
-                format = frame.optString("format", "jpeg"),
+                format = frame.optString("format")
+                    .ifEmpty { frame.optString("codec", "jpeg") },
                 dataBase64 = data,
-                atMs = frame.optLong("atMs"),
+                atMs = frame.optLong("atMs")
+                    .takeIf { it > 0 } ?: frame.optLong("timestampMs")
+                    .takeIf { it > 0 } ?: frame.optLong("sequence"),
             )
         }
     }
@@ -2298,6 +2342,86 @@ class EngineRepository(context: Context) {
                 )
             }
         }
+    }
+
+    /**
+     * 被控截屏 JPEG 帧上行(remote.sendMediaFrame,codec=jpeg,
+     * 每帧关键帧;内核自动投递,主控 frameLatest 取 jpeg)。
+     * 同步调用(截屏线程),返回 null=已接受,否则丢弃/失败原因。
+     */
+    fun remoteSendMediaFrame(
+        jpeg: ByteArray, width: Int, height: Int, sequence: Long,
+    ): String? {
+        val current = engine ?: return "引擎未启动"
+        val ready = _state.value as? EngineState.Ready
+        val hostActive = (ready?.remote?.state == "active" &&
+            ready.remote.role != "controller") ||
+            ready?.publicRemote?.hostState == "active"
+        if (!hostActive) return "被控会话未建立"
+        return runCatching {
+            val outcome = current.call(
+                "remote.sendMediaFrame",
+                JSONObject()
+                    .put("codec", "jpeg")
+                    .put("keyframe", true)
+                    .put("sequence", sequence)
+                    .put("width", width)
+                    .put("height", height)
+                    .put("timestampMs", System.currentTimeMillis())
+                    .put(
+                        "payloadBase64",
+                        android.util.Base64.encodeToString(
+                            jpeg, android.util.Base64.NO_WRAP,
+                        ),
+                    ),
+            )
+            val dropped = outcome.optString("droppedReason")
+            when {
+                dropped.isNotEmpty() -> dropped
+                outcome.has("sent") && !outcome.optBoolean("sent") ->
+                    "内核未接受该帧"
+                else -> null
+            }
+        }.getOrElse { it.message ?: "sendMediaFrame 失败" }
+    }
+
+    /**
+     * 通话音/视频帧上行(call.sendMediaFrame:音频 pcm16 16k
+     * 单声道,视频 jpeg 关键帧;内核自动投递,对端收
+     * callMediaFrame 事件)。同步调用(采集线程),返回
+     * null=已接受,否则丢弃/失败原因(muted/cameraOff/
+     * notInCall 等,采集侧据此停发不刷屏)。
+     */
+    fun callSendMediaFrame(
+        kind: String, codec: String, payload: ByteArray,
+        width: Int = 0, height: Int = 0,
+    ): String? {
+        val current = engine ?: return "引擎未启动"
+        return runCatching {
+            val outcome = current.call(
+                "call.sendMediaFrame",
+                JSONObject()
+                    .put("kind", kind)
+                    .put("codec", codec)
+                    .put("keyframe", kind == "video")
+                    .put("width", width)
+                    .put("height", height)
+                    .put("timestampMs", System.currentTimeMillis())
+                    .put(
+                        "payloadBase64",
+                        android.util.Base64.encodeToString(
+                            payload, android.util.Base64.NO_WRAP,
+                        ),
+                    ),
+            )
+            val dropped = outcome.optString("droppedReason")
+            when {
+                dropped.isNotEmpty() -> dropped
+                outcome.has("accepted") &&
+                    !outcome.optBoolean("accepted") -> "内核未接受该帧"
+                else -> null
+            }
+        }.getOrElse { it.message ?: "call.sendMediaFrame 失败" }
     }
 
     // ---- 公网临时协助(remote.public*) ----
@@ -2401,6 +2525,7 @@ class EngineRepository(context: Context) {
     }
 
     fun publicEnd() {
+        RemoteSessionController.disconnect(appContext, "临时协助结束")
         val current = engineOrNotice() ?: return
         scope.launch {
             runCatching { current.call("remote.publicEnd") }.fold(

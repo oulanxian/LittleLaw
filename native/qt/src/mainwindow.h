@@ -8,9 +8,11 @@
 
 #include "demo.h"
 #include "engine.h"
+#include "media.h"
 #include "widgets.h"
 
 class QLabel;
+class QTimer;
 class QDialog;
 class QScrollArea;
 class QSystemTrayIcon;
@@ -168,7 +170,6 @@ private:
   QVector<QWidget *> settingsCards_;
   bool permInput_ = false, permClipboard_ = true, permFile_ = true;
   bool remoteInputErrorLogged_ = false;
-  QWidget *remoteCanvas_ = nullptr;
   // 传输进度 fileId -> (doneBytes,totalBytes);progress/
   // serveFinished/receiveFinished 事件维护,终态置 100%。
   QHash<QString, QPair<qint64, qint64>> transferProgress_;
@@ -177,6 +178,12 @@ private:
        grantedFile_ = false;
   QString remoteRole_; // host/controller
   // 非模态弹窗/窗口(防重复打开;关闭后置空)。
+  // 真实媒体采集:被控截屏 JPEG 上行 / 通话音视频。
+  ScreenCapture *screenCapture_ = nullptr;
+  CallMedia *callMedia_ = nullptr;
+  QPixmap remoteVideoFrame_; // 对端视频最新帧(通话窗显示)
+  QTimer *pollTimer_ = nullptr;
+  int pollRounds_ = 0;
   QDialog *incomingCallDialog_ = nullptr;
   QDialog *remoteInviteDialog_ = nullptr;
   QDialog *callDialog_ = nullptr;

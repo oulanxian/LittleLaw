@@ -78,6 +78,12 @@ use crate::remote::{
     InputEvent, Modifiers, MouseButton, Permissions, RemoteController, RemoteHost, RemoteMessage,
     RequestOptions, SessionInfo,
 };
+use crate::remote_media::{NegotiatedCodec, QosSample, VideoCodec};
+use crate::remote_pipeline::{
+    BackpressureConfig, CapturedFrame, DataChannel, DataChannelConfig, EncodedFrame,
+    FrameSendOutcome, MediaReceiver, MediaSender, PassthroughEncoder, PayloadKind, PixelFormat,
+    ReceiveOutcome, ReceivedFrame, VideoEncoder,
+};
 use crate::remote_public::{
     self, AuditEvent, DeviceId, PublicController, PublicEvent, PublicHost, PublicOutcome,
 };
@@ -89,12 +95,6 @@ use crate::transfer::{
     MemorySink, MemorySinkState, MemorySource, PartFileSink, PathSource, ReceiveRequest,
     TransferConfig, TransferEvent, TransferFailReason, TransferManager, TransferOutcome,
     TransferProgress,
-};
-use crate::remote_media::{NegotiatedCodec, QosSample, VideoCodec};
-use crate::remote_pipeline::{
-    BackpressureConfig, CapturedFrame, DataChannel, DataChannelConfig, EncodedFrame,
-    FrameSendOutcome, MediaReceiver, MediaSender, PassthroughEncoder, PayloadKind,
-    PixelFormat, ReceiveOutcome, ReceivedFrame, VideoEncoder,
 };
 use crate::util::{base64_decode, base64_encode};
 use crate::webrtc_bridge::{
@@ -645,8 +645,7 @@ fn dispatch(engine: &Engine, request: &str) -> Result<Value> {
     let Some((module, name)) = method.split_once('.') else {
         return Err(Error::Arg("engine method needs module prefix"));
     };
-    if *lock(&engine.restart_required)
-        && !matches!(method.as_str(), "engine.info" | "backup.state")
+    if *lock(&engine.restart_required) && !matches!(method.as_str(), "engine.info" | "backup.state")
     {
         return Err(Error::Arg(
             "restart required after backup restore; engine state no longer matches disk",
@@ -872,10 +871,7 @@ fn drain_live_events(engine: &Engine, live: &LiveNode) -> Vec<Value> {
     drop(rx);
     for event in &raw {
         let signal = match event {
-            crate::engine::EngineEvent::Rendezvous(rendezvous::Event::Signal {
-                from,
-                payload,
-            })
+            crate::engine::EngineEvent::Rendezvous(rendezvous::Event::Signal { from, payload })
             | crate::engine::EngineEvent::PublicRendezvous(rendezvous::Event::Signal {
                 from,
                 payload,
@@ -910,9 +906,10 @@ fn drain_live_events(engine: &Engine, live: &LiveNode) -> Vec<Value> {
                     unknown: Vec::new(),
                 },
             )),
-            crate::engine::EngineEvent::Sync(
-                crate::sync::Event::CallCandidateReceived { peer_id, candidate },
-            ) => Some((
+            crate::engine::EngineEvent::Sync(crate::sync::Event::CallCandidateReceived {
+                peer_id,
+                candidate,
+            }) => Some((
                 peer_id.clone(),
                 Envelope {
                     id: String::new(),
@@ -1416,8 +1413,9 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
             let fingerprint = req_str(v, "expectedFingerprint")?.to_string();
             let live2 = live.clone();
             std::thread::spawn(move || {
-                let result =
-                    live2.node.deliver_answer_to(&host, port, &answer_blob, &fingerprint);
+                let result = live2
+                    .node
+                    .deliver_answer_to(&host, port, &answer_blob, &fingerprint);
                 lock(&live2.synthetic).push(obj(vec![
                     ("module", sv("pairing")),
                     ("type", sv("answerDeliveryResult")),
@@ -3379,9 +3377,11 @@ fn dispatch_transfer(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
 // + queuedSignals 如实标注,不假装已发出;transportRouted
 // =true 表示出站队列已全部交给中转传输(signals[] 只报本次
 // 新生成,壳不得再手动投递)。
-// 媒体帧管线经 remote.sendMediaFrame/receiveMediaFrame
-// 等帧进出 facade(见 remote 媒体帧节);真 DataChannel/
-// RTP 轨在壳侧(llwebrtc/平台 WebRTC)。
+// 媒体帧经 remote.sendMediaFrame 注入后自动跨设备投递:
+// 分片以 {kind:"remote_media",frameBase64} 走 DirectSignal
+// (直连)/rendezvous signal(中转),对端 route 入媒体
+// 接收端(frameLatest 拉取);壳有 DataChannel/RTP 时
+// mediaFrames 仍回壳,二选一防重复。
 
 /// 出站信令通道:已配对令牌密封 / 公网主控方向(主连接
 /// raw)/ 公网被控方向(别名连接 raw)。
@@ -3421,6 +3421,9 @@ struct RemoteFacade {
     media_sender: Option<MediaSender>,
     media_receiver: Option<MediaReceiver>,
     media_codec: Option<VideoCodec>,
+    /// 静图 codec(mediaConfigure codec=jpeg/png 时 Some,
+    /// 与 media_codec 互斥;收发端 still_image 门控)。
+    media_still: Option<PayloadKind>,
     media_allow_raw: bool,
     media_encode_hw: bool,
     media_decode_hw: bool,
@@ -3486,6 +3489,7 @@ impl RemoteFacade {
             media_sender: None,
             media_receiver: None,
             media_codec: Some(VideoCodec::Vp8),
+            media_still: None,
             media_allow_raw: false,
             media_encode_hw: false,
             media_decode_hw: false,
@@ -3514,8 +3518,11 @@ impl RemoteFacade {
         for msg in messages {
             match remote_signal_payload(msg) {
                 Ok(payload) => {
-                    self.outbox
-                        .push((to_peer_id.to_string(), payload.clone(), SignalChannel::Paired));
+                    self.outbox.push((
+                        to_peer_id.to_string(),
+                        payload.clone(),
+                        SignalChannel::Paired,
+                    ));
                     self.report_signals.push((to_peer_id.to_string(), payload));
                 }
                 Err(_) => {}
@@ -3529,7 +3536,8 @@ impl RemoteFacade {
         for sig in &outcome.send {
             self.outbox
                 .push((sig.to.clone(), sig.payload.clone(), channel));
-            self.report_signals.push((sig.to.clone(), sig.payload.clone()));
+            self.report_signals
+                .push((sig.to.clone(), sig.payload.clone()));
         }
     }
 
@@ -3604,9 +3612,7 @@ fn parse_permissions(v: Option<&Value>) -> (bool, Permissions) {
                             | Permissions::CLIPBOARD_TO_CONTROLLER
                     }
                     "clipboardToHost" => perms = perms | Permissions::CLIPBOARD_TO_HOST,
-                    "clipboardToController" => {
-                        perms = perms | Permissions::CLIPBOARD_TO_CONTROLLER
-                    }
+                    "clipboardToController" => perms = perms | Permissions::CLIPBOARD_TO_CONTROLLER,
                     "file" | "fileDrop" => perms = perms | Permissions::FILE_DROP,
                     _ => {}
                 }
@@ -3733,6 +3739,9 @@ fn is_call_signal(payload: &Value) -> bool {
 /// signal 载荷统一路由(中转 signal 与直连 DirectSignal
 /// 共用):kind=remote→远控状态机,kind=call→通话桥
 /// (envelopeBase64 为 Call* 信封,无直连时经中转响铃),
+/// kind=remote_media→远控媒体接收端(分片入队,
+/// remoteMediaFrame 事件 + frameLatest 拉取),
+/// kind=call_media→通话媒体解封(callMediaFrame 事件),
 /// kind=remote_public→公网远控。未识别返回空,调用方
 /// 按原始事件上报。
 fn route_signal_payload(engine: &Engine, from: &str, payload: &Value) -> Vec<Value> {
@@ -3752,6 +3761,73 @@ fn route_signal_payload(engine: &Engine, from: &str, payload: &Value) -> Vec<Val
                 ("type", sv("callSignalDropped")),
                 ("peerId", sv(from)),
                 ("message", sv("bad call signal envelope")),
+            ])],
+        };
+    }
+    if payload.get("kind").and_then(|k| k.as_str()) == Some("remote_media") {
+        let frame = payload
+            .get("frameBase64")
+            .and_then(|x| x.as_str())
+            .and_then(|b64| base64_decode(b64).ok());
+        let Some(frame) = frame else {
+            return vec![remote_event(vec![
+                ("type", sv("remoteMediaDropped")),
+                ("peerId", sv(from)),
+                ("message", sv("bad remote_media frameBase64")),
+            ])];
+        };
+        let mut remote = lock(&engine.remote);
+        // 只收当前主控会话对端的画面帧(session_id 门控
+        // 在 pipeline 内再验一层)。
+        if let Some(expected) = remote.controller_peer_id.as_deref() {
+            if expected != from {
+                return vec![remote_event(vec![
+                    ("type", sv("remoteMediaDropped")),
+                    ("peerId", sv(from)),
+                    ("message", sv("remote_media from non-session peer")),
+                ])];
+            }
+        }
+        return match receive_remote_media_frame(&mut remote, &frame, now_ms()) {
+            Ok((_, _, events)) => events,
+            Err(e) => vec![remote_event(vec![
+                ("type", sv("remoteMediaDropped")),
+                ("peerId", sv(from)),
+                ("message", sv(&format!("{e}"))),
+            ])],
+        };
+    }
+    if payload.get("kind").and_then(|k| k.as_str()) == Some("call_media") {
+        let frame = payload
+            .get("frameBase64")
+            .and_then(|x| x.as_str())
+            .and_then(|b64| base64_decode(b64).ok());
+        let Some(frame) = frame else {
+            return vec![obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callMediaDropped")),
+                ("peerId", sv(from)),
+                ("message", sv("bad call_media frameBase64")),
+            ])];
+        };
+        let mut call = lock(&engine.call);
+        if let Some(expected) = call.peer_id.as_deref() {
+            if expected != from {
+                return vec![obj(vec![
+                    ("module", sv("call")),
+                    ("type", sv("callMediaDropped")),
+                    ("peerId", sv(from)),
+                    ("message", sv("call_media from non-call peer")),
+                ])];
+            }
+        }
+        return match receive_call_media_frame(&mut call, &frame, now_ms()) {
+            Ok((_, _, events)) => events,
+            Err(e) => vec![obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callMediaDropped")),
+                ("peerId", sv(from)),
+                ("message", sv(&format!("{e}"))),
             ])],
         };
     }
@@ -3784,14 +3860,8 @@ fn input_event_json(event: &InputEvent) -> Value {
         pairs.push(("displayId", iv(display_id as i64)));
         pairs.push(("xMicro", iv(x as i64)));
         pairs.push(("yMicro", iv(y as i64)));
-        pairs.push((
-            "x",
-            Value::Num(format!("{:.6}", remote::micro_to_norm(x))),
-        ));
-        pairs.push((
-            "y",
-            Value::Num(format!("{:.6}", remote::micro_to_norm(y))),
-        ));
+        pairs.push(("x", Value::Num(format!("{:.6}", remote::micro_to_norm(x)))));
+        pairs.push(("y", Value::Num(format!("{:.6}", remote::micro_to_norm(y)))));
     };
     match event {
         InputEvent::MouseMove { display_id, x, y } => coord(&mut pairs, *display_id, *x, *y),
@@ -3864,11 +3934,7 @@ fn input_event_json(event: &InputEvent) -> Value {
     obj(pairs)
 }
 
-fn host_event_json(
-    engine: &Engine,
-    remote: &RemoteFacade,
-    event: &HostEvent,
-) -> Value {
+fn host_event_json(engine: &Engine, remote: &RemoteFacade, event: &HostEvent) -> Value {
     let peer_id = |fp: &str| {
         peer_id_of_fingerprint(engine, fp)
             .or_else(|| remote.host_peer_id.clone())
@@ -3927,11 +3993,11 @@ fn host_event_json(
         HostEvent::SessionStarted(info) => remote_event(vec![
             ("type", sv("remoteAccepted")),
             ("role", sv("host")),
+            ("peerId", peer_id(&info.peer_fingerprint)),
             (
-                "peerId",
-                peer_id(&info.peer_fingerprint),
+                "session",
+                session_json(info, remote.host_peer_id.as_deref()),
             ),
-            ("session", session_json(info, remote.host_peer_id.as_deref())),
         ]),
         HostEvent::SessionEnded {
             session_id,
@@ -4057,6 +4123,37 @@ fn controller_event_json(
             ("peerId", peer_id),
             ("message", sv(detail)),
         ]),
+    }
+}
+
+/// 媒体帧信令载荷:remote_media 的 frameBase64 为 LLRM
+/// 分片字节,call_media 为 LLCM 整帧字节;与 kind=remote/
+/// call 同走 DirectSignal(直连)/rendezvous signal(中转
+/// 令牌密封)双通道。分片上限 64KiB,base64 后远低于
+/// 中转 256KiB data 配额,逐分片一条 signal 不超限。
+fn media_signal_payload(kind: &str, frame: &[u8]) -> Value {
+    obj(vec![
+        ("kind", sv(kind)),
+        ("v", iv(1)),
+        ("frameBase64", sv(&base64_encode(frame))),
+    ])
+}
+
+/// transport 模式媒体 signal 真投递:活直连优先
+/// (DirectSignal),无直连走中转 send_signal 同载荷,
+/// 只投一条通道防重复帧。返回 "direct"|"relay"|
+/// "undelivered";sans-IO 返回 None,由调用方入队/
+/// 交壳(signals[]/frames[]),标注 transport="queued"。
+/// 媒体是实时流:投不出去直接丢,不排队等重连补发
+/// 过期帧(下帧自然覆盖)。
+fn deliver_media_signal_live(engine: &Engine, to: &str, payload: &Value) -> Option<&'static str> {
+    let live = engine.live.as_ref()?;
+    if live.node.send_direct_signal(to, payload) {
+        Some("direct")
+    } else if live.node.send_signal(to, payload).is_ok() {
+        Some("relay")
+    } else {
+        Some("undelivered")
     }
 }
 
@@ -4251,14 +4348,10 @@ fn handle_remote_signal(
     events
 }
 
-
 /// 公网事件 JSON(module=remote,public=true 与已配对
 /// 事件区分;type 以 public 前缀或复用 remote* 终态)。
 fn public_event_json(engine: &Engine, remote: &RemoteFacade, event: &PublicEvent) -> Value {
-    let target_wire = remote
-        .public_controller
-        .as_ref()
-        .map(|c| c.target().wire());
+    let target_wire = remote.public_controller.as_ref().map(|c| c.target().wire());
     let with_public = |mut v: Value, peer_id: Option<String>| -> Value {
         if let Value::Object(pairs) = &mut v {
             pairs.retain(|(k, _)| k != "peerId" && k != "public");
@@ -4362,12 +4455,7 @@ fn public_event_json(engine: &Engine, remote: &RemoteFacade, event: &PublicEvent
 
 /// 入站公网信令:按 role 路由被控/主控状态机,回应入队
 /// (被控走别名通道,主控走主连接),冲刷归调用方。
-fn handle_public_signal(
-    engine: &Engine,
-    from: &str,
-    payload: &Value,
-    now: i64,
-) -> Vec<Value> {
+fn handle_public_signal(engine: &Engine, from: &str, payload: &Value, now: i64) -> Vec<Value> {
     let mut remote = lock(&engine.remote);
     // 已配对远控占用时公网拨号回 busy(双会话互斥)。
     let paired_busy =
@@ -4457,10 +4545,7 @@ fn public_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
                 Some(p) => obj(vec![
                     ("requestId", uv(p.request.request_id)),
                     ("peerName", sv(&p.request.controller_name)),
-                    (
-                        "peerFingerprint",
-                        sv(&p.request.controller_fingerprint),
-                    ),
+                    ("peerFingerprint", sv(&p.request.controller_fingerprint)),
                     ("safetyCode", sv(&p.safety_code)),
                     ("shortFingerprint", sv(&p.short_fingerprint)),
                     ("deadlineMs", iv(p.deadline_ms)),
@@ -4564,8 +4649,7 @@ fn remote_tick(engine: &Engine, now: i64) -> Vec<Value> {
         events.push(controller_event_json(engine, &remote, e));
         if matches!(
             e,
-            ControllerEvent::SessionEnded { .. }
-                | ControllerEvent::RequestTimedOut { .. }
+            ControllerEvent::SessionEnded { .. } | ControllerEvent::RequestTimedOut { .. }
         ) {
             remote.controller_peer_id = None;
         }
@@ -4700,34 +4784,34 @@ fn qt_key_to_hid(key: i64) -> Option<u32> {
     let usage = match key {
         0x41..=0x5a => 0x04 + (key - 0x41) as u32, // A..Z
         0x31..=0x39 => 0x1e + (key - 0x31) as u32, // 1..9
-        0x30 => 0x27,                             // 0
-        0x0100_0000 => 0x29,                      // Escape
-        0x0100_0001 => 0x2b,                      // Tab
-        0x0100_0003 => 0x2a,                      // Backspace
-        0x0100_0004 | 0x0100_0005 => 0x28,        // Return/Enter
-        0x0100_0006 => 0x49,                      // Insert
-        0x0100_0007 => 0x4c,                      // Delete
-        0x0100_0010 => 0x4a,                      // Home
-        0x0100_0011 => 0x4d,                      // End
-        0x0100_0012 => 0x50,                      // Left
-        0x0100_0013 => 0x52,                      // Up
-        0x0100_0014 => 0x4f,                      // Right
-        0x0100_0015 => 0x51,                      // Down
-        0x0100_0016 => 0x4b,                      // PageUp
-        0x0100_0017 => 0x4e,                      // PageDown
+        0x30 => 0x27,                              // 0
+        0x0100_0000 => 0x29,                       // Escape
+        0x0100_0001 => 0x2b,                       // Tab
+        0x0100_0003 => 0x2a,                       // Backspace
+        0x0100_0004 | 0x0100_0005 => 0x28,         // Return/Enter
+        0x0100_0006 => 0x49,                       // Insert
+        0x0100_0007 => 0x4c,                       // Delete
+        0x0100_0010 => 0x4a,                       // Home
+        0x0100_0011 => 0x4d,                       // End
+        0x0100_0012 => 0x50,                       // Left
+        0x0100_0013 => 0x52,                       // Up
+        0x0100_0014 => 0x4f,                       // Right
+        0x0100_0015 => 0x51,                       // Down
+        0x0100_0016 => 0x4b,                       // PageUp
+        0x0100_0017 => 0x4e,                       // PageDown
         0x0100_0030..=0x0100_003b => 0x3a + (key - 0x0100_0030) as u32, // F1..F12
-        0x20 => 0x2c,                             // Space
-        0x2d => 0x2d,                             // -
-        0x3d => 0x2e,                             // =
-        0x5b => 0x2f,                             // [
-        0x5d => 0x30,                             // ]
-        0x5c => 0x31,                             // backslash
-        0x3b => 0x33,                             // ;
-        0x27 => 0x34,                             // '
-        0x60 => 0x35,                             // `
-        0x2c => 0x36,                             // ,
-        0x2e => 0x37,                             // .
-        0x2f => 0x38,                             // /
+        0x20 => 0x2c,                              // Space
+        0x2d => 0x2d,                              // -
+        0x3d => 0x2e,                              // =
+        0x5b => 0x2f,                              // [
+        0x5d => 0x30,                              // ]
+        0x5c => 0x31,                              // backslash
+        0x3b => 0x33,                              // ;
+        0x27 => 0x34,                              // '
+        0x60 => 0x35,                              // `
+        0x2c => 0x36,                              // ,
+        0x2e => 0x37,                              // .
+        0x2f => 0x38,                              // /
         _ => return None,
     };
     Some((0x07 << 16) | usage)
@@ -4775,15 +4859,17 @@ fn parse_input_event(v: &Value) -> Result<InputEvent> {
     let kind = req_str(v, "kind")?;
     let display_id = opt_i64(v, "displayId", 0).clamp(0, 65535) as u16;
     let xy = |v: &Value| -> Result<(u32, u32)> {
-        Ok((coord_micro(v, "x", "xMicro")?, coord_micro(v, "y", "yMicro")?))
+        Ok((
+            coord_micro(v, "x", "xMicro")?,
+            coord_micro(v, "y", "yMicro")?,
+        ))
     };
     match kind {
         "pointerMove" | "mouseMove" | "move" => {
             let (x, y) = xy(v)?;
             Ok(InputEvent::MouseMove { display_id, x, y })
         }
-        "pointerDown" | "mouseDown" | "buttonDown" | "pointerUp" | "mouseUp"
-        | "buttonUp" => {
+        "pointerDown" | "mouseDown" | "buttonDown" | "pointerUp" | "mouseUp" | "buttonUp" => {
             let (x, y) = xy(v)?;
             Ok(InputEvent::MouseButton {
                 display_id,
@@ -4814,8 +4900,7 @@ fn parse_input_event(v: &Value) -> Result<InputEvent> {
             })
         }
         "keyDown" | "keyUp" | "key" => {
-            let pressed = kind != "keyUp"
-                && !matches!(v.get("pressed"), Some(Value::Bool(false)));
+            let pressed = kind != "keyUp" && !matches!(v.get("pressed"), Some(Value::Bool(false)));
             let code = v
                 .get("code")
                 .or_else(|| v.get("hidCode"))
@@ -4894,13 +4979,15 @@ fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
         ("state", sv(remote.state_str())),
         (
             "role",
-            sv(if host_session.is_some() || remote.host.pending_request().is_some() {
-                "host"
-            } else if ctrl_session.is_some() || remote.controller.is_waiting() {
-                "controller"
-            } else {
-                "idle"
-            }),
+            sv(
+                if host_session.is_some() || remote.host.pending_request().is_some() {
+                    "host"
+                } else if ctrl_session.is_some() || remote.controller.is_waiting() {
+                    "controller"
+                } else {
+                    "idle"
+                },
+            ),
         ),
         (
             "peerId",
@@ -5049,10 +5136,8 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 remote.platform_capability,
             );
             cfg.displays = remote.displays.clone();
-            cfg.allowed_permissions = parse_permissions(
-                v.get("allowedPermissions").or_else(|| v.get("permissions")),
-            )
-            .1;
+            cfg.allowed_permissions =
+                parse_permissions(v.get("allowedPermissions").or_else(|| v.get("permissions"))).1;
             remote.host.update_config(cfg.clone())?;
             remote.public_host.update_host_config(cfg)?;
             Ok(remote_outcome(engine, &mut remote, Vec::new(), Vec::new()))
@@ -5125,9 +5210,7 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let to_peer = remote
                 .host_peer_id
                 .clone()
-                .or_else(|| {
-                    peer_id_of_fingerprint(engine, &pending.request.controller_fingerprint)
-                })
+                .or_else(|| peer_id_of_fingerprint(engine, &pending.request.controller_fingerprint))
                 .ok_or(Error::Arg("pending request peer unknown"))?;
             let out = if accept {
                 // 按壳 permissions 收紧授予:input=false 降
@@ -5295,10 +5378,7 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             ))
         }
         "publicEnable" => {
-            let require_click = !matches!(
-                v.get("requireClickConfirm"),
-                Some(Value::Bool(false))
-            );
+            let require_click = !matches!(v.get("requireClickConfirm"), Some(Value::Bool(false)));
             let url = opt_str(v, "url")
                 .unwrap_or(remote_public::PUBLIC_RELAY_URL)
                 .to_string();
@@ -5311,18 +5391,13 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 remote.platform_capability,
             );
             cfg.displays = remote.displays.clone();
-            cfg.allowed_permissions = parse_permissions(
-                v.get("allowedPermissions").or_else(|| v.get("permissions")),
-            )
-            .1;
+            cfg.allowed_permissions =
+                parse_permissions(v.get("allowedPermissions").or_else(|| v.get("permissions"))).1;
             remote.public_host.update_host_config(cfg)?;
             let (code, expires) = remote.public_host.issue_code(now)?;
             let mut extra = vec![
                 ("publicId", sv(&remote.public_host.public_id().display())),
-                (
-                    "publicIdWire",
-                    sv(&remote.public_host.public_id().wire()),
-                ),
+                ("publicIdWire", sv(&remote.public_host.public_id().wire())),
                 ("code", sv(&code)),
                 ("codeExpiresMs", iv(expires)),
                 ("requireClickConfirm", bv(require_click)),
@@ -5335,10 +5410,8 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             } else {
                 if remote.public_alias.is_none() {
                     let alias = remote_public::alias_identity(&engine.identity)?;
-                    remote.public_alias = Some(RendezvousClient::new(
-                        alias,
-                        RendezvousConfig::default(),
-                    )?);
+                    remote.public_alias =
+                        Some(RendezvousClient::new(alias, RendezvousConfig::default())?);
                 }
                 let out = remote
                     .public_alias
@@ -5379,11 +5452,7 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             } else if remote.public_alias.is_some() {
                 // 先冲刷 End 帧(须回壳写 WS)再停别名状态机。
                 let mut frames = flush_outbox_locked(engine, &mut remote);
-                let out = remote
-                    .public_alias
-                    .as_mut()
-                    .expect("alias present")
-                    .stop();
+                let out = remote.public_alias.as_mut().expect("alias present").stop();
                 frames.extend(out.frames);
                 extra.push(("aliasFrames", frames_json(&frames)));
                 extra.push(("aliasActions", actions_json(&out.actions)));
@@ -5486,13 +5555,8 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 let out = lock(&engine.rendezvous).subscribe_ids(std::slice::from_ref(&wire));
                 subscribe_frames = out.frames;
             }
-            let (ctrl, dial_out) = PublicController::dial(
-                engine.identity.clone(),
-                target,
-                &code,
-                options,
-                now,
-            )?;
+            let (ctrl, dial_out) =
+                PublicController::dial(engine.identity.clone(), target, &code, options, now)?;
             remote.public_controller = Some(ctrl);
             remote.queue_public(&dial_out, SignalChannel::PublicMain);
             let mut extra = vec![
@@ -5671,8 +5735,8 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     ("event", rendezvous_event_json(e)),
                 ]));
             }
-            let paired_busy = remote.host.pending_request().is_some()
-                || remote.host.session_info().is_some();
+            let paired_busy =
+                remote.host.pending_request().is_some() || remote.host.session_info().is_some();
             remote.public_host.set_external_busy(paired_busy);
             for (from, payload) in pending_signals {
                 let out = remote.public_host.on_signal(&from, &payload, now);
@@ -6077,8 +6141,11 @@ fn dispatch_rendezvous(engine: &Engine, name: &str, v: &Value) -> Result<Value> 
 // 是内核状态 + callMediaChanged 事件,壳据此开关本地轨
 // (enabled=false)。无 RTP 轨的壳可用编码帧信封兜底:
 // call.sendMediaFrame 把一帧已编码音/视频封成 LLCM 信封
-// 字节交壳经 DataChannel 发送,call.receiveMediaFrame 解
-// 封出 callMediaFrame 事件(序号/静音/关摄像头门控在内核)。
+// 并自动以 {kind:"call_media",frameBase64} 投通话对端
+// (直连 DirectSignal/中转 signal),对端 route 解封出
+// callMediaFrame 事件;call.receiveMediaFrame 为壳自备
+// DataChannel 时的等价入口(序号/静音/关摄像头门控
+// 在内核)。
 
 /// 通话 facade 状态:桥状态机 + 媒体开关 + 帧序号。
 struct CallFacade {
@@ -6094,6 +6161,11 @@ struct CallFacade {
     last_reason: Option<String>,
     media_seq: [u64; 2],
     media_recv_seq: [u64; 2],
+    /// 最近收到媒体帧时刻(callMediaFrame 产出时更新;
+    /// 壳据此判"已接通但没声音/画面"与真断流)。
+    last_media_at_ms: Option<i64>,
+    /// 本通通话累计收到媒体帧数(新通话清零,结束保留)。
+    media_frames_received: u64,
     /// 占位响铃 offer 截止(generation, due_ms):壳在宽限
     /// 内回报真实 localOffer 则取消;到期仍无 SDP 时门面
     /// 自发空 SDP offer 让对方响铃(现壳只调 call.request,
@@ -6120,6 +6192,8 @@ impl CallFacade {
             last_reason: None,
             media_seq: [0, 0],
             media_recv_seq: [0, 0],
+            last_media_at_ms: None,
+            media_frames_received: 0,
             ring_offer_due: None,
             ring_answer_due: None,
         }
@@ -6160,15 +6234,9 @@ impl CallFacade {
                         self.call_id = Some(o.call_id.clone());
                         self.video = o.video;
                     }
-                    Some(Payload::CallAnswer(a)) => {
-                        self.call_id = Some(a.call_id.clone())
-                    }
-                    Some(Payload::CallCandidate(c)) => {
-                        self.call_id = Some(c.call_id.clone())
-                    }
-                    Some(Payload::CallEnd(e)) => {
-                        self.call_id = Some(e.call_id.clone())
-                    }
+                    Some(Payload::CallAnswer(a)) => self.call_id = Some(a.call_id.clone()),
+                    Some(Payload::CallCandidate(c)) => self.call_id = Some(c.call_id.clone()),
+                    Some(Payload::CallEnd(e)) => self.call_id = Some(e.call_id.clone()),
                     _ => {}
                 }
             }
@@ -6203,6 +6271,8 @@ impl CallFacade {
                     CallState::Outgoing | CallState::Incoming => {
                         self.last_reason = None;
                         self.active_since_ms = None;
+                        self.last_media_at_ms = None;
+                        self.media_frames_received = 0;
                     }
                     _ => {}
                 }
@@ -6225,18 +6295,43 @@ impl CallFacade {
     }
 }
 
+/// 通话阶段(壳 UI 直接展示):phase 英文枚举 +
+/// phaseLabel 中文。ended 后 bridge 回 idle,靠保留的
+/// callId+lastReason 区分"已结束"与从未通话。
+fn call_phase(call: &CallFacade) -> (&'static str, &'static str) {
+    match call.bridge.call_state() {
+        CallState::Outgoing => ("calling", "呼叫中"),
+        CallState::Incoming => ("ringing", "响铃"),
+        CallState::Connecting => ("connecting", "连接中"),
+        CallState::Active => ("connected", "已接通"),
+        CallState::Ended => ("ended", "已结束"),
+        CallState::Idle => {
+            if call.call_id.is_some() && call.last_reason.is_some() {
+                ("ended", "已结束")
+            } else {
+                ("idle", "空闲")
+            }
+        }
+    }
+}
+
 fn call_state_json(call: &CallFacade) -> Value {
+    let (phase, phase_label) = call_phase(call);
     obj(vec![
         ("state", sv(call.state_str())),
+        ("phase", sv(phase)),
+        ("phaseLabel", sv(phase_label)),
+        (
+            "lastMediaAtMs",
+            call.last_media_at_ms.map(iv).unwrap_or(Value::Null),
+        ),
+        ("mediaFramesReceived", uv(call.media_frames_received)),
         ("peerId", opt_sv(&call.peer_id)),
         ("callId", opt_sv(&call.call_id)),
         ("video", bv(call.video)),
         ("muted", bv(call.muted)),
         ("cameraOff", bv(call.camera_off)),
-        (
-            "generation",
-            call.generation.map(uv).unwrap_or(Value::Null),
-        ),
+        ("generation", call.generation.map(uv).unwrap_or(Value::Null)),
         (
             "activeSinceMs",
             call.active_since_ms.map(iv).unwrap_or(Value::Null),
@@ -6459,20 +6554,14 @@ fn call_outcome(
                 }
                 outgoing.push(obj(vec![
                     ("peerId", sv(peer_id)),
-                    (
-                        "envelopeBase64",
-                        sv(&base64_encode(&envelope.encode())),
-                    ),
+                    ("envelopeBase64", sv(&base64_encode(&envelope.encode()))),
                     ("mailboxSafe", bv(false)),
                     ("delivered", bv(delivered)),
                 ]));
             }
             BridgeOutgoing::RendezvousSignal { peer_id, payload } => {
                 all_delivered = false;
-                signals.push(obj(vec![
-                    ("to", sv(peer_id)),
-                    ("payload", payload.clone()),
-                ]));
+                signals.push(obj(vec![("to", sv(peer_id)), ("payload", payload.clone())]));
             }
             BridgeOutgoing::DataChannelFrame {
                 peer_id,
@@ -6595,9 +6684,7 @@ fn handle_call_envelope(
             ]));
         }
     }
-    if engine.live.is_some()
-        && matches!(outcome.get("transportRouted"), Some(Value::Bool(false)))
-    {
+    if engine.live.is_some() && matches!(outcome.get("transportRouted"), Some(Value::Bool(false))) {
         events.push(obj(vec![
             ("module", sv("call")),
             ("type", sv("callSignalUndelivered")),
@@ -6698,7 +6785,8 @@ fn call_tick(engine: &Engine, now: i64) -> Vec<Value> {
 
 // ------------------------------------------------ 通话媒体帧信封 LLCM
 //
-// 无 RTP 轨时的编码帧兜底通道(壳经 DataChannel 搬运):
+// 无 RTP 轨时的编码帧兜底通道(内核经 call_media 信令
+// 自动搬运,壳 DataChannel 搬运为兼容路径):
 // magic "LLCM" + ver u8=1 + kind u8(1=audio,2=video) +
 // flags u8(bit0=keyframe) + seq u64LE + timestampMs i64LE +
 // width u16LE + height u16LE + codecLen u8 + codec UTF-8 +
@@ -6706,6 +6794,66 @@ fn call_tick(engine: &Engine, now: i64) -> Vec<Value> {
 // 建 PC 后媒体不经内核),本信封只做帧进出门控与序号。
 
 const CALL_MEDIA_MAGIC: &[u8; 4] = b"LLCM";
+
+/// 解封一帧 LLCM(call.receiveMediaFrame 与 route
+/// kind=call_media 共用):状态/序号门控通过后产
+/// callMediaFrame 事件并更新 lastMediaAtMs/
+/// mediaFramesReceived。返回 (accepted, droppedReason,
+/// events);信封格式坏返回 Err。
+fn receive_call_media_frame(
+    call: &mut CallFacade,
+    frame: &[u8],
+    now: i64,
+) -> Result<(bool, Option<&'static str>, Vec<Value>)> {
+    if frame.len() < 28 || &frame[0..4] != CALL_MEDIA_MAGIC || frame[4] != 1 {
+        return Err(Error::Format("bad call media frame envelope"));
+    }
+    let kind_idx = match frame[5] {
+        1 => 0usize,
+        2 => 1usize,
+        _ => return Err(Error::Format("bad call media kind")),
+    };
+    let keyframe = frame[6] & 1 == 1;
+    let seq = u64::from_le_bytes(frame[7..15].try_into().unwrap());
+    let timestamp_ms = i64::from_le_bytes(frame[15..23].try_into().unwrap());
+    let width = u16::from_le_bytes(frame[23..25].try_into().unwrap());
+    let height = u16::from_le_bytes(frame[25..27].try_into().unwrap());
+    let codec_len = frame[27] as usize;
+    if frame.len() < 28 + codec_len {
+        return Err(Error::Format("call media frame truncated"));
+    }
+    let codec = String::from_utf8_lossy(&frame[28..28 + codec_len]).into_owned();
+    let payload = &frame[28 + codec_len..];
+    let state = call.bridge.call_state();
+    let dropped = if !matches!(state, CallState::Connecting | CallState::Active) {
+        Some("notInCall")
+    } else if seq <= call.media_recv_seq[kind_idx] {
+        Some("staleSequence")
+    } else {
+        None
+    };
+    if let Some(reason) = dropped {
+        return Ok((false, Some(reason), Vec::new()));
+    }
+    call.media_recv_seq[kind_idx] = seq;
+    call.last_media_at_ms = Some(now);
+    call.media_frames_received += 1;
+    let event = obj(vec![
+        ("module", sv("call")),
+        ("type", sv("callMediaFrame")),
+        ("kind", sv(if kind_idx == 0 { "audio" } else { "video" })),
+        ("codec", sv(&codec)),
+        ("keyframe", bv(keyframe)),
+        ("sequence", uv(seq)),
+        ("timestampMs", iv(timestamp_ms)),
+        ("width", iv(width as i64)),
+        ("height", iv(height as i64)),
+        ("payloadBase64", sv(&base64_encode(payload))),
+        ("peerId", opt_sv(&call.peer_id)),
+        ("callId", opt_sv(&call.call_id)),
+    ]);
+    Ok((true, None, vec![event]))
+}
 
 fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
     let now = now_of(v);
@@ -6732,9 +6880,7 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let call_id = opt_str(v, "callId")
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    format!("call-{}-{:08x}", now, rand_of(v))
-                });
+                .unwrap_or_else(|| format!("call-{}-{:08x}", now, rand_of(v)));
             let peer_online = match v.get("peerOnline") {
                 Some(Value::Bool(b)) => *b,
                 _ => match &engine.live {
@@ -6954,22 +7100,21 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         "localCandidate" => {
             let generation = req_i64(v, "generation")?.max(0) as u64;
             // candidate 可为字符串或 {candidate,sdpMid,sdpMLineIndex}。
-            let (candidate, sdp_mid, sdp_mline_index) =
-                match v.get("candidate") {
-                    Some(Value::Object(_)) => {
-                        let c = v.get("candidate").unwrap();
-                        (
-                            opt_str(c, "candidate").unwrap_or("").to_string(),
-                            opt_str(c, "sdpMid").unwrap_or("").to_string(),
-                            opt_i64(c, "sdpMLineIndex", 0),
-                        )
-                    }
-                    _ => (
-                        opt_str(v, "candidate").unwrap_or("").to_string(),
-                        opt_str(v, "sdpMid").unwrap_or("").to_string(),
-                        opt_i64(v, "sdpMLineIndex", 0),
-                    ),
-                };
+            let (candidate, sdp_mid, sdp_mline_index) = match v.get("candidate") {
+                Some(Value::Object(_)) => {
+                    let c = v.get("candidate").unwrap();
+                    (
+                        opt_str(c, "candidate").unwrap_or("").to_string(),
+                        opt_str(c, "sdpMid").unwrap_or("").to_string(),
+                        opt_i64(c, "sdpMLineIndex", 0),
+                    )
+                }
+                _ => (
+                    opt_str(v, "candidate").unwrap_or("").to_string(),
+                    opt_str(v, "sdpMid").unwrap_or("").to_string(),
+                    opt_i64(v, "sdpMLineIndex", 0),
+                ),
+            };
             let mut call = lock(&engine.call);
             let out = call.bridge.local_call_candidate(
                 generation,
@@ -7024,18 +7169,13 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     "answer" => Payload::CallAnswer(CallAnswer {
                         call_id,
                         sdp: opt_str(v, "sdp").unwrap_or("").to_string(),
-                        accepted: !matches!(
-                            v.get("accepted"),
-                            Some(Value::Bool(false))
-                        ),
+                        accepted: !matches!(v.get("accepted"), Some(Value::Bool(false))),
                         present: 0,
                         unknown: Vec::new(),
                     }),
                     "candidate" => Payload::CallCandidate(CallCandidate {
                         call_id,
-                        candidate: opt_str(v, "candidate")
-                            .unwrap_or("")
-                            .to_string(),
+                        candidate: opt_str(v, "candidate").unwrap_or("").to_string(),
                         sdp_mid: opt_str(v, "sdpMid").unwrap_or("").to_string(),
                         sdp_mline_index: opt_i64(v, "sdpMLineIndex", 0) as i32,
                         present: 0,
@@ -7043,9 +7183,7 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     }),
                     "end" => Payload::CallEnd(CallEnd {
                         call_id,
-                        reason: opt_str(v, "reason")
-                            .unwrap_or("hangup")
-                            .to_string(),
+                        reason: opt_str(v, "reason").unwrap_or("hangup").to_string(),
                         present: 0,
                         unknown: Vec::new(),
                     }),
@@ -7092,8 +7230,7 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 .to_string();
             let mut call = lock(&engine.call);
             let state = call.bridge.call_state();
-            let dropped = if !matches!(state, CallState::Connecting | CallState::Active)
-            {
+            let dropped = if !matches!(state, CallState::Connecting | CallState::Active) {
                 Some("notInCall")
             } else if kind_idx == 0 && call.muted {
                 Some("muted")
@@ -7128,6 +7265,29 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             frame.push(codec.len() as u8);
             frame.extend_from_slice(codec.as_bytes());
             frame.extend_from_slice(&payload);
+            // LLCM 帧自动跨设备投递(壳无 DataChannel 时
+            // 不再只回壳):{kind:"call_media",frameBase64}
+            // 投通话对端,transport 直连优先/中转兜底;
+            // sans-IO 经 signals[] 交壳路由(queued)。
+            // frameBase64 仍回壳兼容 DataChannel 壳
+            // (双通道对端靠 sequence 水位去重,二选一)。
+            let peer_id = call.peer_id.clone();
+            let (delivered, transport, signals) = match peer_id.as_deref() {
+                Some(peer) => {
+                    let payload = media_signal_payload("call_media", &frame);
+                    match deliver_media_signal_live(engine, peer, &payload) {
+                        Some("direct") => (true, "direct", Vec::new()),
+                        Some("relay") => (true, "relay", Vec::new()),
+                        Some(_) => (false, "undelivered", Vec::new()),
+                        None => (
+                            false,
+                            "queued",
+                            vec![obj(vec![("to", sv(peer)), ("payload", payload)])],
+                        ),
+                    }
+                }
+                None => (false, "undelivered", Vec::new()),
+            };
             Ok(empty_outcome(vec![
                 ("ok", bv(true)),
                 ("accepted", bv(true)),
@@ -7136,79 +7296,39 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 ("sequence", uv(seq)),
                 ("keyframe", bv(keyframe)),
                 ("frameBase64", sv(&base64_encode(&frame))),
+                ("delivered", bv(delivered)),
+                ("transport", sv(transport)),
+                ("transportRouted", bv(delivered)),
+                ("signals", Value::Array(signals)),
+                (
+                    "peerId",
+                    peer_id.as_ref().map(|id| sv(id)).unwrap_or(Value::Null),
+                ),
                 ("call", call_state_json(&call)),
             ]))
         }
         "receiveMediaFrame" => {
             let frame = req_b64(v, "frameBase64")?;
-            if frame.len() < 28 || &frame[0..4] != CALL_MEDIA_MAGIC || frame[4] != 1 {
-                return Err(Error::Format("bad call media frame envelope"));
-            }
-            let kind_idx = match frame[5] {
-                1 => 0usize,
-                2 => 1usize,
-                _ => return Err(Error::Format("bad call media kind")),
-            };
-            let keyframe = frame[6] & 1 == 1;
-            let seq = u64::from_le_bytes(frame[7..15].try_into().unwrap());
-            let timestamp_ms =
-                i64::from_le_bytes(frame[15..23].try_into().unwrap());
-            let width = u16::from_le_bytes(frame[23..25].try_into().unwrap());
-            let height = u16::from_le_bytes(frame[25..27].try_into().unwrap());
-            let codec_len = frame[27] as usize;
-            if frame.len() < 28 + codec_len {
-                return Err(Error::Format("call media frame truncated"));
-            }
-            let codec = String::from_utf8_lossy(&frame[28..28 + codec_len])
-                .into_owned();
-            let payload = &frame[28 + codec_len..];
             let mut call = lock(&engine.call);
-            let state = call.bridge.call_state();
-            let dropped = if !matches!(state, CallState::Connecting | CallState::Active)
-            {
-                Some("notInCall")
-            } else if seq <= call.media_recv_seq[kind_idx] {
-                Some("staleSequence")
-            } else {
-                None
-            };
-            if let Some(reason) = dropped {
-                return Ok(empty_outcome(vec![
-                    ("ok", bv(true)),
-                    ("accepted", bv(false)),
-                    ("droppedReason", sv(reason)),
-                    ("call", call_state_json(&call)),
-                ]));
+            let (accepted, dropped_reason, events) =
+                receive_call_media_frame(&mut call, &frame, now)?;
+            let mut extra = vec![
+                ("ok", bv(true)),
+                ("accepted", bv(accepted)),
+                ("call", call_state_json(&call)),
+            ];
+            if let Some(reason) = dropped_reason {
+                extra.push(("droppedReason", sv(reason)));
             }
-            call.media_recv_seq[kind_idx] = seq;
-            let event = obj(vec![
-                ("module", sv("call")),
-                ("type", sv("callMediaFrame")),
-                ("kind", sv(if kind_idx == 0 { "audio" } else { "video" })),
-                ("codec", sv(&codec)),
-                ("keyframe", bv(keyframe)),
-                ("sequence", uv(seq)),
-                ("timestampMs", iv(timestamp_ms)),
-                ("width", iv(width as i64)),
-                ("height", iv(height as i64)),
-                ("payloadBase64", sv(&base64_encode(payload))),
-                ("peerId", opt_sv(&call.peer_id)),
-                ("callId", opt_sv(&call.call_id)),
-            ]);
             Ok(outcome(
                 Value::Array(Vec::new()),
-                Value::Array(vec![event]),
-                vec![
-                    ("ok", bv(true)),
-                    ("accepted", bv(true)),
-                    ("call", call_state_json(&call)),
-                ],
+                Value::Array(events),
+                extra,
             ))
         }
         _ => Err(Error::Arg("unknown call method")),
     }
 }
-
 
 // ------------------------------------------------------------ remote 媒体帧
 //
@@ -7216,29 +7336,36 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
 // MediaSender(被控)/MediaReceiver(主控)接进 RemoteFacade,
 // 与 remote.* 信令状态机共用同一授权会话(session_id 门控
 // 在 pipeline 内,未授权/会话不符帧零字节上线/直接丢弃)。
-// 传输仍是壳的 DataChannel(llwebrtc WebRtcDataChannel /
-// 平台 RTCDataChannel,标签 littlelaw-remote-media)或视频
-// RTP 轨:内核只做帧进出——
+// 传输:发送成功后分片自动经 remote_media 信令跨设备
+// 投递(直连 DirectSignal 优先,无直连中转 signal,
+// sans-IO 入队交壳),outcome.delivered/transport 如实
+// 标注;壳自备 DataChannel/RTP 时 mediaFrames 仍回壳
+// 二选一。编解码含静图 jpeg/png(mediaConfigure 选定,
+// 每帧自包含恒关键帧,无硬编壳截屏直编即可出画面)。
 //   被控:remote.sendMediaFrame(已编码帧注入,平台硬编/
-//     libvpx 软编产出)或 remote.sendCapturedFrame(原始
-//     BGRA/RGBA/NV12 注入,内核直通封装,仅 raw 兜底/联调)
-//     -> outcome.mediaFrames[{frameBase64}] 分片序列,壳
-//     逐片写 DataChannel;丢帧以 sent=false+droppedReason
+//     libvpx 软编/jpeg 直编产出)或 remote.sendCapturedFrame
+//     (原始 BGRA/RGBA/NV12 注入,内核直通封装,仅 raw
+//     兜底/联调)-> 分片自动投递 + outcome.mediaFrames;
+//     丢帧以 sent=false+droppedReason
 //     如实回报(backpressure/fps_gate/waiting_keyframe/
 //     codec_mismatch/raw_not_allowed/unauthorized 等),
 //     policy{bitrateBps,fps,scaleDivisor,forceKeyframe}
 //     供壳调编码器。
-//   主控:remote.receiveMediaFrame{frameBase64} 喂分片,
-//     完整帧出 remoteMediaFrame 事件(payloadBase64 为
-//     编码载荷,壳解码渲染)并入队,remote.pollMediaFrames
-//     拉取式取帧(与事件二选一消费,勿重复渲染)。
+//   主控:remote_media 信令自动喂接收端(壳自备通道时
+//     remote.receiveMediaFrame{frameBase64} 等价),完整帧
+//     出 remoteMediaFrame 事件(payloadBase64 为编码载荷,
+//     format=jpeg/png/vp8... 壳按此解码渲染)并入队,
+//     remote.frameLatest/pollMediaFrames 拉取式取帧
+//     (与事件二选一消费,勿重复渲染)。
 //   反向控制:remote.requestKeyframe / sendQosFeedback
 //     产出 frameBase64 壳经媒体通道反向发送,被控以
 //     remote.handleMediaControl 喂回更新 policy。
 // 编解码协商:remote.mediaConfigure{codec,allowRawFallback,
 // width,height,maxFps} 设定协商结果(壳先经 llwebrtc
-// capability/negotiate_codec 算好再下发;缺省 vp8 且不放
-// 原始帧)。改配置会重建收发端并要求下一帧关键帧。
+// capability/negotiate_codec 算好再下发;codec 可为
+// vp8|vp9|av1|h264|h265|jpeg|png|raw,缺省 vp8 且不放
+// 原始帧;双端须配同一 codec)。改配置会重建收发端并
+// 要求下一帧关键帧(静图恒关键帧不受影响)。
 
 /// 收集型 DataChannel:MediaSender 分片落进 Vec 交壳搬运,
 /// bufferedAmount 由壳上报的通道积压注入(背压判定输入)。
@@ -7297,8 +7424,16 @@ impl RemoteFacade {
             self.media_allow_raw,
         )
         .ok();
-        self.media_receiver =
-            Some(MediaReceiver::new(self.media_negotiated(), self.media_allow_raw));
+        self.media_receiver = Some(MediaReceiver::new(
+            self.media_negotiated(),
+            self.media_allow_raw,
+        ));
+        if let Some(sender) = self.media_sender.as_mut() {
+            sender.set_still_image(self.media_still);
+        }
+        if let Some(receiver) = self.media_receiver.as_mut() {
+            receiver.set_still_image(self.media_still);
+        }
         self.media_host_session_id = None;
         self.media_ctrl_session_id = None;
         self.media_in_queue.clear();
@@ -7364,9 +7499,11 @@ impl RemoteFacade {
         obj(vec![
             (
                 "codec",
-                self.media_codec
-                    .map(|c| sv(c.as_str()))
-                    .unwrap_or(Value::Null),
+                match (self.media_still, self.media_codec) {
+                    (Some(still), _) => sv(still.as_str()),
+                    (None, Some(c)) => sv(c.as_str()),
+                    (None, None) => Value::Null,
+                },
             ),
             ("allowRawFallback", bv(self.media_allow_raw)),
             ("width", iv(self.media_width as i64)),
@@ -7413,10 +7550,7 @@ impl RemoteFacade {
                             ("droppedUnauthorized", uv(s.dropped_unauthorized)),
                             ("droppedBackpressure", uv(s.dropped_backpressure)),
                             ("droppedFpsGate", uv(s.dropped_fps_gate)),
-                            (
-                                "droppedWaitingKeyframe",
-                                uv(s.dropped_waiting_keyframe),
-                            ),
+                            ("droppedWaitingKeyframe", uv(s.dropped_waiting_keyframe)),
                             ("droppedCodec", uv(s.dropped_codec)),
                             ("feedbackApplied", uv(s.feedback_applied)),
                             ("keyframeRequests", uv(s.keyframe_requests)),
@@ -7442,10 +7576,10 @@ impl RemoteFacade {
 }
 
 fn received_frame_json(frame: &ReceivedFrame) -> Value {
-    let (codec, raw) = match frame.payload_kind {
-        PayloadKind::RawBgra => ("raw", true),
-        PayloadKind::Bitstream(c) => (c.as_str(), false),
-    };
+    // codec/format 同值:vp8|vp9|av1|h264|h265|jpeg|png|raw,
+    // 壳按 format 选解码器(jpeg/png 直接图片解码渲染)。
+    let codec = frame.payload_kind.as_str();
+    let raw = frame.payload_kind == PayloadKind::RawBgra;
     obj(vec![
         ("sessionId", uv(frame.session_id)),
         ("codec", sv(codec)),
@@ -7464,19 +7598,70 @@ fn received_frame_json(frame: &ReceivedFrame) -> Value {
     ])
 }
 
+/// 喂一分片进远控媒体接收端(remote.receiveMediaFrame
+/// 与 route kind=remote_media 共用):完整帧出
+/// remoteMediaFrame 事件并入拉取队列(frameLatest/
+/// pollMediaFrames)。返回 (accepted, droppedReason,
+/// events);pendingFragment 为分片未齐非错误。
+fn receive_remote_media_frame(
+    remote: &mut RemoteFacade,
+    frame: &[u8],
+    now: i64,
+) -> Result<(bool, Option<&'static str>, Vec<Value>)> {
+    remote.sync_media_sessions();
+    let receiver = remote
+        .media_receiver
+        .as_mut()
+        .ok_or(Error::Arg("media receiver unavailable"))?;
+    let result = receiver.on_message(frame, now)?;
+    Ok(match result {
+        ReceiveOutcome::Frame(received) => {
+            let event = remote_event(vec![
+                ("type", sv("remoteMediaFrame")),
+                ("frame", received_frame_json(&received)),
+            ]);
+            remote.media_in_queue.push_back(received);
+            // 拉取队列上限:主控不 poll 时丢最旧帧,
+            // 不让内存随帧率无界增长(事件已上报)。
+            while remote.media_in_queue.len() > 120 {
+                remote.media_in_queue.pop_front();
+            }
+            (true, None, vec![event])
+        }
+        ReceiveOutcome::PendingFragment => (false, Some("pendingFragment"), Vec::new()),
+        ReceiveOutcome::Dropped(reason) => (false, Some(reason.as_str()), Vec::new()),
+    })
+}
+
 fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
     let now = now_of(v);
     let mut remote = lock(&engine.remote);
     match name {
         "mediaConfigure" => {
             if let Some(codec) = opt_str(v, "codec") {
-                if codec == "raw" || codec == "none" {
-                    remote.media_codec = None;
-                    remote.media_allow_raw = true;
-                } else {
-                    remote.media_codec = Some(parse_video_codec(codec).ok_or(
-                        Error::Arg("unknown media codec (vp8|vp9|av1|h264|h265|raw)"),
-                    )?);
+                match codec.to_ascii_lowercase().as_str() {
+                    "raw" | "none" => {
+                        remote.media_codec = None;
+                        remote.media_still = None;
+                        remote.media_allow_raw = true;
+                    }
+                    // 静图模式:无硬编/无 DataChannel 时截屏
+                    // 直编 jpeg/png,帧经信令自动跨设备投递。
+                    "jpeg" | "jpg" => {
+                        remote.media_codec = None;
+                        remote.media_still = Some(PayloadKind::Jpeg);
+                    }
+                    "png" => {
+                        remote.media_codec = None;
+                        remote.media_still = Some(PayloadKind::Png);
+                    }
+                    _ => {
+                        remote.media_still = None;
+                        remote.media_codec =
+                            Some(parse_video_codec(codec).ok_or(Error::Arg(
+                                "unknown media codec (vp8|vp9|av1|h264|h265|jpeg|png|raw)",
+                            ))?);
+                    }
                 }
             }
             if let Some(b) = v.get("allowRawFallback") {
@@ -7549,8 +7734,7 @@ fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value
                     format,
                     timestamp_ms: opt_i64(v, "timestampMs", now),
                     sequence: opt_i64(v, "sequence", 0).max(0) as u64,
-                    changed_permille: opt_i64(v, "changedPermille", 1000)
-                        .clamp(0, 1000) as u32,
+                    changed_permille: opt_i64(v, "changedPermille", 1000).clamp(0, 1000) as u32,
                     data: req_b64(v, "dataBase64")?,
                 };
                 let policy = remote
@@ -7563,26 +7747,27 @@ fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value
                     .ok_or(Error::Arg("captured frame encode produced no frame"))?
             } else {
                 let codec_str = opt_str(v, "codec").unwrap_or("");
-                let payload_kind = if codec_str == "raw" {
-                    PayloadKind::RawBgra
-                } else if codec_str.is_empty() {
-                    match remote.media_codec {
-                        Some(c) => PayloadKind::Bitstream(c),
-                        None => PayloadKind::RawBgra,
-                    }
-                } else {
-                    PayloadKind::Bitstream(parse_video_codec(codec_str).ok_or(
-                        Error::Arg("unknown media codec (vp8|vp9|av1|h264|h265|raw)"),
-                    )?)
+                let payload_kind = match codec_str.to_ascii_lowercase().as_str() {
+                    "raw" => PayloadKind::RawBgra,
+                    "jpeg" | "jpg" => PayloadKind::Jpeg,
+                    "png" => PayloadKind::Png,
+                    "" => match (remote.media_still, remote.media_codec) {
+                        (Some(still), _) => still,
+                        (None, Some(c)) => PayloadKind::Bitstream(c),
+                        (None, None) => PayloadKind::RawBgra,
+                    },
+                    _ => PayloadKind::Bitstream(parse_video_codec(codec_str).ok_or(
+                        Error::Arg(
+                            "unknown media codec (vp8|vp9|av1|h264|h265|jpeg|png|raw)",
+                        ),
+                    )?),
                 };
                 EncodedFrame {
                     payload_kind,
                     keyframe: opt_bool(v, "keyframe"),
                     display_id: opt_i64(v, "displayId", 0).clamp(0, 65535) as u16,
-                    width: opt_i64(v, "width", remote.media_width as i64)
-                        .clamp(0, 65535) as u32,
-                    height: opt_i64(v, "height", remote.media_height as i64)
-                        .clamp(0, 65535) as u32,
+                    width: opt_i64(v, "width", remote.media_width as i64).clamp(0, 65535) as u32,
+                    height: opt_i64(v, "height", remote.media_height as i64).clamp(0, 65535) as u32,
                     timestamp_ms: opt_i64(v, "timestampMs", now),
                     sequence: opt_i64(v, "sequence", 0).max(0) as u64,
                     payload: req_b64(v, "payloadBase64")?,
@@ -7604,24 +7789,92 @@ fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value
                 .ok_or(Error::Arg("media sender unavailable"))?;
             let result = sender.send_encoded(&mut channel, encoded, now)?;
             let (sent, dropped_reason, fragments, bytes) = match result {
-                FrameSendOutcome::Sent { fragments, bytes } => {
-                    (true, None, fragments, bytes)
-                }
-                FrameSendOutcome::Dropped(reason) => {
-                    (false, Some(reason.as_str()), 0, 0)
-                }
+                FrameSendOutcome::Sent { fragments, bytes } => (true, None, fragments, bytes),
+                FrameSendOutcome::Dropped(reason) => (false, Some(reason.as_str()), 0, 0),
             };
             let media_frames: Vec<Value> = channel
                 .frames
                 .iter()
                 .map(|f| obj(vec![("frameBase64", sv(&base64_encode(f)))]))
                 .collect();
+            // 分片自动跨设备投递(壳无 DataChannel 时帧
+            // 不再只回壳):逐分片 {kind:"remote_media",
+            // frameBase64} 投被控会话对端 host_peer_id,
+            // transport 直连优先/中转兜底;sans-IO 入
+            // outbox 由 remote_outcome 冲刷(frames[] 写
+            // WS 或 signals[] 交壳路由),只保留最新一帧
+            // 的分片排队,过期帧不积压。mediaFrames 仍
+            // 回壳兼容 DataChannel 壳(双通道时对端靠
+            // sequence 水位去重,壳应二选一)。
+            let peer_id = remote.host_peer_id.clone();
+            let (delivered, transport, fragments_delivered) = if !sent || channel.frames.is_empty()
+            {
+                (false, "none", 0usize)
+            } else if let Some(peer) = peer_id.as_deref() {
+                let payloads: Vec<Value> = channel
+                    .frames
+                    .iter()
+                    .map(|f| media_signal_payload("remote_media", f))
+                    .collect();
+                if engine.live.is_some() {
+                    let mut ok = 0usize;
+                    let mut any_relay = false;
+                    for payload in &payloads {
+                        match deliver_media_signal_live(engine, peer, payload) {
+                            Some("direct") => ok += 1,
+                            Some("relay") => {
+                                ok += 1;
+                                any_relay = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let all = ok == payloads.len();
+                    (
+                        all,
+                        if !all {
+                            "undelivered"
+                        } else if any_relay {
+                            "relay"
+                        } else {
+                            "direct"
+                        },
+                        ok,
+                    )
+                } else {
+                    remote.outbox.retain(|(to, payload, _)| {
+                        !(to == peer
+                            && payload.get("kind").and_then(|k| k.as_str())
+                                == Some("remote_media"))
+                    });
+                    for payload in payloads {
+                        remote.outbox.push((
+                            peer.to_string(),
+                            payload.clone(),
+                            SignalChannel::Paired,
+                        ));
+                        remote.report_signals.push((peer.to_string(), payload));
+                    }
+                    (false, "queued", 0usize)
+                }
+            } else {
+                // 有授权会话但无已配对对端 id(公网被控):
+                // 本通道不覆盖,明示 undelivered 不假装。
+                (false, "undelivered", 0usize)
+            };
             let media = remote.media_state_json();
             let mut extra = vec![
                 ("sent", bv(sent)),
                 ("fragments", iv(fragments as i64)),
                 ("bytes", iv(bytes as i64)),
                 ("mediaFrames", Value::Array(media_frames)),
+                ("delivered", bv(delivered)),
+                ("transport", sv(transport)),
+                ("fragmentsDelivered", iv(fragments_delivered as i64)),
+                (
+                    "peerId",
+                    peer_id.as_ref().map(|id| sv(id)).unwrap_or(Value::Null),
+                ),
                 ("media", media),
             ];
             if let Some(reason) = dropped_reason {
@@ -7630,34 +7883,9 @@ fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value
             Ok(remote_outcome(engine, &mut remote, Vec::new(), extra))
         }
         "receiveMediaFrame" => {
-            remote.sync_media_sessions();
             let frame = req_b64(v, "frameBase64")?;
-            let receiver = remote
-                .media_receiver
-                .as_mut()
-                .ok_or(Error::Arg("media receiver unavailable"))?;
-            let result = receiver.on_message(&frame, now)?;
-            let (accepted, dropped_reason, events) = match result {
-                ReceiveOutcome::Frame(received) => {
-                    let event = remote_event(vec![
-                        ("type", sv("remoteMediaFrame")),
-                        ("frame", received_frame_json(&received)),
-                    ]);
-                    remote.media_in_queue.push_back(received);
-                    // 拉取队列上限:主控不 poll 时丢最旧帧,
-                    // 不让内存随帧率无界增长(事件已上报)。
-                    while remote.media_in_queue.len() > 120 {
-                        remote.media_in_queue.pop_front();
-                    }
-                    (true, None, vec![event])
-                }
-                ReceiveOutcome::PendingFragment => {
-                    (false, Some("pendingFragment"), Vec::new())
-                }
-                ReceiveOutcome::Dropped(reason) => {
-                    (false, Some(reason.as_str()), Vec::new())
-                }
-            };
+            let (accepted, dropped_reason, events) =
+                receive_remote_media_frame(&mut remote, &frame, now)?;
             let media = remote.media_state_json();
             let mut extra = vec![("accepted", bv(accepted)), ("media", media)];
             if let Some(reason) = dropped_reason {
@@ -7735,10 +7963,8 @@ fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value
                 rtt_ms: opt_i64(v, "rttMs", 0).clamp(0, u32::MAX as i64) as u32,
                 loss_permille: opt_i64(v, "lossPermille", 0).clamp(0, 1000) as u32,
                 encode_ms: opt_i64(v, "encodeMs", 0).clamp(0, u32::MAX as i64) as u32,
-                queued_frames: opt_i64(v, "queuedFrames", 0).clamp(0, u32::MAX as i64)
-                    as u32,
-                changed_permille: opt_i64(v, "changedPermille", 0).clamp(0, 1000)
-                    as u32,
+                queued_frames: opt_i64(v, "queuedFrames", 0).clamp(0, u32::MAX as i64) as u32,
+                changed_permille: opt_i64(v, "changedPermille", 0).clamp(0, 1000) as u32,
             };
             let receiver = remote
                 .media_receiver
@@ -7765,16 +7991,12 @@ fn dispatch_remote_media(engine: &Engine, name: &str, v: &Value) -> Result<Value
                 engine,
                 &mut remote,
                 Vec::new(),
-                vec![
-                    ("applied", bv(policy.is_some())),
-                    ("media", media),
-                ],
+                vec![("applied", bv(policy.is_some())), ("media", media)],
             ))
         }
         _ => Err(Error::Arg("unknown remote media method")),
     }
 }
-
 
 // ------------------------------------------------------------ backup
 //
@@ -7897,7 +8119,7 @@ fn zip_write_stored(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         central.extend_from_slice(&0u16.to_le_bytes()); // comment
         central.extend_from_slice(&0u16.to_le_bytes()); // disk
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        // external attrs:普通文件 0644。
+                                                        // external attrs:普通文件 0644。
         central.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name.as_bytes());
@@ -7943,7 +8165,10 @@ fn zip_read_whitelist(zip: &[u8]) -> std::result::Result<Vec<(String, Vec<u8>)>,
     if entries > BACKUP_MAX_ENTRIES {
         return Err("备份条目过多,已取消恢复".into());
     }
-    if cd_offset.checked_add(cd_size).map_or(true, |end| end > zip.len()) {
+    if cd_offset
+        .checked_add(cd_size)
+        .map_or(true, |end| end > zip.len())
+    {
         return Err("备份包损坏:zip 目录越界".into());
     }
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -7979,9 +8204,7 @@ fn zip_read_whitelist(zip: &[u8]) -> std::result::Result<Vec<(String, Vec<u8>)>,
             return Err("备份条目被加密,已取消恢复".into());
         }
         if !BACKUP_FILES.contains(&name.as_str()) {
-            return Err(format!(
-                "备份中包含不认识的条目 \"{name}\",已取消恢复"
-            ));
+            return Err(format!("备份中包含不认识的条目 \"{name}\",已取消恢复"));
         }
         if files.iter().any(|(n, _)| n == &name) {
             return Err("备份中包含重名条目,已取消恢复".into());
@@ -8095,8 +8318,8 @@ fn validate_backup_contents(
     }
     let meta_raw = std::str::from_utf8(backup_file(&files, "identity.json"))
         .map_err(|_| "备份中的身份元数据损坏,已取消恢复".to_string())?;
-    let meta = json::parse(meta_raw)
-        .map_err(|_| "备份中的身份元数据损坏,已取消恢复".to_string())?;
+    let meta =
+        json::parse(meta_raw).map_err(|_| "备份中的身份元数据损坏,已取消恢复".to_string())?;
     let device_id = opt_str(&meta, "deviceId").unwrap_or("").to_string();
     let device_name = opt_str(&meta, "deviceName").unwrap_or("").to_string();
     if device_id.is_empty() || device_name.is_empty() {
@@ -8104,8 +8327,8 @@ fn validate_backup_contents(
     }
     let cert_pem = std::str::from_utf8(backup_file(&files, "identity.crt"))
         .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
-    let der = der_of_cert_pem(cert_pem)
-        .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
+    let der =
+        der_of_cert_pem(cert_pem).map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
     let fingerprint = fingerprint_of_cert_pem(cert_pem)
         .map_err(|_| "备份中的身份证书损坏,已取消恢复".to_string())?;
     if !der
@@ -8116,8 +8339,8 @@ fn validate_backup_contents(
     }
     let key_pem = std::str::from_utf8(backup_file(&files, "identity.key"))
         .map_err(|_| "备份中的身份私钥损坏,已取消恢复".to_string())?;
-    let scalar = key_pem_parse(key_pem)
-        .map_err(|_| "备份中的身份私钥损坏,已取消恢复".to_string())?;
+    let scalar =
+        key_pem_parse(key_pem).map_err(|_| "备份中的身份私钥损坏,已取消恢复".to_string())?;
     // 私钥与证书数学配对(Dart 未验,此处补上:不配对的
     // 备份重启后必然全失联,必须在动现有数据前拒绝)。
     let cert_pub = public_point65_of_cert_der(&der)
@@ -8139,8 +8362,8 @@ fn validate_backup_contents(
 fn validate_backup_dir(dir: &Path) -> std::result::Result<BackupContents, String> {
     let mut files = Vec::new();
     for name in BACKUP_FILES {
-        let data = std::fs::read(dir.join(name))
-            .map_err(|e| format!("备份文件 {name} 读取失败:{e}"))?;
+        let data =
+            std::fs::read(dir.join(name)).map_err(|e| format!("备份文件 {name} 读取失败:{e}"))?;
         files.push((name.to_string(), data));
     }
     let contents = validate_backup_contents(files)?;
@@ -8182,10 +8405,7 @@ fn stage_backup(
         #[cfg(unix)]
         if name == "identity.key" {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
     }
     Ok(staging)
@@ -8204,13 +8424,11 @@ struct RestoreApplyOutcome {
 /// 保证此时无引擎在用 dataDir 的 DB(启动期/毒化后)。
 fn apply_staged_restore(data_dir: &Path, staging: &Path) -> RestoreApplyOutcome {
     let rollback = staging.join("rollback");
-    let fail = |message: String, rolled_back: bool, keep_staging: bool| {
-        RestoreApplyOutcome {
-            applied: false,
-            rolled_back,
-            keep_staging,
-            message,
-        }
+    let fail = |message: String, rolled_back: bool, keep_staging: bool| RestoreApplyOutcome {
+        applied: false,
+        rolled_back,
+        keep_staging,
+        message,
     };
     if let Err(e) = std::fs::create_dir_all(&rollback) {
         return fail(format!("创建回滚目录失败:{e}"), false, false);
@@ -8236,8 +8454,7 @@ fn apply_staged_restore(data_dir: &Path, staging: &Path) -> RestoreApplyOutcome 
         for name in BACKUP_DB_SIDECARS {
             let sidecar = data_dir.join(name);
             if sidecar.exists() {
-                std::fs::remove_file(&sidecar)
-                    .map_err(|e| format!("清理旧 {name} 失败:{e}"))?;
+                std::fs::remove_file(&sidecar).map_err(|e| format!("清理旧 {name} 失败:{e}"))?;
             }
         }
         for name in BACKUP_IDENTITY_FILES.iter().chain(["littlelaw.db"].iter()) {
@@ -8248,8 +8465,7 @@ fn apply_staged_restore(data_dir: &Path, staging: &Path) -> RestoreApplyOutcome 
                     .map_err(|e| format!("替换 {name} 前删除旧文件失败:{e}"))?;
             }
             if std::fs::rename(&src, &dst).is_err() {
-                std::fs::copy(&src, &dst)
-                    .map_err(|e| format!("落位 {name} 失败:{e}"))?;
+                std::fs::copy(&src, &dst).map_err(|e| format!("落位 {name} 失败:{e}"))?;
                 let _ = std::fs::remove_file(&src);
             }
         }
@@ -8287,11 +8503,7 @@ fn apply_staged_restore(data_dir: &Path, staging: &Path) -> RestoreApplyOutcome 
             }
             if rollback_ok {
                 let _ = std::fs::remove_file(rollback.join("INCOMPLETE"));
-                fail(
-                    format!("恢复失败({message}),已回滚到原数据"),
-                    true,
-                    false,
-                )
+                fail(format!("恢复失败({message}),已回滚到原数据"), true, false)
             } else {
                 fail(
                     format!(
@@ -8331,14 +8543,12 @@ fn apply_pending_restore(data_dir: &Path) -> Option<RestoreStatus> {
         cleanup_residual(None);
         return None;
     }
-    let status = |applied: bool, rolled_back: bool, device_id, message: String| {
-        RestoreStatus {
-            applied,
-            rolled_back,
-            device_id,
-            message,
-            at_ms: now_ms(),
-        }
+    let status = |applied: bool, rolled_back: bool, device_id, message: String| RestoreStatus {
+        applied,
+        rolled_back,
+        device_id,
+        message,
+        at_ms: now_ms(),
     };
     let marker_json = std::fs::read_to_string(&marker)
         .ok()
@@ -8492,12 +8702,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     Value::Array(
                         files
                             .iter()
-                            .map(|(n, d)| {
-                                obj(vec![
-                                    ("name", sv(n)),
-                                    ("bytes", iv(d.len() as i64)),
-                                ])
-                            })
+                            .map(|(n, d)| obj(vec![("name", sv(n)), ("bytes", iv(d.len() as i64))]))
                             .collect(),
                     ),
                 ),
@@ -8505,11 +8710,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             if let Some(path) = opt_str(v, "path").filter(|s| !s.is_empty()) {
                 match std::fs::write(path, &packed) {
                     Ok(()) => extra.push(("path", sv(path))),
-                    Err(e) => {
-                        return Ok(backup_error_outcome(&format!(
-                            "写入备份文件失败:{e}"
-                        )))
-                    }
+                    Err(e) => return Ok(backup_error_outcome(&format!("写入备份文件失败:{e}"))),
                 }
             } else {
                 extra.push(("dataBase64", sv(&base64_encode(&packed))));
@@ -8518,26 +8719,17 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         }
         "inspect" | "restore" => {
             let passphrase = req_str(v, "passphrase")?;
-            let packed = if let Some(path) = opt_str(v, "path").filter(|s| !s.is_empty())
-            {
+            let packed = if let Some(path) = opt_str(v, "path").filter(|s| !s.is_empty()) {
                 let meta = match std::fs::metadata(path) {
                     Ok(meta) => meta,
-                    Err(e) => {
-                        return Ok(backup_error_outcome(&format!(
-                            "读取备份文件失败:{e}"
-                        )))
-                    }
+                    Err(e) => return Ok(backup_error_outcome(&format!("读取备份文件失败:{e}"))),
                 };
                 if meta.len() > BACKUP_MAX_TOTAL_BYTES + 1024 * 1024 {
                     return Ok(backup_error_outcome("备份文件过大,已取消恢复"));
                 }
                 match std::fs::read(path) {
                     Ok(bytes) => bytes,
-                    Err(e) => {
-                        return Ok(backup_error_outcome(&format!(
-                            "读取备份文件失败:{e}"
-                        )))
-                    }
+                    Err(e) => return Ok(backup_error_outcome(&format!("读取备份文件失败:{e}"))),
                 }
             } else if let Some(b64) = opt_str(v, "dataBase64") {
                 match base64_decode(b64) {
@@ -8550,9 +8742,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let zip = match BackupCodec::decrypt(&packed, passphrase) {
                 Ok(zip) => zip,
                 Err(Error::Auth) => {
-                    return Ok(backup_error_outcome(
-                        "口令错误或备份已损坏,已取消恢复",
-                    ))
+                    return Ok(backup_error_outcome("口令错误或备份已损坏,已取消恢复"))
                 }
                 Err(e) => {
                     return Ok(backup_error_outcome(&format!(
@@ -8560,9 +8750,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     )))
                 }
             };
-            let contents = match zip_read_whitelist(&zip)
-                .and_then(validate_backup_contents)
-            {
+            let contents = match zip_read_whitelist(&zip).and_then(validate_backup_contents) {
                 Ok(contents) => contents,
                 Err(message) => return Ok(backup_error_outcome(&message)),
             };
@@ -8570,9 +8758,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 contents
                     .files
                     .iter()
-                    .map(|(n, d)| {
-                        obj(vec![("name", sv(n)), ("bytes", iv(d.len() as i64))])
-                    })
+                    .map(|(n, d)| obj(vec![("name", sv(n)), ("bytes", iv(d.len() as i64))]))
                     .collect(),
             );
             if name == "inspect" {
@@ -8591,8 +8777,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 Err(outcome) => return Ok(outcome),
             };
             let default_db = data_dir.join("littlelaw.db");
-            if engine.store_path != default_db.to_string_lossy()
-                && engine.store_path != ":memory:"
+            if engine.store_path != default_db.to_string_lossy() && engine.store_path != ":memory:"
             {
                 return Ok(backup_error_outcome(
                     "备份恢复需要默认数据库路径(<dataDir>/littlelaw.db),当前 storePath 自定义",
@@ -8641,19 +8826,17 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             }
             if mode != "onRestart" {
                 let _ = std::fs::remove_dir_all(&staging);
-                return Err(Error::Arg("backup restore mode must be onRestart|immediate"));
+                return Err(Error::Arg(
+                    "backup restore mode must be onRestart|immediate",
+                ));
             }
             // 替换旧待恢复暂存(用户改主意选了另一份备份)。
             let marker = data_dir.join(BACKUP_PENDING_MARKER);
             if let Ok(old) = std::fs::read_to_string(&marker) {
                 if let Ok(old_json) = json::parse(&old) {
                     if let Some(old_staging) = opt_str(&old_json, "staging") {
-                        if old_staging.starts_with("restore_")
-                            && !old_staging.contains('/')
-                        {
-                            let _ = std::fs::remove_dir_all(
-                                data_dir.join("tmp").join(old_staging),
-                            );
+                        if old_staging.starts_with("restore_") && !old_staging.contains('/') {
+                            let _ = std::fs::remove_dir_all(data_dir.join("tmp").join(old_staging));
                         }
                     }
                 }
@@ -8687,10 +8870,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 ("deviceName", sv(&contents.device_name)),
                 ("fingerprint", sv(&contents.fingerprint)),
                 ("files", files_json),
-                (
-                    "message",
-                    sv("备份已校验并暂存,重启应用后自动恢复"),
-                ),
+                ("message", sv("备份已校验并暂存,重启应用后自动恢复")),
             ]))
         }
         "cancelPendingRestore" => {
@@ -8705,9 +8885,7 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 if let Ok(old_json) = json::parse(&old) {
                     if let Some(staging) = opt_str(&old_json, "staging") {
                         if staging.starts_with("restore_") && !staging.contains('/') {
-                            let _ = std::fs::remove_dir_all(
-                                data_dir.join("tmp").join(staging),
-                            );
+                            let _ = std::fs::remove_dir_all(data_dir.join("tmp").join(staging));
                         }
                     }
                 }
@@ -8723,7 +8901,6 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         _ => Err(Error::Arg("unknown backup method")),
     }
 }
-
 
 #[cfg(test)]
 mod remote_facade_tests {
@@ -8835,10 +9012,7 @@ mod remote_facade_tests {
         let a = temp_engine("a", "Alice");
         let b = temp_engine("b", "Bob");
         pair_up(&a, &b);
-        let (id_a, id_b) = (
-            a.identity.device_id.clone(),
-            b.identity.device_id.clone(),
-        );
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
 
         // 未授权:无会话 sendInput 报错;未知对端 request 报错;
         // 无待授权 respond 报错。均不产生信号。
@@ -8869,9 +9043,14 @@ mod remote_facade_tests {
                 r#"{{"method":"remote.request","peerId":"{id_b}","nowMs":1000,"permissions":{{"view":true,"input":true,"clipboard":true,"file":true}}}}"#
             ),
         );
-        assert_eq!(out.get("state").and_then(|s| s.as_str()), Some("requesting"));
         assert_eq!(
-            out.get("signals").and_then(|s| s.as_array()).map(|s| s.len()),
+            out.get("state").and_then(|s| s.as_str()),
+            Some("requesting")
+        );
+        assert_eq!(
+            out.get("signals")
+                .and_then(|s| s.as_array())
+                .map(|s| s.len()),
             Some(1)
         );
         // B 收到申请:module=remote 的 remoteRequested(授权弹窗)。
@@ -8939,7 +9118,10 @@ mod remote_facade_tests {
             .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("remoteInput"))
             .unwrap_or_else(|| panic!("no remoteInput in {events:?}"));
         let ev = input.get("event").unwrap();
-        assert_eq!(ev.get("kind").and_then(|k| k.as_str()), Some("mouse_button"));
+        assert_eq!(
+            ev.get("kind").and_then(|k| k.as_str()),
+            Some("mouse_button")
+        );
         assert_eq!(ev.get("xMicro").and_then(|x| x.as_i64()), Some(500_000));
         assert_eq!(ev.get("yMicro").and_then(|y| y.as_i64()), Some(250_000));
 
@@ -9016,10 +9198,7 @@ mod remote_facade_tests {
         let a = temp_engine("c", "Carol");
         let b = temp_engine("d", "Dave");
         pair_up(&a, &b);
-        let (id_a, id_b) = (
-            a.identity.device_id.clone(),
-            b.identity.device_id.clone(),
-        );
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
 
         // 拒绝路径:A 申请,B 拒绝,A 收到 remoteRejected 回 idle。
         let out = call(
@@ -9086,12 +9265,7 @@ mod remote_facade_tests {
 
     /// 把 call outcome.outgoing 信封逐条投递给对端
     /// call.handleEnvelope,返回对端事件(模拟 sync 通道)。
-    fn deliver_call(
-        from: &Engine,
-        to: &Engine,
-        outcome: &Value,
-        now: i64,
-    ) -> Vec<Value> {
+    fn deliver_call(from: &Engine, to: &Engine, outcome: &Value, now: i64) -> Vec<Value> {
         let outgoing = outcome
             .get("outgoing")
             .and_then(|o| o.as_array())
@@ -9121,9 +9295,7 @@ mod remote_facade_tests {
             .and_then(|a| a.as_array())
             .and_then(|actions| {
                 actions.iter().find_map(|a| {
-                    if a.get("type").and_then(|t| t.as_str())
-                        == Some("createPeerConnection")
-                    {
+                    if a.get("type").and_then(|t| t.as_str()) == Some("createPeerConnection") {
                         a.get("generation").and_then(|g| g.as_i64())
                     } else {
                         None
@@ -9146,10 +9318,7 @@ mod remote_facade_tests {
         let a = temp_engine("call-a", "Alice");
         let b = temp_engine("call-b", "Bob");
         pair_up(&a, &b);
-        let (id_a, id_b) = (
-            a.identity.device_id.clone(),
-            b.identity.device_id.clone(),
-        );
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
 
         // 未配对/离线发起明确报错,不产生状态。
         assert!(dispatch(
@@ -9178,9 +9347,7 @@ mod remote_facade_tests {
         // 重复发起报错(单通话)。
         assert!(dispatch(
             &a,
-            &format!(
-                r#"{{"method":"call.start","peerId":"{id_b}","nowMs":1001}}"#
-            )
+            &format!(r#"{{"method":"call.start","peerId":"{id_b}","nowMs":1001}}"#)
         )
         .is_err());
 
@@ -9192,7 +9359,9 @@ mod remote_facade_tests {
             ),
         );
         assert_eq!(
-            out.get("outgoing").and_then(|o| o.as_array()).map(|o| o.len()),
+            out.get("outgoing")
+                .and_then(|o| o.as_array())
+                .map(|o| o.len()),
             Some(1)
         );
         assert_eq!(
@@ -9212,15 +9381,16 @@ mod remote_facade_tests {
             Some("call-1")
         );
         assert_eq!(
-            state_b
-                .get("call")
-                .and_then(|c| c.get("video")),
+            state_b.get("call").and_then(|c| c.get("video")),
             Some(&Value::Bool(true))
         );
 
         // B 接听:actions 建 PC + SRD(offer)+ createAnswer。
         let out = call(&b, r#"{"method":"call.accept","nowMs":1300}"#);
-        assert_eq!(out.get("state").and_then(|s| s.as_str()), Some("connecting"));
+        assert_eq!(
+            out.get("state").and_then(|s| s.as_str()),
+            Some("connecting")
+        );
         let gen_b = action_generation(&out);
         let actions = out.get("actions").and_then(|x| x.as_array()).unwrap();
         assert!(actions.iter().any(|x| {
@@ -9403,10 +9573,7 @@ mod remote_facade_tests {
         let a = temp_engine("media-a", "Alice");
         let b = temp_engine("media-b", "Bob");
         pair_up(&a, &b);
-        let (id_a, id_b) = (
-            a.identity.device_id.clone(),
-            b.identity.device_id.clone(),
-        );
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
 
         // 无会话发帧:未授权丢弃,零字节产出。
         let payload = base64_encode(&[1u8, 2, 3, 4, 5]);
@@ -9491,10 +9658,7 @@ mod remote_facade_tests {
             frames[0].get("payloadBase64").and_then(|s| s.as_str()),
             Some(payload_b64.as_str())
         );
-        assert_eq!(
-            frames[0].get("codec").and_then(|s| s.as_str()),
-            Some("vp8")
-        );
+        assert_eq!(frames[0].get("codec").and_then(|s| s.as_str()), Some("vp8"));
 
         // 第二帧 + frameLatest 拉取式取帧。
         let payload2 = base64_encode(&[42u8; 100]);
@@ -9578,10 +9742,7 @@ mod remote_facade_tests {
         let out = call(&a, r#"{"method":"remote.pollMediaFrames"}"#);
         let frames = out.get("mediaFrames").and_then(|f| f.as_array()).unwrap();
         assert_eq!(frames.len(), 1);
-        assert_eq!(
-            frames[0].get("codec").and_then(|s| s.as_str()),
-            Some("raw")
-        );
+        assert_eq!(frames[0].get("codec").and_then(|s| s.as_str()), Some("raw"));
 
         // mediaState 统计如实。
         let out = call(&b, r#"{"method":"remote.mediaState"}"#);
@@ -9594,26 +9755,282 @@ mod remote_facade_tests {
     }
 
     #[test]
+    fn remote_jpeg_frame_auto_delivered_via_signal_route() {
+        let a = temp_engine("jpeg-a", "Alice");
+        let b = temp_engine("jpeg-b", "Bob");
+        pair_up(&a, &b);
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
+
+        // 双端 mediaConfigure codec=jpeg 可用且如实上报。
+        for engine in [&a, &b] {
+            let out = call(
+                engine,
+                r#"{"method":"remote.mediaConfigure","codec":"jpeg","width":1280,"height":720,"maxFps":10}"#,
+            );
+            assert_eq!(
+                out.get("media")
+                    .and_then(|m| m.get("codec"))
+                    .and_then(|c| c.as_str()),
+                Some("jpeg")
+            );
+        }
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"remote.request","peerId":"{id_b}","nowMs":1000,"permissions":{{"view":true,"input":true}}}}"#
+            ),
+        );
+        let _ = deliver(&a, &b, &out, 1100);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.respond","peerId":"{id_a}","accept":true,"nowMs":1200,"permissions":{{"view":true,"input":true}}}}"#
+            ),
+        );
+        let _ = deliver(&b, &a, &out, 1300);
+
+        // 被控注入 >64KiB 的 jpeg 帧(强制多分片,不标
+        // keyframe):sent 且分片自动以 remote_media
+        // signal 投向主控(sans-IO 标注 queued 交壳)。
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend((0..70_000u32).map(|i| (i % 251) as u8));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let jpeg_b64 = base64_encode(&jpeg);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"jpeg","sequence":1,"width":1280,"height":720,"timestampMs":1400,"payloadBase64":"{jpeg_b64}","nowMs":1400}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(true)), "out: {out:?}");
+        assert_eq!(
+            out.get("transport").and_then(|t| t.as_str()),
+            Some("queued"),
+            "sans-IO 应标注 queued: {out:?}"
+        );
+        assert_eq!(out.get("delivered"), Some(&Value::Bool(false)));
+        assert_eq!(
+            out.get("peerId").and_then(|p| p.as_str()),
+            Some(id_a.as_str())
+        );
+        let signals = out.get("signals").and_then(|x| x.as_array()).unwrap().to_vec();
+        assert!(signals.len() >= 2, "70KB 帧应多分片: {}", signals.len());
+        assert_eq!(
+            out.get("fragments").and_then(|f| f.as_i64()),
+            Some(signals.len() as i64)
+        );
+
+        // 模拟信令投递:逐条 route 到主控,完整帧事件 +
+        // frameLatest format=jpeg、载荷逐字节一致。
+        let mut events = Vec::new();
+        for signal in &signals {
+            assert_eq!(signal.get("to").and_then(|t| t.as_str()), Some(id_a.as_str()));
+            let payload = signal.get("payload").unwrap();
+            assert_eq!(
+                payload.get("kind").and_then(|k| k.as_str()),
+                Some("remote_media")
+            );
+            events.extend(route_signal_payload(&a, &id_b, payload));
+        }
+        let frame_event = events
+            .iter()
+            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("remoteMediaFrame"))
+            .expect("remoteMediaFrame event");
+        assert_eq!(
+            frame_event
+                .get("frame")
+                .and_then(|f| f.get("format"))
+                .and_then(|f| f.as_str()),
+            Some("jpeg")
+        );
+        let out = call(&a, r#"{"method":"remote.frameLatest"}"#);
+        let frame = out.get("frame").expect("frame field");
+        assert_eq!(frame.get("format").and_then(|f| f.as_str()), Some("jpeg"));
+        assert_eq!(frame.get("codec").and_then(|f| f.as_str()), Some("jpeg"));
+        assert_eq!(
+            frame.get("dataBase64").and_then(|f| f.as_str()),
+            Some(jpeg_b64.as_str())
+        );
+        assert_eq!(frame.get("keyframe"), Some(&Value::Bool(true)));
+
+        // codec 不符(png 帧发给 jpeg 配置)如实丢弃。
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"png","sequence":2,"payloadBase64":"{}","nowMs":1500}}"#,
+                base64_encode(&[0x89, b'P', b'N', b'G'])
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(false)));
+        assert_eq!(
+            out.get("droppedReason").and_then(|r| r.as_str()),
+            Some("codec_mismatch")
+        );
+        assert_eq!(
+            out.get("transport").and_then(|t| t.as_str()),
+            Some("none")
+        );
+
+        // 双端切 png 后同链路出 format=png。
+        for engine in [&a, &b] {
+            let _ = call(engine, r#"{"method":"remote.mediaConfigure","codec":"png"}"#);
+        }
+        let png_b64 = base64_encode(&[0x89, b'P', b'N', b'G', 1, 2, 3]);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.sendMediaFrame","codec":"png","sequence":1,"payloadBase64":"{png_b64}","nowMs":1600}}"#
+            ),
+        );
+        assert_eq!(out.get("sent"), Some(&Value::Bool(true)), "out: {out:?}");
+        for signal in out.get("signals").and_then(|x| x.as_array()).unwrap() {
+            let _ = route_signal_payload(&a, &id_b, signal.get("payload").unwrap());
+        }
+        let out = call(&a, r#"{"method":"remote.frameLatest"}"#);
+        let frame = out.get("frame").expect("frame field");
+        assert_eq!(frame.get("format").and_then(|f| f.as_str()), Some("png"));
+        assert_eq!(
+            frame.get("dataBase64").and_then(|f| f.as_str()),
+            Some(png_b64.as_str())
+        );
+    }
+
+    #[test]
+    fn call_media_frame_auto_delivered_via_signal_route() {
+        let a = temp_engine("callmedia-a", "Alice");
+        let b = temp_engine("callmedia-b", "Bob");
+        pair_up(&a, &b);
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
+        let phase_of = |engine: &Engine| {
+            let out = call(engine, r#"{"method":"call.state"}"#);
+            (
+                out.get("call")
+                    .and_then(|c| c.get("phase"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                out.get("call")
+                    .and_then(|c| c.get("phaseLabel"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        };
+
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.start","peerId":"{id_b}","video":false,"callId":"call-m","nowMs":1000}}"#
+            ),
+        );
+        assert_eq!(phase_of(&a), ("calling".into(), "呼叫中".into()));
+        let gen_a = action_generation(&out);
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.localOffer","generation":{gen_a},"sdp":"v=0 offer","nowMs":1100}}"#
+            ),
+        );
+        let _ = deliver_call(&a, &b, &out, 1200);
+        assert_eq!(phase_of(&b), ("ringing".into(), "响铃".into()));
+        let out = call(&b, r#"{"method":"call.accept","nowMs":1300}"#);
+        assert_eq!(phase_of(&b).0, "connecting");
+        let gen_b = action_generation(&out);
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"call.localAnswer","generation":{gen_b},"sdp":"v=0 answer","nowMs":1400}}"#
+            ),
+        );
+        let _ = deliver_call(&b, &a, &out, 1500);
+        for (engine, gen) in [(&a, gen_a), (&b, gen_b)] {
+            let _ = call(
+                engine,
+                &format!(
+                    r#"{{"method":"call.iceState","generation":{gen},"state":"connected","nowMs":2000}}"#
+                ),
+            );
+        }
+        assert_eq!(phase_of(&a), ("connected".into(), "已接通".into()));
+        assert_eq!(phase_of(&b).0, "connected");
+
+        // A 发音频帧:自动以 call_media signal 投 B
+        // (sans-IO queued + signals 交壳)。
+        let payload = base64_encode(&[1u8, 2, 3, 4, 5, 6]);
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"call.sendMediaFrame","kind":"audio","codec":"opus","payloadBase64":"{payload}","nowMs":2100}}"#
+            ),
+        );
+        assert_eq!(out.get("accepted"), Some(&Value::Bool(true)), "out: {out:?}");
+        assert_eq!(
+            out.get("transport").and_then(|t| t.as_str()),
+            Some("queued")
+        );
+        assert_eq!(out.get("delivered"), Some(&Value::Bool(false)));
+        let signals = out.get("signals").and_then(|x| x.as_array()).unwrap().to_vec();
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].get("to").and_then(|t| t.as_str()), Some(id_b.as_str()));
+        let signal_payload = signals[0].get("payload").unwrap().clone();
+        assert_eq!(
+            signal_payload.get("kind").and_then(|k| k.as_str()),
+            Some("call_media")
+        );
+
+        // route 到 B:callMediaFrame 事件 + state 媒体统计。
+        let events = route_signal_payload(&b, &id_a, &signal_payload);
+        let media = events
+            .iter()
+            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("callMediaFrame"))
+            .expect("callMediaFrame event");
+        assert_eq!(
+            media.get("payloadBase64").and_then(|p| p.as_str()),
+            Some(payload.as_str())
+        );
+        assert_eq!(media.get("kind").and_then(|k| k.as_str()), Some("audio"));
+        let state_b = call(&b, r#"{"method":"call.state"}"#);
+        let call_b = state_b.get("call").unwrap();
+        assert_eq!(
+            call_b.get("mediaFramesReceived").and_then(|n| n.as_i64()),
+            Some(1)
+        );
+        assert!(matches!(
+            call_b.get("lastMediaAtMs"),
+            Some(Value::Num(_))
+        ));
+
+        // 同帧重放被序号水位丢弃,统计不涨。
+        let events = route_signal_payload(&b, &id_a, &signal_payload);
+        assert!(!has_type(&events, "callMediaFrame"));
+        let state_b = call(&b, r#"{"method":"call.state"}"#);
+        assert_eq!(
+            state_b
+                .get("call")
+                .and_then(|c| c.get("mediaFramesReceived"))
+                .and_then(|n| n.as_i64()),
+            Some(1)
+        );
+
+        // 挂断后双端 phase=ended/已结束。
+        let out = call(&a, r#"{"method":"call.hangup","nowMs":3000}"#);
+        let _ = deliver_call(&a, &b, &out, 3100);
+        assert_eq!(phase_of(&a), ("ended".into(), "已结束".into()));
+        assert_eq!(phase_of(&b), ("ended".into(), "已结束".into()));
+    }
+
+    #[test]
     fn backup_export_restore_roundtrip_and_rollback() {
         let a = temp_engine("backup-a", "Alice");
         let b = temp_engine("backup-b", "Bob");
         pair_up(&a, &b);
-        let (id_a, id_b) = (
-            a.identity.device_id.clone(),
-            b.identity.device_id.clone(),
-        );
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
         let b_dir = b.data_dir.clone().unwrap();
 
         // 短口令拒绝;正常导出。
-        let out = call(
-            &a,
-            r#"{"method":"backup.export","passphrase":"123"}"#,
-        );
+        let out = call(&a, r#"{"method":"backup.export","passphrase":"123"}"#);
         assert_eq!(out.get("ok"), Some(&Value::Bool(false)));
-        let out = call(
-            &a,
-            r#"{"method":"backup.export","passphrase":"secret1"}"#,
-        );
+        let out = call(&a, r#"{"method":"backup.export","passphrase":"secret1"}"#);
         assert_eq!(out.get("ok"), Some(&Value::Bool(true)), "out: {out:?}");
         let packed_b64 = out
             .get("dataBase64")
@@ -9682,8 +10099,7 @@ mod remote_facade_tests {
         assert_eq!(b2.identity.device_id, id_a, "重启后身份已恢复为备份");
         let out = call(&b2, r#"{"method":"engine.info"}"#);
         assert_eq!(
-            out.get("restore")
-                .and_then(|r| r.get("applied")),
+            out.get("restore").and_then(|r| r.get("applied")),
             Some(&Value::Bool(true))
         );
         // 备份里的配对关系(A 已配对 B)一并恢复。
@@ -9699,7 +10115,11 @@ mod remote_facade_tests {
                 r#"{{"method":"backup.restore","mode":"immediate","passphrase":"secret1","dataBase64":"{packed_b64}"}}"#
             ),
         );
-        assert_eq!(out.get("restored"), Some(&Value::Bool(true)), "out: {out:?}");
+        assert_eq!(
+            out.get("restored"),
+            Some(&Value::Bool(true)),
+            "out: {out:?}"
+        );
         assert_eq!(out.get("restartRequired"), Some(&Value::Bool(true)));
         assert!(dispatch(&c, r#"{"method":"call.state"}"#).is_err());
         let out = call(&c, r#"{"method":"backup.state"}"#);
@@ -9720,8 +10140,7 @@ mod remote_facade_tests {
         drop(d);
         let contents = validate_backup_contents(
             zip_read_whitelist(
-                &BackupCodec::decrypt(&base64_decode(&packed_b64).unwrap(), "secret1")
-                    .unwrap(),
+                &BackupCodec::decrypt(&base64_decode(&packed_b64).unwrap(), "secret1").unwrap(),
             )
             .unwrap(),
         )

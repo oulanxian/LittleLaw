@@ -1149,14 +1149,22 @@ public struct RemoteFrame: Equatable, Sendable {
     public var atMs: Int64?
 
     public init?(raw: JSONValue) {
-        guard let data = raw["dataBase64"]?.stringValue, !data.isEmpty else {
+        // frameLatest 用 dataBase64，媒体帧事件用
+        // payloadBase64，同义都认。
+        guard let data = raw["dataBase64"]?.stringValue
+                ?? raw["payloadBase64"]?.stringValue,
+              !data.isEmpty else {
             return nil
         }
         width = raw["width"]?.intValue ?? 0
         height = raw["height"]?.intValue ?? 0
-        format = raw["format"]?.stringValue ?? "jpeg"
+        // frameLatest 形状 format:"jpeg"；媒体帧事件侧
+        // 同义字段叫 codec，两边都认，避免格式漂移误判。
+        format = raw["format"]?.stringValue
+            ?? raw["codec"]?.stringValue ?? "jpeg"
         dataBase64 = data
         atMs = raw["atMs"]?.intValue.map { Int64($0) }
+            ?? raw["timestampMs"]?.intValue.map { Int64($0) }
     }
 }
 
@@ -1221,6 +1229,54 @@ extension LittleLawEngine {
         _ = try await call(
             method: "remote.frameStop",
             params: ["peerId": .string(peerId)])
+    }
+
+    /// 通话媒体帧上行（call.sendMediaFrame{kind,codec,
+    /// payloadBase64}）：音频 kind="audio" codec="pcm16"
+    /// （16kHz 单声道小端 PCM16 分片）；视频 kind="video"
+    /// codec="jpeg"（前摄 JPEG 帧，带 width/height）。
+    /// 内核封 LLCM 信封投递对端并做静音/关摄像头门控；
+    /// 对端以 callMediaFrame 事件收到同形状字段。
+    /// 高频调用（音频约 50/s）：失败由调用方计数节流
+    /// 提示，不得逐帧刷 toast；dropped（未在通话/静音）
+    /// 内核以 accepted=false 回报，不是错误。
+    @discardableResult
+    public func callSendMediaFrame(
+        kind: String, codec: String, payloadBase64: String,
+        width: Int = 0, height: Int = 0
+    ) async throws -> JSONValue {
+        var params: [String: JSONValue] = [
+            "kind": .string(kind),
+            "codec": .string(codec),
+            "payloadBase64": .string(payloadBase64),
+        ]
+        if width > 0 { params["width"] = .number(Double(width)) }
+        if height > 0 { params["height"] = .number(Double(height)) }
+        if kind == "video" { params["keyframe"] = .bool(true) }
+        return try await call(method: "call.sendMediaFrame", params: params)
+    }
+
+    /// 被控画面帧上行（remote.sendMediaFrame{codec:"jpeg",
+    /// keyframe:true,sequence,width,height,payloadBase64}）：
+    /// 壳截屏缩放编码 JPEG 后逐帧注入，内核自动投递
+    /// 主控端，主控以 remote.frameLatest 拉到 format="jpeg"
+    /// 最新帧。sequence 必须 >=1 且单调递增（壳侧计数）。
+    @discardableResult
+    public func remoteSendMediaFrame(
+        codec: String = "jpeg", keyframe: Bool = true,
+        sequence: Int64, width: Int, height: Int,
+        payloadBase64: String
+    ) async throws -> JSONValue {
+        try await call(
+            method: "remote.sendMediaFrame",
+            params: [
+                "codec": .string(codec),
+                "keyframe": .bool(keyframe),
+                "sequence": .number(Double(sequence)),
+                "width": .number(Double(width)),
+                "height": .number(Double(height)),
+                "payloadBase64": .string(payloadBase64),
+            ])
     }
 
     /// 远控画面画质/帧率（remote.mediaConfigure{width,height,
