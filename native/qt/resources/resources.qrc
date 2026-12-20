@@ -1,5 +1,7 @@
 <RCC>
     <qresource prefix="/">
-        <file alias="icon.png">icon.png</file>
+        <file>icon.png</file>
+        <file>chevron.svg</file>
+        <file>check.svg</file>
     </qresource>
 </RCC>

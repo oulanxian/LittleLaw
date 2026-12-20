@@ -22,6 +22,23 @@ QString errText(int rc) {
   default: return QStringLiteral("未知错误");
   }
 }
+
+// 错误码只是粗分类(-3 同时覆盖建目录/写身份/随机源):失败后
+// 立即取内核明细(操作/路径/OS 错误号)拼进报错,不再只报 -3。
+QString errDetail(int rc) {
+  size_t need = 0;
+  llcore_last_error_message(nullptr, 0, &need);
+  if (need == 0)
+    return errText(rc);
+  QByteArray buf(static_cast<qsizetype>(need), Qt::Uninitialized);
+  size_t len = 0;
+  if (llcore_last_error_message(
+          reinterpret_cast<uint8_t *>(buf.data()),
+          static_cast<size_t>(buf.size()), &len) != LLCORE_OK)
+    return errText(rc);
+  buf.resize(static_cast<qsizetype>(len));
+  return QStringLiteral("%1:%2").arg(errText(rc), QString::fromUtf8(buf));
+}
 } // namespace
 
 Engine::Engine(QObject *parent) : QObject(parent) {}
@@ -36,7 +53,16 @@ quint32 Engine::abiVersion() const { return llcore_abi_version(); }
 bool Engine::open(const QString &dataDir, const QString &deviceName,
                   const QString &deviceModel, QString *error,
                   const TransportOptions &transport) {
-  QDir().mkpath(dataDir);
+  // 数据目录建不出来先在这里报清路径,不要把空/坏路径丢给内核
+  // 换一个无上下文的 -3(QStandardPaths 在 Windows 上若
+  // AppDataLocation 取不到会返回空串)。
+  if (dataDir.isEmpty() || !QDir().mkpath(dataDir)) {
+    if (error)
+      *error = QStringLiteral("数据目录无法创建:%1")
+                   .arg(dataDir.isEmpty() ? QStringLiteral("(空路径)")
+                                          : dataDir);
+    return false;
+  }
   dataDir_ = dataDir;
   deviceName_ = deviceName;
   deviceModel_ = deviceModel;
@@ -61,7 +87,13 @@ bool Engine::open(const QString &dataDir, const QString &deviceName,
       {"dataDir", dataDir},
       {"deviceName", deviceName},
       {"deviceModel", deviceModel},
+#if defined(Q_OS_WIN)
+      {"platform", QStringLiteral("windows-qt")},
+#elif defined(Q_OS_MACOS)
+      {"platform", QStringLiteral("macos-qt")},
+#else
       {"platform", QStringLiteral("linux-qt")},
+#endif
       {"useVault", transport.encryptFilesAtRest},
       {"transport", transportObj},
   };
@@ -73,9 +105,9 @@ bool Engine::open(const QString &dataDir, const QString &deviceName,
   if (rc != LLCORE_OK || !handle_) {
     handle_ = nullptr;
     if (error)
-      *error = QStringLiteral("llcore_engine_create 失败(%1:%2)")
+      *error = QStringLiteral("llcore_engine_create 失败(%1:%2),dataDir=%3")
                    .arg(rc)
-                   .arg(errText(rc));
+                   .arg(errDetail(rc), dataDir);
     return false;
   }
   QString infoErr;
@@ -133,7 +165,7 @@ QJsonObject Engine::call(const QString &method, const QJsonObject &fields,
       *error = QStringLiteral("%1 失败(%2:%3)")
                    .arg(method)
                    .arg(rc)
-                   .arg(errText(rc));
+                   .arg(errDetail(rc));
     return {};
   }
   out.resize(static_cast<qsizetype>(outLen));

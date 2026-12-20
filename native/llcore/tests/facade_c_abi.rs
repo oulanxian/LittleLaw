@@ -412,3 +412,53 @@ fn facade_engine_smoke() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+/// Windows 首启 -3 回归:dataDir 不可用时 engine_create 返回
+/// LLCORE_ERR_IO 且 last-error 明细带操作与路径(不再只有裸 -3);
+/// 成功创建后明细清空。嵌套不存在的 dataDir 须能首建身份。
+#[test]
+fn engine_create_io_failure_reports_detail() {
+    use llcore::error::llcore_last_error_message;
+
+    fn last_error() -> String {
+        let mut need = 0usize;
+        unsafe { llcore_last_error_message(ptr::null_mut(), 0, &mut need) };
+        let mut buf = vec![0u8; need];
+        let mut len = 0usize;
+        let rc = unsafe {
+            llcore_last_error_message(buf.as_mut_ptr(), buf.len(), &mut len)
+        };
+        assert_eq!(rc, 0);
+        String::from_utf8(buf[..len].to_vec()).unwrap()
+    }
+    // JSON 里 Windows 路径反斜杠须转义;统一用正斜杠(Rust/Qt 均接受)。
+    fn json_path(p: &std::path::Path) -> String {
+        p.display().to_string().replace('\\', "/")
+    }
+
+    let base = temp_dir("iofail");
+    let occupied = base.join("occupied");
+    std::fs::write(&occupied, b"x").unwrap();
+    let cfg = format!(r#"{{"dataDir":"{}"}}"#, json_path(&occupied));
+    let mut handle: *mut c_void = ptr::null_mut();
+    let rc = unsafe { llcore_engine_create(cfg.as_ptr(), cfg.len(), &mut handle) };
+    assert_eq!(rc, -3, "dataDir is a file should be LLCORE_ERR_IO");
+    assert!(handle.is_null());
+    let detail = last_error();
+    assert!(detail.contains("create data dir"), "{detail}");
+    assert!(detail.contains("occupied"), "{detail}");
+
+    // 嵌套新目录首建成功(身份三文件 + DB),且明细被清空。
+    let nested = base.join("AppData").join("Roaming").join("LittleLaw");
+    let cfg = format!(
+        r#"{{"dataDir":"{}","deviceName":"Win","deviceModel":"Windows 11"}}"#,
+        json_path(&nested)
+    );
+    let engine = create(&cfg);
+    assert!(nested.join("identity.crt").exists());
+    assert!(nested.join("identity.key").exists());
+    assert!(nested.join("identity.json").exists());
+    assert_eq!(last_error(), "");
+    unsafe { llcore_engine_close(engine) };
+    let _ = std::fs::remove_dir_all(&base);
+}

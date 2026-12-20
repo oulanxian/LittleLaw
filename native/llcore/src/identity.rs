@@ -17,6 +17,7 @@
 //! SEC1 最小编码与 PKCS#8 私钥、UTCTime/GeneralizedTime。
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -85,7 +86,10 @@ fn alg_id_ecdsa_sha256() -> Vec<u8> {
 
 fn rdn(oid_last: u8, value: &str) -> Vec<u8> {
     // SET { SEQUENCE { OID 2.5.4.x, PrintableString } }
-    let atv = seq(&[der_oid(&[0x55, 0x04, oid_last]), tlv(0x13, value.as_bytes())]);
+    let atv = seq(&[
+        der_oid(&[0x55, 0x04, oid_last]),
+        tlv(0x13, value.as_bytes()),
+    ]);
     tlv(0x31, &atv)
 }
 
@@ -180,10 +184,7 @@ pub fn build_cert_der(
         extensions,
     ]);
     let sig = llcrypto::p256_sign(priv_scalar, &tbs).map_err(|_| Error::Key)?;
-    let sig_der = seq(&[
-        der_integer_be(&sig[..32]),
-        der_integer_be(&sig[32..]),
-    ]);
+    let sig_der = seq(&[der_integer_be(&sig[..32]), der_integer_be(&sig[32..])]);
     Ok(seq(&[
         tbs,
         alg_id_ecdsa_sha256(),
@@ -219,7 +220,11 @@ pub fn cert_pem_encode(cert_der: &[u8]) -> String {
 
 /// 私钥 SEC1 PEM:全 LF、无尾随换行(CryptoUtils 形态)。
 pub fn key_pem_encode(priv_scalar: &[u8; 32]) -> Result<String> {
-    Ok(pem_encode("EC PRIVATE KEY", &sec1_der_encode(priv_scalar)?, false))
+    Ok(pem_encode(
+        "EC PRIVATE KEY",
+        &sec1_der_encode(priv_scalar)?,
+        false,
+    ))
 }
 
 /// 剥 PEM 头尾与空白后 base64 解码(与 Dart derOfCertPem 同口径的超集)。
@@ -423,7 +428,10 @@ fn unix_from_civil(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
 
 fn parse_der_time(der: &Der) -> Result<i64> {
     let text = std::str::from_utf8(der.content).map_err(|_| Error::Format("bad time"))?;
-    let digits = |s: &str| s.parse::<i64>().map_err(|_| Error::Format("bad time digits"));
+    let digits = |s: &str| {
+        s.parse::<i64>()
+            .map_err(|_| Error::Format("bad time digits"))
+    };
     match der.tag {
         0x17 if text.len() == 13 && text.ends_with('Z') => {
             let yy = digits(&text[0..2])?;
@@ -453,7 +461,9 @@ fn check_alg_id(der: &Der) -> Result<()> {
     // 接受带 NULL 参数(basic_utils)与无参数(标准)两种形态。
     let parts = der.children()?;
     if parts.is_empty() || parts[0].tag != 0x06 || parts[0].content != OID_ECDSA_SHA256 {
-        return Err(Error::Format("signature algorithm is not ecdsa-with-SHA256"));
+        return Err(Error::Format(
+            "signature algorithm is not ecdsa-with-SHA256",
+        ));
     }
     if parts.len() > 2 || (parts.len() == 2 && parts[1].tag != 0x05) {
         return Err(Error::Format("bad AlgorithmIdentifier parameters"));
@@ -587,16 +597,69 @@ const CERT_FILE: &str = "identity.crt";
 const KEY_FILE: &str = "identity.key";
 const META_FILE: &str = "identity.json";
 
+/// 清掉只读属性(Windows 上只读文件既不能 truncate 也不能被
+/// rename 覆盖,均报 ERROR_ACCESS_DENIED;身份文件被同步盘/杀软
+/// 标只读或旧版残留 .tmp 只读时,先清属性再重试一次)。
+/// 非只读或清不掉返回 false,调用方保留原始错误上报。
+fn clear_readonly(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return false;
+    }
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms).is_ok()
+}
+
 fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     let tmp = path.with_extension(match path.extension() {
         Some(ext) => format!("{}.tmp", ext.to_string_lossy()),
         None => "tmp".to_string(),
     });
-    fs::write(&tmp, content)?;
-    // Dart 侧 flush:true 后 rename;Rust fs::write 关闭即刷出到 OS,
-    // 断电级持久化需 sync_all,这里补上以对齐"原子写"承诺。
-    fs::File::open(&tmp)?.sync_all()?;
-    fs::rename(&tmp, path)?;
+    // 必须在写句柄上 sync_all:Windows 的 FlushFileBuffers 要求
+    // GENERIC_WRITE,只读句柄(File::open)sync 必报
+    // ERROR_ACCESS_DENIED(os error 5)——旧实现先 fs::write 再
+    // File::open(&tmp).sync_all(),Unix 上 fsync 只读 fd 合法故
+    // 一直正常,Windows 首启建身份三文件第一步即 -3 失败。
+    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp)?;
+        file.write_all(content)?;
+        // Dart 侧 flush:true 后 rename;断电级持久化需 sync_all,
+        // 在写句柄上做以对齐"原子写"承诺(见上 Windows 说明)。
+        file.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        // 残留 .tmp 被标只读时清属性重试一次,其余如实上报。
+        if !(clear_readonly(&tmp) && write_tmp(&tmp).is_ok()) {
+            return Err(Error::io_ctx(
+                format!("write identity temp file {}", tmp.display()),
+                e,
+            ));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        // Windows rename 覆盖只读目标同样 ACCESS_DENIED。
+        if clear_readonly(path) {
+            fs::rename(&tmp, path).map_err(|e| {
+                Error::io_ctx(
+                    format!("rename {} -> {}", tmp.display(), path.display()),
+                    e,
+                )
+            })?;
+        } else {
+            return Err(Error::io_ctx(
+                format!("rename {} -> {}", tmp.display(), path.display()),
+                e,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -613,10 +676,7 @@ fn recover_meta_from_cert(cert_pem: &str) -> Result<(String, String, String)> {
     let der = der_of_cert_pem(cert_pem)?;
     let cn = parse_cert_der(&der)?.subject_cn.unwrap_or_default();
     // 与 Dart 正则 CN=([0-9a-fA-F-]{36}) 等价:36 字符 hex/连字符。
-    let valid = cn.len() == 36
-        && cn
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-');
+    let valid = cn.len() == 36 && cn.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
     if !valid {
         return Err(Error::Io(
             "identity meta lost and cert CN unreadable; explicit recovery required".into(),
@@ -657,9 +717,7 @@ fn default_name(model: &str) -> String {
 
 fn uuid_v4() -> Result<String> {
     let mut b = [0u8; 16];
-    if !llcrypto::random_bytes(&mut b) {
-        return Err(Error::Io("random source failed".into()));
-    }
+    llcrypto::random_bytes_result(&mut b).map_err(Error::Io)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex_encode(&b);
@@ -689,14 +747,20 @@ impl Identity {
         device_name: Option<&str>,
         device_model: Option<&str>,
     ) -> Result<Identity> {
-        fs::create_dir_all(data_dir)?;
+        fs::create_dir_all(data_dir).map_err(|e| {
+            Error::io_ctx(format!("create data dir {}", data_dir.display()), e)
+        })?;
         let cert_file = data_dir.join(CERT_FILE);
         let key_file = data_dir.join(KEY_FILE);
         let meta_file = data_dir.join(META_FILE);
 
         if cert_file.exists() && key_file.exists() {
-            let cert_pem = fs::read_to_string(&cert_file)?;
-            let key_pem = fs::read_to_string(&key_file)?;
+            let cert_pem = fs::read_to_string(&cert_file).map_err(|e| {
+                Error::io_ctx(format!("read identity cert {}", cert_file.display()), e)
+            })?;
+            let key_pem = fs::read_to_string(&key_file).map_err(|e| {
+                Error::io_ctx(format!("read identity key {}", key_file.display()), e)
+            })?;
             let (mut device_id, mut name, mut model) = match fs::read_to_string(&meta_file)
                 .ok()
                 .and_then(|text| json::parse(&text).ok())
@@ -730,10 +794,7 @@ impl Identity {
             if model.is_empty() || model == "Unknown" {
                 if let Some(m) = device_model.filter(|m| !m.is_empty()) {
                     model = m.to_string();
-                    atomic_write(
-                        &meta_file,
-                        meta_json(&device_id, &name, &model).as_bytes(),
-                    )?;
+                    atomic_write(&meta_file, meta_json(&device_id, &name, &model).as_bytes())?;
                 }
             }
             // 名称同理:已有身份的名称是自动生成的
@@ -742,16 +803,12 @@ impl Identity {
             // (UIDevice/Host 名)补上并落盘,否则壳修好传名
             // 后老安装永远顶着 Unknown。用户改过的真名
             // 不在此列,绝不覆盖。
-            let name_is_auto = name.is_empty()
-                || name.ends_with("-Unknown")
-                || name == default_name(&model);
+            let name_is_auto =
+                name.is_empty() || name.ends_with("-Unknown") || name == default_name(&model);
             if name_is_auto {
                 if let Some(n) = device_name.filter(|n| !n.is_empty() && *n != name) {
                     name = n.to_string();
-                    atomic_write(
-                        &meta_file,
-                        meta_json(&device_id, &name, &model).as_bytes(),
-                    )?;
+                    atomic_write(&meta_file, meta_json(&device_id, &name, &model).as_bytes())?;
                 }
             }
             let _ = &mut device_id;
@@ -775,7 +832,7 @@ impl Identity {
             .map(|n| n.to_string())
             .unwrap_or_else(|| default_name(&model));
         let (priv_scalar, _pub65) =
-            llcrypto::p256_generate_keypair().ok_or_else(|| Error::Io("keygen failed".into()))?;
+            llcrypto::p256_generate_keypair_result().map_err(Error::Io)?;
         let (now_secs, now_millis) = now_unix();
         let cert_der = build_cert_der(&priv_scalar, &device_id, now_millis, now_secs)?;
         let cert_pem = cert_pem_encode(&cert_der);
@@ -831,7 +888,9 @@ impl Identity {
 /// 仅改 meta 里的设备名(FFI 用:不加载整身份)。
 pub fn rename_in_dir(data_dir: &Path, new_name: &str) -> Result<()> {
     let meta_file: PathBuf = data_dir.join(META_FILE);
-    let text = fs::read_to_string(&meta_file)?;
+    let text = fs::read_to_string(&meta_file).map_err(|e| {
+        Error::io_ctx(format!("read identity meta {}", meta_file.display()), e)
+    })?;
     let v = json::parse(&text)?;
     let device_id = v
         .get("deviceId")
@@ -855,6 +914,85 @@ mod tests {
             assert_eq!(unix_from_civil(y, mo, d, h, mi, s), secs);
         }
         assert_eq!(civil_from_unix(1735689600), (2025, 1, 1, 0, 0, 0));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "llcore-identity-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    /// Windows 首启回归:atomic_write 须在写句柄上 sync_all
+    /// (只读句柄 FlushFileBuffers 必 ACCESS_DENIED),且只读的
+    /// 目标文件/残留 .tmp 不得让覆盖写失败。Unix 上只读文件
+    /// rename 本就可覆盖,这里主要锁行为不回退;真 Windows
+    /// 语义靠写句柄 sync 的实现本身。
+    #[test]
+    fn atomic_write_overwrites_readonly_dest_and_tmp() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("identity.json");
+        atomic_write(&path, b"v1").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v1");
+
+        set_readonly(&path, true);
+        atomic_write(&path, b"v2").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v2");
+
+        // 残留只读 .tmp(上次失败/同步盘标记)同样要能覆盖。
+        let tmp = dir.join("identity.json.tmp");
+        fs::write(&tmp, b"stale").unwrap();
+        set_readonly(&tmp, true);
+        atomic_write(&path, b"v3").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v3");
+        assert!(!tmp.exists(), "tmp should be renamed away");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_or_create_nested_dir_then_reload_same_identity() {
+        // 模拟 Windows AppData 深层路径首启:目录不存在须逐级建,
+        // 三文件落盘后重载同一 deviceId(不重新生成)。
+        let base = temp_dir("nested");
+        let dir = base.join("AppData").join("Roaming").join("LittleLaw");
+        let first = Identity::load_or_create(&dir, Some("这台电脑"), Some("Windows 11"))
+            .expect("first create in nested dir");
+        for name in [CERT_FILE, KEY_FILE, META_FILE] {
+            assert!(dir.join(name).exists(), "{name} should exist");
+        }
+        let second = Identity::load_or_create(&dir, Some("这台电脑"), Some("Windows 11"))
+            .expect("reload");
+        assert_eq!(first.device_id, second.device_id);
+        assert_eq!(first.fingerprint, second.fingerprint);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_or_create_error_names_the_path() {
+        // dataDir 指向已存在的文件:建目录必失败,明细须带路径,
+        // 不能只剩裸 os error(壳据此定位 -3)。
+        let dir = temp_dir("notdir");
+        let file = dir.join("occupied");
+        fs::write(&file, b"x").unwrap();
+        let err = Identity::load_or_create(&file, None, None).unwrap_err();
+        assert_eq!(err.code(), crate::error::LLCORE_ERR_IO);
+        let text = err.to_string();
+        assert!(text.contains("create data dir"), "{text}");
+        assert!(text.contains("occupied"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

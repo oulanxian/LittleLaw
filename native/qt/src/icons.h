@@ -10,6 +10,7 @@ enum class Icon {
   Scan, Upload, Clipboard, Shield, Phone, Search, Plus,
   Check, Clock, Link, Send, Lock, ChevronRight, Monitor,
   Image, Mic, Bell, Archive, Key, Refresh,
+  Video, Close, Hangup,
 };
 
 inline void drawIcon(QPainter &p, const QRectF &r, Icon icon,
@@ -242,6 +243,41 @@ inline void drawIcon(QPainter &p, const QRectF &r, Icon icon,
     p.drawLine(pt(0.86, 0.10), pt(0.86, 0.34));
     p.drawLine(pt(0.86, 0.34), pt(0.62, 0.32));
     break;
+  case Icon::Video: { // 摄像机:机身 + 镜头
+    p.drawRoundedRect(QRectF(pt(0.05, 0.26), QSizeF(w * 0.58, h * 0.48)),
+                      w * 0.09, w * 0.09);
+    QPainterPath lens;
+    lens.moveTo(pt(0.63, 0.42));
+    lens.lineTo(pt(0.94, 0.26));
+    lens.lineTo(pt(0.94, 0.74));
+    lens.lineTo(pt(0.63, 0.58));
+    lens.closeSubpath();
+    p.drawPath(lens);
+    break;
+  }
+  case Icon::Close:
+    p.drawLine(pt(0.22, 0.22), pt(0.78, 0.78));
+    p.drawLine(pt(0.78, 0.22), pt(0.22, 0.78));
+    break;
+  case Icon::Hangup: { // 电话听筒转 135°:iOS 挂断式
+    p.translate(pt(0.5, 0.5));
+    p.rotate(135);
+    p.translate(-pt(0.5, 0.5));
+    QPainterPath path;
+    path.moveTo(pt(0.28, 0.10));
+    path.cubicTo(pt(0.14, 0.16), pt(0.10, 0.30), pt(0.16, 0.46));
+    path.cubicTo(pt(0.26, 0.72), pt(0.46, 0.88), pt(0.68, 0.92));
+    path.cubicTo(pt(0.82, 0.94), pt(0.90, 0.86), pt(0.90, 0.76));
+    path.lineTo(pt(0.90, 0.64));
+    path.lineTo(pt(0.66, 0.56));
+    path.lineTo(pt(0.56, 0.68));
+    path.cubicTo(pt(0.44, 0.60), pt(0.34, 0.48), pt(0.29, 0.34));
+    path.lineTo(pt(0.42, 0.26));
+    path.lineTo(pt(0.38, 0.10));
+    path.closeSubpath();
+    p.drawPath(path);
+    break;
+  }
   }
   p.restore();
 }
@@ -259,7 +295,8 @@ public:
 protected:
   void paintEvent(QPaintEvent *) override {
     QPainter p(this);
-    drawIcon(p, QRectF(1, 1, width() - 2, height() - 2), icon_, color_);
+    drawIcon(p, QRectF(1.5, 1.5, width() - 3, height() - 3), icon_,
+               color_, 1.6);
   }
 
 private:
@@ -267,10 +304,13 @@ private:
   QColor color_;
 };
 
+// 3x 渲染 + DPR 标注:Windows 125%/150% 缩放下线性图标不糊。
 inline QIcon makeIcon(Icon icon, const QColor &color, int size = 20) {
-  QPixmap pm(size * 2, size * 2);
+  QPixmap pm(size * 3, size * 3);
   pm.fill(Qt::transparent);
+  pm.setDevicePixelRatio(3.0);
   QPainter p(&pm);
-  drawIcon(p, QRectF(2, 2, size * 2 - 4, size * 2 - 4), icon, color, 3.2);
+  // 画笔坐标是逻辑像素(DPR 已由 pixmap 承担),不要再乘 3。
+  drawIcon(p, QRectF(1, 1, size - 2, size - 2), icon, color, 1.6);
   return QIcon(pm);
 }

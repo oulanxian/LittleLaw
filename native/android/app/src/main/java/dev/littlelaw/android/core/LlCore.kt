@@ -28,20 +28,28 @@ object LlCore {
     @Volatile
     private var loaded = false
 
-    /** 加载 libllcore.so + JNI 桥;失败抛带原因的异常,不静默降级。 */
+    /**
+     * 加载 libllcore.so + JNI 桥;失败抛带原因的异常,不静默降级。
+     * 两库分开加载并报清是哪一库、设备 ABI 与系统原始错误:
+     * llcore 失败多为 APK 缺该 ABI 的 .so 或 .so 依赖/对齐问题;
+     * llcore_jni 失败而 llcore 成功,多为桥的 DT_NEEDED 记了
+     * 构建机路径(无 SONAME 绝对路径链接,见 cpp/CMakeLists.txt)。
+     */
     @Synchronized
     fun load() {
         if (loaded) return
-        try {
-            System.loadLibrary("llcore")
-            System.loadLibrary("llcore_jni")
-        } catch (e: UnsatisfiedLinkError) {
-            throw LlCoreException(
-                code = -100,
-                method = null,
-                detail = "加载原生库失败(多为 jniLibs 缺对应 ABI 的 libllcore.so," +
-                    "先跑 build.sh --core-only):${e.message}",
-            )
+        for (lib in listOf("llcore", "llcore_jni")) {
+            try {
+                System.loadLibrary(lib)
+            } catch (e: UnsatisfiedLinkError) {
+                throw LlCoreException(
+                    code = -100,
+                    method = null,
+                    detail = "加载 lib$lib.so 失败" +
+                        "(设备 ABI=${android.os.Build.SUPPORTED_ABIS.joinToString()}," +
+                        "API=${android.os.Build.VERSION.SDK_INT}):${e.message}",
+                )
+            }
         }
         val abi = nativeAbiVersion()
         if (abi != EXPECTED_ABI_VERSION) {

@@ -148,6 +148,8 @@ void MainWindow::showScanPair(bool myCodeFirst) {
   dialog->setWindowTitle(QStringLiteral("配对新设备"));
   dialog->resize(560, 640);
   auto *root = new QVBoxLayout(dialog);
+  root->setContentsMargins(22, 18, 22, 18);
+  root->setSpacing(12);
   auto *tabs = new QTabWidget;
   root->addWidget(tabs);
 
@@ -163,7 +165,7 @@ void MainWindow::showScanPair(bool myCodeFirst) {
   preview->setAlignment(Qt::AlignCenter);
   preview->setMinimumHeight(200);
   preview->setStyleSheet(
-      QStringLiteral("background:rgba(0,0,0,0.06);border-radius:12px;"));
+      QStringLiteral("background:rgba(29,43,39,0.06);border-radius:16px;"));
   scanLay->addWidget(preview);
 
   auto state = std::make_shared<ScanState>();
@@ -680,6 +682,37 @@ QPushButton *dlgBtn(const QString &text, bool primary = false) {
   return b;
 }
 
+// 通话圆形按钮(iOS 通话界面):56px 圆 + 线性图标无底 +
+// 下方小字说明;接听绿/挂断红/中性玻璃,颜色表状态不染皮肤。
+QPushButton *callBtn(Icon icon, const QString &objectName,
+                     const QString &tip, bool whiteIcon) {
+  auto *b = new QPushButton;
+  b->setObjectName(objectName);
+  b->setFixedSize(56, 56);
+  b->setIcon(makeIcon(icon,
+                      whiteIcon ? QColor("#ffffff") : QColor("#43554f"),
+                      24));
+  b->setIconSize(QSize(24, 24));
+  b->setToolTip(tip);
+  b->setCursor(Qt::PointingHandCursor);
+  softShadow(b, 18, 40, 4);
+  return b;
+}
+QWidget *callOp(QPushButton *btn, const QString &text,
+                QLabel **captionOut = nullptr) {
+  auto *w = new QWidget;
+  auto *l = new QVBoxLayout(w);
+  l->setContentsMargins(0, 0, 0, 0);
+  l->setSpacing(6);
+  l->addWidget(btn, 0, Qt::AlignHCenter);
+  auto *cap = muted(text, 11);
+  cap->setAlignment(Qt::AlignCenter);
+  l->addWidget(cap);
+  if (captionOut)
+    *captionOut = cap;
+  return w;
+}
+
 QString callReasonText(const QString &reason) {
   if (reason.isEmpty() || reason == QStringLiteral("hangup") ||
       reason == QStringLiteral("ended") ||
@@ -714,7 +747,7 @@ public:
     setMinimumSize(640, 400);
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
-    setStyleSheet(QStringLiteral("background:#101613;border-radius:12px;"));
+    setStyleSheet(QStringLiteral("background:#101613;border-radius:16px;"));
   }
   std::function<void(const QJsonObject &)> onInput;
   bool inputEnabled = true;
@@ -972,30 +1005,40 @@ void MainWindow::showIncomingCall(const QString &peerId, bool video) {
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowTitle(video ? QStringLiteral("视频来电")
                                : QStringLiteral("语音来电"));
-  dialog->resize(380, 240);
+  dialog->resize(380, 320);
   auto *lay = new QVBoxLayout(dialog);
+  lay->setContentsMargins(28, 26, 28, 24);
+  lay->setSpacing(10);
   QString routeText;
   for (const auto &d : devices_)
     if (d.deviceId == peerId)
       routeText = d.routeText();
-  auto *title = label(
-      QStringLiteral("「%1」请求与你%2通话")
-          .arg(peerName(peerId),
-               video ? QStringLiteral("视频") : QStringLiteral("语音")),
-      16, QFont::DemiBold);
+  lay->addWidget(new Avatar(peerName(peerId), 68), 0, Qt::AlignHCenter);
+  auto *title = label(peerName(peerId), 20, QFont::DemiBold);
   title->setAlignment(Qt::AlignCenter);
   title->setWordWrap(true);
-  lay->addWidget(title, 1);
+  lay->addWidget(title);
+  auto *sub = muted(video ? QStringLiteral("请求与你视频通话")
+                          : QStringLiteral("请求与你语音通话"),
+                    13);
+  sub->setAlignment(Qt::AlignCenter);
+  lay->addWidget(sub);
   if (!routeText.isEmpty()) {
     auto *route = muted(QStringLiteral("连接模式:%1").arg(routeText), 12);
     route->setAlignment(Qt::AlignCenter);
     lay->addWidget(route);
   }
+  lay->addStretch();
   auto *ops = new QHBoxLayout;
-  auto *accept = dlgBtn(QStringLiteral("接听"), true);
-  auto *reject = dlgBtn(QStringLiteral("拒绝"));
-  ops->addWidget(accept);
-  ops->addWidget(reject);
+  ops->setSpacing(36);
+  auto *accept = callBtn(Icon::Phone, QStringLiteral("callGo"),
+                         QStringLiteral("接听"), true);
+  auto *reject = callBtn(Icon::Hangup, QStringLiteral("callStop"),
+                         QStringLiteral("拒绝"), true);
+  ops->addStretch();
+  ops->addWidget(callOp(reject, QStringLiteral("拒绝")));
+  ops->addWidget(callOp(accept, QStringLiteral("接听")));
+  ops->addStretch();
   lay->addLayout(ops);
   auto responded = std::make_shared<bool>(false);
   connect(accept, &QPushButton::clicked, this,
@@ -1080,8 +1123,10 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
   remoteInviteDialog_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowTitle(QStringLiteral("远程协助邀请"));
-  dialog->resize(420, 380);
+  dialog->resize(440, 420);
   auto *lay = new QVBoxLayout(dialog);
+  lay->setContentsMargins(26, 24, 26, 22);
+  lay->setSpacing(10);
   QString routeText;
   for (const auto &d : devices_)
     if (d.deviceId == peerId)
@@ -1108,8 +1153,9 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
         QStringLiteral("对方申请权限明细未随邀请到达,以下按本机默认"
                        "预选,请确认后再允许"),
         12));
-  lay->addWidget(label(QStringLiteral("允许的权限(可收紧):"), 13,
-                       QFont::Medium));
+  auto *permCard = glassCard();
+  auto *permLay = vbox(permCard, 16, 6);
+  permLay->addWidget(sectionTitle(QStringLiteral("允许的权限(可收紧)")));
   auto *viewBox = new QCheckBox(QStringLiteral("查看屏幕"));
   viewBox->setChecked(true);
   viewBox->setEnabled(false);
@@ -1128,17 +1174,19 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
   fileBox->setEnabled(!requestedKnown || reqFile);
   if (requestedKnown && !reqFile)
     fileBox->setText(QStringLiteral("传输文件(对方未申请)"));
-  lay->addWidget(viewBox);
-  lay->addWidget(inputBox);
-  lay->addWidget(clipBox);
-  lay->addWidget(fileBox);
+  permLay->addWidget(viewBox);
+  permLay->addWidget(inputBox);
+  permLay->addWidget(clipBox);
+  permLay->addWidget(fileBox);
+  lay->addWidget(permCard);
   lay->addWidget(muted(QStringLiteral("允许后你可随时在被控界面一键断开"), 12));
   lay->addStretch();
   auto *ops = new QHBoxLayout;
+  ops->setSpacing(12);
   auto *accept = dlgBtn(QStringLiteral("允许"), true);
   auto *reject = dlgBtn(QStringLiteral("拒绝"));
-  ops->addWidget(accept);
-  ops->addWidget(reject);
+  ops->addWidget(reject, 1);
+  ops->addWidget(accept, 1);
   lay->addLayout(ops);
   auto responded = std::make_shared<bool>(false);
   connect(accept, &QPushButton::clicked, this,
@@ -1284,6 +1332,8 @@ void MainWindow::showRemoteWindow() {
   // 主控横屏大画面;被控小窗状态卡。
   dialog->resize(isController ? 1100 : 520, isController ? 700 : 420);
   auto *lay = new QVBoxLayout(dialog);
+  lay->setContentsMargins(18, 16, 18, 16);
+  lay->setSpacing(12);
 
   QString routeText;
   for (const auto &d : devices_)
@@ -1313,7 +1363,10 @@ void MainWindow::showRemoteWindow() {
     lay->addWidget(canvas, 1);
     lay->addWidget(frameInfo);
 
-    auto *tools = new QHBoxLayout;
+    // 玻璃工具栏:画质/帧率/剪贴板/文件/断开同处一栏。
+    auto *toolBar = glassCard();
+    auto *tools = hbox(toolBar, 0, 10);
+    tools->setContentsMargins(14, 9, 14, 9);
     auto *quality = new QComboBox;
     quality->addItems({QStringLiteral("流畅 640×360"),
                        QStringLiteral("均衡 1280×720"),
@@ -1400,12 +1453,12 @@ void MainWindow::showRemoteWindow() {
       dialog->close();
     });
     tools->addWidget(endBtn);
-    lay->addLayout(tools);
+    lay->addWidget(toolBar);
     dialog->setProperty("fpsBox", QVariant::fromValue<QObject *>(fpsBox));
   } else {
     // ---- 被控:共享状态 + 已授予权限 + 断开(无画面/工具栏) ----
-    auto *cardBox = new QWidget;
-    auto *cl = new QVBoxLayout(cardBox);
+    auto *cardBox = glassCard();
+    auto *cl = vbox(cardBox, 18, 8);
     auto *shareState = label(QString(), 13, QFont::Medium);
     shareState->setWordWrap(true);
     cl->addWidget(shareState);
@@ -1605,19 +1658,26 @@ void MainWindow::showMediaPreview(const QVector<MediaItem> &items,
   auto *top = new QHBoxLayout;
   top->setContentsMargins(10, 8, 10, 8);
   auto *closeBtn = new QPushButton(QStringLiteral("✕"));
+  closeBtn->setFixedSize(34, 34);
+  closeBtn->setCursor(Qt::PointingHandCursor);
   closeBtn->setStyleSheet(
-      QStringLiteral("background:transparent;border:none;color:#ffffff;"
-                     "font-size:18px;padding:4px 10px;"));
+      QStringLiteral("QPushButton{background:rgba(255,255,255,0.16);"
+                     "border:1px solid rgba(255,255,255,0.35);"
+                     "border-radius:17px;color:#ffffff;font-size:15px;}"
+                     "QPushButton:hover{background:rgba(255,255,255,0.28);}"));
   auto *counter = new QLabel;
   counter->setStyleSheet(QStringLiteral("color:#ffffff;"));
   counter->setAlignment(Qt::AlignCenter);
   auto *infoBtn = new QPushButton(QStringLiteral("!"));
   infoBtn->setToolTip(QStringLiteral("查看信息参数"));
   infoBtn->setFixedSize(34, 34);
+  infoBtn->setCursor(Qt::PointingHandCursor);
   infoBtn->setStyleSheet(
-      QStringLiteral("background:rgba(255,255,255,0.18);color:#ffffff;"
-                     "border:1px solid rgba(255,255,255,0.55);"
-                     "border-radius:17px;font-size:18px;font-weight:700;"));
+      QStringLiteral("QPushButton{background:rgba(255,255,255,0.16);"
+                     "border:1px solid rgba(255,255,255,0.35);"
+                     "border-radius:17px;color:#ffffff;font-size:16px;"
+                     "font-weight:700;}"
+                     "QPushButton:hover{background:rgba(255,255,255,0.28);}"));
   top->addWidget(closeBtn);
   top->addWidget(counter, 1);
   top->addWidget(infoBtn);
@@ -1867,9 +1927,12 @@ void MainWindow::showCallDialog(const QString &peerId,
   callDialog_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowTitle(QStringLiteral("通话 · %1").arg(peerName));
-  dialog->resize(420, 380);
+  dialog->resize(440, 520);
   auto *lay = new QVBoxLayout(dialog);
-  auto *nameLabel = label(peerName, 20, QFont::DemiBold);
+  lay->setContentsMargins(28, 26, 28, 24);
+  lay->setSpacing(10);
+  lay->addWidget(new Avatar(peerName, 72), 0, Qt::AlignHCenter);
+  auto *nameLabel = label(peerName, 22, QFont::DemiBold);
   nameLabel->setAlignment(Qt::AlignCenter);
   lay->addWidget(nameLabel);
   QString routeText;
@@ -1881,7 +1944,7 @@ void MainWindow::showCallDialog(const QString &peerId,
     route->setAlignment(Qt::AlignCenter);
     lay->addWidget(route);
   }
-  auto *stateLabel = new QLabel(QStringLiteral("未通话"));
+  auto *stateLabel = muted(QStringLiteral("未通话"), 13);
   stateLabel->setAlignment(Qt::AlignCenter);
   stateLabel->setWordWrap(true);
   lay->addWidget(stateLabel);
@@ -1890,7 +1953,7 @@ void MainWindow::showCallDialog(const QString &peerId,
   videoLabel->setAlignment(Qt::AlignCenter);
   videoLabel->setMinimumHeight(200);
   videoLabel->setStyleSheet(
-      QStringLiteral("background:#000000;color:#ffffff;border-radius:10px;"));
+      QStringLiteral("background:#101613;color:#ffffff;border-radius:16px;"));
   videoLabel->hide();
   lay->addWidget(videoLabel, 1);
   auto *mediaLabel = muted(QString(), 11);
@@ -1898,35 +1961,52 @@ void MainWindow::showCallDialog(const QString &peerId,
   mediaLabel->setWordWrap(true);
   lay->addWidget(mediaLabel);
 
+  // iOS 通话式圆形操作区:图标 + 小字,状态切换显隐整组。
   auto *ops = new QHBoxLayout;
-  auto *voice = dlgBtn(QStringLiteral("语音通话"), true);
-  auto *video = dlgBtn(QStringLiteral("视频通话"));
-  auto *accept = dlgBtn(QStringLiteral("接听"), true);
-  auto *reject = dlgBtn(QStringLiteral("拒绝"));
-  auto *mute = dlgBtn(QStringLiteral("静音"));
-  auto *camera = dlgBtn(QStringLiteral("关闭摄像头"));
-  auto *hangup = dlgBtn(QStringLiteral("挂断"));
-  ops->addWidget(voice);
-  ops->addWidget(video);
-  ops->addWidget(accept);
-  ops->addWidget(reject);
-  ops->addWidget(mute);
-  ops->addWidget(camera);
-  ops->addWidget(hangup);
+  ops->setSpacing(28);
+  auto *voice = callBtn(Icon::Phone, QStringLiteral("callGo"),
+                        QStringLiteral("语音通话"), true);
+  auto *video = callBtn(Icon::Video, QStringLiteral("callNeutral"),
+                        QStringLiteral("视频通话"), false);
+  auto *accept = callBtn(Icon::Phone, QStringLiteral("callGo"),
+                         QStringLiteral("接听"), true);
+  auto *reject = callBtn(Icon::Hangup, QStringLiteral("callStop"),
+                         QStringLiteral("拒绝"), true);
+  auto *mute = callBtn(Icon::Mic, QStringLiteral("callNeutral"),
+                       QStringLiteral("静音"), false);
+  auto *camera = callBtn(Icon::Video, QStringLiteral("callNeutral"),
+                         QStringLiteral("关闭摄像头"), false);
+  auto *hangup = callBtn(Icon::Hangup, QStringLiteral("callStop"),
+                         QStringLiteral("挂断"), true);
+  QLabel *muteCap = nullptr;
+  QLabel *cameraCap = nullptr;
+  auto *voiceOp = callOp(voice, QStringLiteral("语音通话"));
+  auto *videoOp = callOp(video, QStringLiteral("视频通话"));
+  auto *acceptOp = callOp(accept, QStringLiteral("接听"));
+  auto *rejectOp = callOp(reject, QStringLiteral("拒绝"));
+  auto *muteOp = callOp(mute, QStringLiteral("静音"), &muteCap);
+  auto *cameraOp =
+      callOp(camera, QStringLiteral("关闭摄像头"), &cameraCap);
+  auto *hangupOp = callOp(hangup, QStringLiteral("挂断"));
+  ops->addStretch();
+  for (QWidget *op : {voiceOp, videoOp, rejectOp, acceptOp, muteOp,
+                      cameraOp, hangupOp})
+    ops->addWidget(op);
+  ops->addStretch();
   lay->addLayout(ops);
 
   auto refreshState = [this, stateLabel, videoLabel, mediaLabel, voice,
-                       video, accept, reject, mute, camera, hangup,
-                       peerId] {
+                       video, voiceOp, videoOp, acceptOp, rejectOp, muteOp,
+                       cameraOp, hangupOp, muteCap, cameraCap, peerId] {
     if (!realMode()) {
       stateLabel->setText(QStringLiteral("内核未连接,无法通话"));
       voice->setEnabled(false);
       video->setEnabled(false);
-      accept->hide();
-      reject->hide();
-      mute->hide();
-      camera->hide();
-      hangup->hide();
+      acceptOp->hide();
+      rejectOp->hide();
+      muteOp->hide();
+      cameraOp->hide();
+      hangupOp->hide();
       return;
     }
     QString err;
@@ -1997,17 +2077,17 @@ void MainWindow::showCallDialog(const QString &peerId,
     }
     const bool idle = state == QStringLiteral("idle");
     const bool incoming = state == QStringLiteral("incoming");
-    voice->setVisible(idle);
-    video->setVisible(idle);
-    accept->setVisible(incoming);
-    reject->setVisible(incoming);
-    mute->setVisible(!idle && !incoming);
-    camera->setVisible(!idle && !incoming);
-    hangup->setVisible(!idle && !incoming);
-    mute->setText(muted ? QStringLiteral("取消静音")
-                        : QStringLiteral("静音"));
-    camera->setText(cameraOff ? QStringLiteral("打开摄像头")
-                              : QStringLiteral("关闭摄像头"));
+    voiceOp->setVisible(idle);
+    videoOp->setVisible(idle);
+    acceptOp->setVisible(incoming);
+    rejectOp->setVisible(incoming);
+    muteOp->setVisible(!idle && !incoming);
+    cameraOp->setVisible(!idle && !incoming);
+    hangupOp->setVisible(!idle && !incoming);
+    muteCap->setText(muted ? QStringLiteral("取消静音")
+                           : QStringLiteral("静音"));
+    cameraCap->setText(cameraOff ? QStringLiteral("打开摄像头")
+                                 : QStringLiteral("关闭摄像头"));
     Q_UNUSED(peerId);
   };
   refreshState();
@@ -2127,8 +2207,10 @@ void MainWindow::showForwardPicker(
   auto *dialog = new QDialog(this);
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowTitle(title);
-  dialog->resize(380, 420);
+  dialog->resize(400, 440);
   auto *lay = new QVBoxLayout(dialog);
+  lay->setContentsMargins(22, 20, 22, 18);
+  lay->setSpacing(12);
   lay->addWidget(label(QStringLiteral("转发到其他会话/设备:"), 14,
                        QFont::DemiBold));
   auto *scroll = new QScrollArea;

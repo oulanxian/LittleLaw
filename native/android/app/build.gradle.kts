@@ -10,6 +10,9 @@ android {
     // namespace 独立,避免与现版 R 类/资源命名耦合。
     namespace = "dev.littlelaw.android"
     compileSdk = 35
+    // 写死与 CI/本地 SDK 一致的 build-tools;不写 AGP 默认找
+    // 34.0.0,只有 35.0.0 的机器直接构建失败。
+    buildToolsVersion = "35.0.0"
     // NDK 版本不写死:用本机已装版本;CMake 构建 JNI 桥时需要。
     // ndkVersion = "27.0.12077973"
 
@@ -19,8 +22,10 @@ android {
         // MediaProjection 需 21+,通知渠道 26+;再低收益小、适配账大。
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-native-skeleton"
+        // 正式版定版 3.0.0;versionCode = major*10000+minor*100+patch,
+        // 必须大于现 Flutter 版 47 才能覆盖安装、数据延续。
+        versionCode = 30000
+        versionName = "3.0.0"
 
         // 只出主流 ABI;arm64 为真机主目标,x86_64 供模拟器。
         ndk {
@@ -61,7 +66,8 @@ android {
     kotlin {
         compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
     }
-    buildFeatures { compose = true }
+    // buildConfig:关于页版本读 BuildConfig.VERSION_NAME,单点维护。
+    buildFeatures { compose = true; buildConfig = true }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
         jniLibs { useLegacyPackaging = false }
@@ -76,6 +82,31 @@ val decodeIcons = tasks.register<Exec>("decodeIcons") {
     commandLine("bash", "decode_icons.sh")
 }
 tasks.named("preBuild") { dependsOn(decodeIcons) }
+
+// 打包前校验三 ABI 的 libllcore.so 都在 jniLibs:arm64-v8a 真机、
+// armeabi-v7a 老设备、x86_64 模拟器,缺任何一个都在构建期明确
+// 报错,而不是装到对应设备才 code=-100。只挂 merge*NativeLibs
+// (真正打包 .so 的任务),不挡纯逻辑单测 testDebugUnitTest。
+val verifyNativeLibs = tasks.register("verifyNativeLibs") {
+    description = "校验 jniLibs 三 ABI libllcore.so 齐全"
+    doLast {
+        val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        val missing = abis.filter { abi ->
+            !layout.projectDirectory
+                .file("src/main/jniLibs/$abi/libllcore.so").asFile.isFile
+        }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "jniLibs 缺 ${missing.joinToString()} 的 libllcore.so。" +
+                    "先在 native/android 执行 ./build.sh --core-only " +
+                    "(cargo-ndk 三 ABI 构建),再打包;缺 ABI 的 APK " +
+                    "装到对应设备会加载原生库失败(code=-100)。",
+            )
+        }
+    }
+}
+tasks.matching { it.name.matches(Regex("merge.*NativeLibs")) }
+    .configureEach { dependsOn(verifyNativeLibs) }
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")

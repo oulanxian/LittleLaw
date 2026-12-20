@@ -62,7 +62,10 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::crypto::{BackupCodec, FileVault};
 use crate::discovery::{self, DatagramOutcome, DiscoveryTracker, RejectReason};
-use crate::error::{Error, Result, LLCORE_ERR_ARG, LLCORE_ERR_BUFFER, LLCORE_OK};
+use crate::error::{
+    clear_last_error, set_last_error, Error, Result, LLCORE_ERR_ARG, LLCORE_ERR_BUFFER,
+    LLCORE_OK,
+};
 use crate::identity::{
     der_of_cert_pem, fingerprint_of_cert_pem, key_pem_parse, public_point65_of_cert_der, Identity,
 };
@@ -105,7 +108,10 @@ use crate::webrtc_bridge::{
 fn guard<F: FnOnce() -> c_int>(f: F) -> c_int {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(code) => code,
-        Err(_) => LLCORE_ERR_ARG,
+        Err(_) => {
+            set_last_error("internal panic in llcore facade (caught at FFI boundary)");
+            LLCORE_ERR_ARG
+        }
     }
 }
 
@@ -238,9 +244,15 @@ pub unsafe extern "C" fn llcore_engine_create(
                     pending: Mutex::new(None),
                 };
                 *out_handle = Box::into_raw(Box::new(h)) as *mut c_void;
+                clear_last_error();
                 LLCORE_OK
             }
-            Err(e) => e.code(),
+            Err(e) => {
+                // -3 等粗码之外把明细(操作/路径/OS 错误号)留给
+                // 壳经 llcore_last_error_message 取回展示。
+                set_last_error(e.to_string());
+                e.code()
+            }
         }
     })
 }
@@ -295,7 +307,10 @@ pub unsafe extern "C" fn llcore_engine_call(
                 *pending = None;
                 match dispatch(&h.engine, req) {
                     Ok(value) => value.to_json().into_bytes(),
-                    Err(e) => return e.code(),
+                    Err(e) => {
+                        set_last_error(e.to_string());
+                        return e.code();
+                    }
                 }
             }
         };
@@ -312,6 +327,7 @@ pub unsafe extern "C" fn llcore_engine_call(
             slice::from_raw_parts_mut(out, data.len()).copy_from_slice(&data);
         }
         *pending = None;
+        clear_last_error();
         LLCORE_OK
     })
 }
@@ -325,7 +341,9 @@ fn build_engine(config: &str) -> Result<Engine> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     if let Some(dir) = &data_dir {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            Error::io_ctx(format!("create data dir {}", dir.display()), e)
+        })?;
     }
     // 待恢复备份在加载身份/打开 DB 之前原子应用
     // (backup.restore onRestart 语义);失败已回滚旧数据,

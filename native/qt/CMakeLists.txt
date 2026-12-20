@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(littlelaw-qt VERSION 0.1.0 LANGUAGES CXX)
+# 正式版定版 3.0.0(四端统一;发版只改这一处,经 LL_APP_VERSION
+# 注入 main/about 与 packaging 脚本读取)。
+project(littlelaw-qt VERSION 3.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -82,6 +84,8 @@ target_include_directories(littlelaw-qt PRIVATE
   "${LL_NATIVE_DIR}/llcore/include"
 )
 target_link_libraries(littlelaw-qt PRIVATE Qt6::Widgets Qt6::Network "${LLCORE_LIB}")
+target_compile_definitions(littlelaw-qt PRIVATE
+  LL_APP_VERSION="${PROJECT_VERSION}")
 if(Qt6Multimedia_FOUND)
   target_link_libraries(littlelaw-qt PRIVATE Qt6::Multimedia)
   if(Qt6MultimediaWidgets_FOUND)

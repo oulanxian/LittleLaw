@@ -1,5 +1,7 @@
 package dev.littlelaw.android.ui
 
+import dev.littlelaw.android.BuildConfig
+
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
@@ -73,6 +75,7 @@ import dev.littlelaw.android.remote.RemoteAccessibilityService
 import dev.littlelaw.android.remote.RemoteSessionController
 import dev.littlelaw.android.remote.ScreenCaptureService
 import dev.littlelaw.android.ui.theme.LocalSkinAmbience
+import dev.littlelaw.android.ui.theme.liquidGlass
 import dev.littlelaw.android.ui.theme.Skin
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -107,7 +110,8 @@ private fun SectionTitle(text: String) {
         text,
         style = MaterialTheme.typography.titleSmall,
         fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 20.dp, bottom = 8.dp),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 24.dp, bottom = 10.dp),
     )
 }
 
@@ -116,7 +120,7 @@ private fun PageColumn(content: @Composable () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 20.dp, vertical = 16.dp),
     ) { content() }
 }
 
@@ -201,13 +205,17 @@ fun WorkbenchScreen(
 ) {
     val ambience = LocalSkinAmbience.current
     PageColumn {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = ambience.personalCard),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
+        // 个人卡:玻璃面 + 皮肤氛围色薄染(只染氛围,不染控件)。
+        Box(
+            modifier = Modifier.fillMaxWidth()
+                .liquidGlass(ambience, RoundedCornerShape(20.dp))
+                .background(
+                    ambience.personalCard.copy(alpha = 0.45f),
+                    RoundedCornerShape(20.dp),
+                ),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -1035,8 +1043,15 @@ fun ChatScreen(
             }
         }
 
+        // 输入栏:iOS 式浮动玻璃胶囊(liquidGlassCapsule 对位)。
         Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            modifier = Modifier.fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .liquidGlass(
+                    LocalSkinAmbience.current,
+                    RoundedCornerShape(28.dp),
+                )
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1054,6 +1069,18 @@ fun ChatScreen(
                 placeholder = { Text("发消息…") },
                 modifier = Modifier.weight(1f),
                 maxLines = 4,
+                shape = RoundedCornerShape(22.dp),
+                colors = androidx.compose.material3
+                    .OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor =
+                            androidx.compose.ui.graphics.Color.Transparent,
+                        unfocusedBorderColor =
+                            androidx.compose.ui.graphics.Color.Transparent,
+                        focusedContainerColor =
+                            androidx.compose.ui.graphics.Color.Transparent,
+                        unfocusedContainerColor =
+                            androidx.compose.ui.graphics.Color.Transparent,
+                    ),
             )
             Button(
                 onClick = {
@@ -1325,9 +1352,15 @@ private fun MessageBubble(
                     } else {
                         MaterialTheme.colorScheme.surfaceVariant
                     },
-                    RoundedCornerShape(14.dp),
+                    // iOS 气泡非对称圆角:尾侧小圆角,其余 18。
+                    RoundedCornerShape(
+                        topStart = 18.dp,
+                        topEnd = 18.dp,
+                        bottomStart = if (mine) 18.dp else 6.dp,
+                        bottomEnd = if (mine) 6.dp else 18.dp,
+                    ),
                 )
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             if (message.isFileLike) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2241,7 +2274,7 @@ fun SettingsScreen(
                 text = {
                     Text(
                         "原生版:Jetpack Compose + Rust 内核(llcore)。\n" +
-                            "版本 0.1.0-native-skeleton" +
+                            "版本 ${BuildConfig.VERSION_NAME}" +
                             (ready?.let { " · 内核 ABI v${it.self.abiVersion}" }
                                 ?: "") +
                             "\n数据只存在你的设备上,消息端到端加密。",

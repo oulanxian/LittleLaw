@@ -3,6 +3,8 @@
 #include <QDir>
 #include <QFont>
 #include <QIcon>
+#include <QPalette>
+#include <QStyleFactory>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -25,11 +27,37 @@ int main(int argc, char *argv[]) {
   QApplication app(argc, argv);
   QApplication::setOrganizationName(QStringLiteral("LittleLaw"));
   QApplication::setApplicationName(QStringLiteral("LittleLaw"));
+#ifdef LL_APP_VERSION
+  QApplication::setApplicationVersion(QStringLiteral(LL_APP_VERSION));
+#endif
   // 窗口/任务栏图标:现版二次元图标,经 resources.qrc 内嵌
   // (PNG 由 decode_icons.sh 从 base64 源解码生成)。
   QApplication::setWindowIcon(QIcon(QStringLiteral(":/icon.png")));
 
-  QFont font(QStringLiteral("Noto Sans CJK SC"));
+  // Fusion + 全量 QSS:Windows 原生样式与自绘主题混排会露出
+  // 系统灰边/方角控件,Fusion 让胶囊/玻璃/勾选框跨平台一致
+  // (文件选择等静态对话框仍走系统原生)。
+  if (QStyle *fusion = QStyleFactory::create(QStringLiteral("Fusion")))
+    QApplication::setStyle(fusion);
+  // 浅色调色板:Windows 深色模式下未被 QSS 覆盖的角落也不变黑。
+  QPalette palette;
+  palette.setColor(QPalette::Window, QColor("#f4f9f6"));
+  palette.setColor(QPalette::WindowText, QColor("#1d2b27"));
+  palette.setColor(QPalette::Base, Qt::white);
+  palette.setColor(QPalette::Text, QColor("#1d2b27"));
+  palette.setColor(QPalette::Button, QColor("#ffffff"));
+  palette.setColor(QPalette::ButtonText, QColor("#2c3f39"));
+  palette.setColor(QPalette::Highlight, QColor("#d8f0e4"));
+  palette.setColor(QPalette::HighlightedText, QColor("#1d2b27"));
+  palette.setColor(QPalette::PlaceholderText, QColor("#9db0a9"));
+  QApplication::setPalette(palette);
+  // 字体栈:Windows 微软雅黑 UI 为主,Linux/macOS 各走系统中文。
+  QFont font;
+  font.setFamilies({QStringLiteral("Microsoft YaHei UI"),
+                    QStringLiteral("Segoe UI"),
+                    QStringLiteral("PingFang SC"),
+                    QStringLiteral("Noto Sans CJK SC"),
+                    QStringLiteral("sans-serif")});
   font.setPixelSize(13);
   QApplication::setFont(font);
 

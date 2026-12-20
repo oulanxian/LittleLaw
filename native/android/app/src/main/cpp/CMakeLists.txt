@@ -12,10 +12,17 @@ if(NOT EXISTS "${LLCORE_SO}")
         "用 cargo-ndk 构建 llcore,或手动把对应 ABI 的 libllcore.so 放到该路径。")
 endif()
 
-add_library(llcore SHARED IMPORTED)
-set_target_properties(llcore PROPERTIES IMPORTED_LOCATION "${LLCORE_SO}")
+# 不能用 IMPORTED_LOCATION 绝对路径链接:Rust cdylib 产物没有
+# SONAME,链接器会把命令行上的绝对路径原样写进 llcore_jni 的
+# DT_NEEDED(如 /home/runner/.../jniLibs/arm64-v8a/libllcore.so),
+# APK 里明明有对应 ABI 的 .so,真机 dlopen 仍按构建机路径找库
+# 而失败(code=-100 实测根因)。改用 -L + -l:libllcore.so,
+# DT_NEEDED 只记文件名,运行时在 APK 的 lib/<abi>/ 里命中。
+# build.sh 另给 libllcore.so 本身打 SONAME,双保险。
+get_filename_component(LLCORE_SO_DIR "${LLCORE_SO}" DIRECTORY)
 
 add_library(llcore_jni SHARED llcore_jni.cpp)
+target_link_directories(llcore_jni PRIVATE "${LLCORE_SO_DIR}")
 
 # C ABI 头是四端共同契约:native/llcore/include/llcore.h
 # 本文件位于 native/android/app/src/main/cpp,向上五级到 native/。
@@ -26,4 +33,4 @@ target_compile_features(llcore_jni PRIVATE cxx_std_17)
 target_compile_options(llcore_jni PRIVATE -Wall -Wextra -Werror)
 
 find_library(log-lib log)
-target_link_libraries(llcore_jni llcore ${log-lib})
+target_link_libraries(llcore_jni PRIVATE "-l:libllcore.so" ${log-lib})

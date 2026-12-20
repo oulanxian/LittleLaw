@@ -399,18 +399,25 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// 生成 P-256 密钥对:(私钥标量 32B, 未压缩公钥点 65B)。
 /// 随机源失败返回 None。私钥由调用方保管/清零。
 pub fn p256_generate_keypair() -> Option<([u8; 32], [u8; 65])> {
+    p256_generate_keypair_result().ok()
+}
+
+/// 同 [`p256_generate_keypair`],但随机源失败带 getrandom 明细,
+/// 供上层把「随机源真失败」与文件 IO 失败区分上报。无弱随机
+/// fallback:OS CSPRNG 不可用时如实报错,绝不降级时间/计数器种子。
+pub fn p256_generate_keypair_result() -> Result<([u8; 32], [u8; 65]), String> {
     // 标量落在 [1, n-1] 的概率极高,循环只是兜底。
     loop {
         let mut scalar = [0u8; 32];
-        getrandom::fill(&mut scalar).ok()?;
+        random_bytes_result(&mut scalar)?;
         if let Ok(secret) = SecretKey::from_slice(&scalar) {
             let public: [u8; 65] = secret
                 .public_key()
                 .to_sec1_bytes()
                 .as_ref()
                 .try_into()
-                .ok()?;
-            return Some((scalar, public));
+                .map_err(|_| "p256 public key encoding failed".to_string())?;
+            return Ok((scalar, public));
         }
     }
 }
@@ -523,7 +530,18 @@ pub fn p256_verify_digest(
 
 /// 安全随机字节(OS CSPRNG);失败返回 false。
 pub fn random_bytes(out: &mut [u8]) -> bool {
-    getrandom::fill(out).is_ok()
+    random_bytes_result(out).is_ok()
+}
+
+/// 安全随机字节(OS CSPRNG),失败带明细。
+///
+/// 后端:getrandom 0.3 在 Windows 10+ 走 bcryptprimitives 的
+/// ProcessPrng(非旧 BCryptGenRandom),该后端恒返回 Ok——Windows
+/// 上随机源实际不会以 -3 失败,-3 必为文件/网络 IO;其它平台
+/// (getrandom syscall/getentropy 等)失败时此处给出 OS 错误码,
+/// 上层据此与 IO 失败区分。无弱随机 fallback。
+pub fn random_bytes_result(out: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(out).map_err(|e| format!("random source failed (getrandom): {e}"))
 }
 
 #[cfg(test)]

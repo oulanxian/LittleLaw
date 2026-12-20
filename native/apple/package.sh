@@ -4,7 +4,9 @@
 # 用法:
 #   bash package.sh ios   # dist/LittleLaw-unsigned.ipa
 #   bash package.sh mac   # dist/LittleLaw-macOS-unsigned.zip
-#   bash package.sh all   # 两者都打
+#   bash package.sh dmg   # dist/LittleLaw-<版本>-macOS.dmg(拖拽安装,
+#                         # 内含 Applications 快捷方式;先跑 mac 构建)
+#   bash package.sh all   # ios + mac + dmg
 #
 # 前置:Mac + Xcode + XcodeGen(brew install xcodegen)+ Rust 工具链。
 # Libs/<triple>/libllcore.a 缺失时自动先跑 ./build.sh xcframework
@@ -18,7 +20,8 @@
 #   - macOS .app 只做 ad-hoc 签名(codesign --sign -):Apple Silicon
 #     上未签名二进制无法执行,ad-hoc 是能跑的最低限度;未公证,
 #     浏览器下载后首次打开需右键「打开」或 xattr -dr
-#     com.apple.quarantine LittleLaw.app。
+#     com.apple.quarantine LittleLaw.app。dmg 同理未签名未公证,
+#     打开 dmg 本身也可能被 Gatekeeper 拦,右键「打开」放行。
 #
 # 未验证:编写环境无 Xcode/XcodeGen,本脚本只做过 bash -n 静态检查,
 # 未真跑。首次在 Mac/CI 上跑时逐段看报错修正。
@@ -133,16 +136,59 @@ build_mac() {
   ls -lh "$DIST_DIR/LittleLaw-macOS-unsigned.zip"
 }
 
+# 版本单点:App/project.yml 的 MARKETING_VERSION(四端定版 3.0.0)。
+app_version() {
+  sed -n 's/.*MARKETING_VERSION: *"\([0-9][0-9.]*\)".*/\1/p' \
+    "$APPLE_DIR/App/project.yml" | head -1
+}
+
+build_dmg() {
+  require hdiutil "hdiutil 是 macOS 自带工具,本脚本只能在 Mac 上打 dmg。"
+  build_mac
+  local version dmg staging app
+  version="$(app_version)"
+  [ -n "$version" ] || die "从 App/project.yml 读不到 MARKETING_VERSION"
+  app="$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
+  [ -d "$app" ] || die "找不到 macOS 构建产物 $app"
+  dmg="$DIST_DIR/LittleLaw-$version-macOS.dmg"
+  staging="$BUILD_DIR/dmg-staging"
+  rm -rf "$staging" "$dmg"
+  mkdir -p "$staging"
+  cp -R "$app" "$staging/"
+  # 拖拽安装目标:Applications 快捷方式与 .app 并排。
+  ln -s /Applications "$staging/Applications"
+  echo "==> hdiutil create $dmg"
+  hdiutil create \
+    -volname "LittleLaw $version" \
+    -srcfolder "$staging" \
+    -ov -format UDZO \
+    "$dmg"
+  # 校验:dmg 可挂载且内含 LittleLaw.app 与 Applications 链接。
+  local mount_point
+  mount_point="$(mktemp -d)"
+  hdiutil attach "$dmg" -mountpoint "$mount_point" -nobrowse -quiet \
+    || die "dmg 挂载校验失败:$dmg"
+  if [ ! -d "$mount_point/LittleLaw.app" ] \
+     || [ ! -L "$mount_point/Applications" ]; then
+    hdiutil detach "$mount_point" -quiet || true
+    die "dmg 内缺 LittleLaw.app 或 Applications 快捷方式"
+  fi
+  hdiutil detach "$mount_point" -quiet
+  rmdir "$mount_point" 2>/dev/null || true
+  ls -lh "$dmg"
+}
+
 case "${1:-}" in
   ios) build_ios ;;
   mac) build_mac ;;
-  all) build_ios; build_mac ;;
+  dmg) build_dmg ;;
+  all) build_ios; build_dmg ;;  # dmg 内部含 mac 构建+zip
   *)
-    echo "用法:$0 {ios|mac|all}" >&2
+    echo "用法:$0 {ios|mac|dmg|all}" >&2
     exit 2
     ;;
 esac
 
 echo "==> 产物校验和"
 (cd "$DIST_DIR" && shasum -a 256 LittleLaw-unsigned.ipa \
-  LittleLaw-macOS-unsigned.zip 2>/dev/null || true)
+  LittleLaw-macOS-unsigned.zip LittleLaw-*-macOS.dmg 2>/dev/null || true)

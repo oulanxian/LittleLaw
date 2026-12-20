@@ -154,6 +154,7 @@ private:
   QPushButton *sendBtn_ = nullptr;
   QVBoxLayout *fileDetail_ = nullptr;
   QVector<ToggleSwitch *> toggles_;
+  QVector<ClickableFrame *> skinTiles_; // 设置页皮肤磁贴(选中环)
   QLineEdit *rendezvousInput_ = nullptr;
 
   // 远控会话状态(跨 refreshAll 保留;信令走 remote.* facade)

@@ -76,9 +76,14 @@ gradle wrapper --gradle-version 8.9   # 生成 gradlew 等,生成后入库
       compileSdk 35 是已知稳定搭配,但与现版(AGP 9.1.1 / Kotlin 2.3.20 /
       compileSdk 36)不一致;升级对齐需连同真机回归,未做。
 - [ ] `gradlew`/`gradle-wrapper.jar` 未生成入库(无 JDK),`build.sh` 会明确报错指引。
-- [ ] cargo-ndk 构建 llcore 未跑:rusqlite bundled、ring 等在
-      Android 三个 ABI 上能否编过、`.so` 体积、16KB page size 对齐
-      (Android 15 要求)均未验证。
+- [x] cargo-ndk 三 ABI 构建已本地跑通并校验 APK 内
+      `lib/<abi>/libllcore.so`+`libllcore_jni.so` 齐全。
+      真机 code=-100 根因:Rust cdylib 无 SONAME + CMake 绝对
+      路径链接,使 llcore_jni 的 DT_NEEDED 记构建机路径,APK
+      有 .so 也 dlopen 失败;已改 CMake `-l:libllcore.so` +
+      build.sh 打 SONAME/写死 `--platform 26`/校验 SONAME,
+      gradle 打包前校验三 ABI 齐全。16KB page size 对齐与
+      真机加载仍待真机复测。
 - [ ] 发布签名未接(沿用现版 key.properties 方案待抄),release 包未验 R8 后 JNI 符号。
 
 功能与联调:

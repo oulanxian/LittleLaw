@@ -47,6 +47,13 @@ extern "C" {
 /* ABI 版本,当前为 5。调用方据此判断绑定是否匹配。 */
 uint32_t llcore_abi_version(void);
 
+/* 本线程最近一次 llcore_engine_create/llcore_engine_call 失败的
+ * 明细文本(UTF-8,无 NUL):错误码只是粗分类(如 -3 同时覆盖建
+ * 目录/写身份文件/随机源),明细含具体操作、路径与 OS 错误号。
+ * 变长输出三元组,缓冲不足返回 LLCORE_ERR_BUFFER 并回写所需
+ * 长度;无失败记录时长度为 0。须在失败后同线程立即取。 */
+int llcore_last_error_message(uint8_t *out, size_t out_cap, size_t *out_len);
+
 /* ------------------------------------------------ 身份密钥(阶段 1) */
 
 /* 生成新身份密钥对:priv_out 写私钥标量 32B,pub_out 写公钥点 65B。

@@ -123,7 +123,7 @@ QWidget *middlePanel(const QString &title, const QString &searchHint,
   panel->setObjectName(QStringLiteral("panel"));
   panel->setFixedWidth(308);
   auto *lay = vbox(panel, 18, 12);
-  lay->addWidget(label(title, 17, QFont::DemiBold));
+  lay->addWidget(label(title, 20, QFont::Bold));
   if (!searchHint.isEmpty()) {
     auto *search = new QLineEdit;
     search->setPlaceholderText(searchHint);
@@ -654,6 +654,11 @@ void MainWindow::applySkin(int index) {
   QSettings().setValue(QStringLiteral("ui/skin"), index);
   bg_->setSkin(kSkins[index]);
   setStyleSheet(appStyleSheet(kSkins[index]));
+  for (int i = 0; i < skinTiles_.size(); ++i) {
+    skinTiles_[i]->setProperty("selected", i == index);
+    skinTiles_[i]->style()->unpolish(skinTiles_[i]);
+    skinTiles_[i]->style()->polish(skinTiles_[i]);
+  }
   for (auto *t : toggles_)
     t->setAccent(kSkins[index].accent);
   refreshChat(); // 我方气泡氛围随皮肤
@@ -698,6 +703,7 @@ void MainWindow::refreshAll() {
   selTransfer_ =
       qBound(0, selTransfer_, qMax(0, int(transfers_.size()) - 1));
   toggles_.clear();
+  skinTiles_.clear();
   while (pages_->count() > 0) {
     QWidget *w = pages_->widget(0);
     pages_->removeWidget(w);
@@ -1066,7 +1072,8 @@ void MainWindow::loadRealData() {
 
 // ---------------------------------------------------------------- 左导航
 QWidget *MainWindow::buildNav() {
-  auto *nav = new QWidget;
+  auto *nav = new QFrame;
+  nav->setObjectName(QStringLiteral("sidebar"));
   nav->setFixedWidth(216);
   auto *lay = vbox(nav, 18, 6);
   lay->setContentsMargins(16, 20, 12, 16);
@@ -1082,8 +1089,10 @@ QWidget *MainWindow::buildNav() {
   lay->addWidget(brand);
   lay->addSpacing(14);
 
-  // 个人卡:本机身份(engine.info 真数据)+ 扫一扫
+  // 个人卡:本机身份(engine.info 真数据)+ 扫一扫;
+  // 氛围色随皮肤(personalCard),与 iOS 一致。
   auto *me = card();
+  me->setObjectName(QStringLiteral("personalCard"));
   auto *ml = hbox(me, 0, 10);
   ml->setContentsMargins(12, 11, 10, 11);
   const QString myName = !myName_.isEmpty() ? myName_
@@ -1190,7 +1199,7 @@ QWidget *MainWindow::buildWorkbench() {
     });
     hl->addWidget(refresh);
   }
-  auto *addBtn = ghostBtn(QStringLiteral("＋ 添加设备"));
+  auto *addBtn = ghostBtn(QStringLiteral("+ 添加设备"));
   connect(addBtn, &QPushButton::clicked, this,
           [this] { showScanPair(false); });
   hl->addWidget(addBtn);
@@ -1770,7 +1779,7 @@ QWidget *MainWindow::buildMessages() {
                         : lines.join(QLatin1Char('\n')));
   });
   list->insertWidget(list->count() - 1, searchContent);
-  auto *createGroup = ghostBtn(QStringLiteral("＋ 建群"));
+  auto *createGroup = ghostBtn(QStringLiteral("+ 建群"));
   connect(createGroup, &QPushButton::clicked, this, [this] {
     if (!realMode()) {
       hint(QStringLiteral("内核未连接,无法建群"));
@@ -1816,9 +1825,10 @@ QWidget *MainWindow::buildMessages() {
 
   auto *detail = new QWidget;
   auto *dl = vbox(detail, 0, 0);
-  auto *head = new QWidget;
+  auto *head = new QFrame;
+  head->setObjectName(QStringLiteral("toolbar"));
   auto *hl = hbox(head, 0, 11);
-  hl->setContentsMargins(24, 16, 24, 12);
+  hl->setContentsMargins(24, 13, 18, 13);
   chatTitle_ = label(QString(), 16, QFont::DemiBold);
   hl->addWidget(chatTitle_);
   chatRouteChip_ = chip(QString(), pal::kMuted, QColor("#edf1ef"));
@@ -1864,9 +1874,17 @@ QWidget *MainWindow::buildMessages() {
   chatLayout_->setContentsMargins(24, 8, 24, 16);
   dl->addWidget(scrollWrap(chatHost), 1);
 
-  auto *inputBar = new QWidget;
-  auto *il = hbox(inputBar, 0, 9);
-  il->setContentsMargins(20, 10, 20, 16);
+  // 玻璃胶囊输入栏(iOS liquidGlassCapsule 的 Qt 逼近):
+  // 图标/输入/发送同处一颗胶囊,输入框自身透明无边。
+  auto *inputWrap = new QWidget;
+  auto *iwl = hbox(inputWrap, 0, 0);
+  iwl->setContentsMargins(20, 8, 20, 16);
+  auto *inputBar = new QFrame;
+  inputBar->setObjectName(QStringLiteral("composer"));
+  softShadow(inputBar, 28, 32, 6);
+  auto *il = hbox(inputBar, 0, 7);
+  il->setContentsMargins(14, 7, 7, 7);
+  iwl->addWidget(inputBar);
   const bool canSend = realMode() && !conversations_.isEmpty();
   for (Icon icon : {Icon::Plus, Icon::Image, Icon::Mic}) {
     auto *b = new QPushButton;
@@ -1890,6 +1908,7 @@ QWidget *MainWindow::buildMessages() {
     il->addWidget(b);
   }
   chatInput_ = new QLineEdit;
+  chatInput_->setObjectName(QStringLiteral("composerInput"));
   chatInput_->setPlaceholderText(
       demoMode_ ? QStringLiteral("发消息…(演示)")
       : canSend ? QStringLiteral("发消息…")
@@ -1901,7 +1920,7 @@ QWidget *MainWindow::buildMessages() {
   il->addWidget(sendBtn_);
   connect(sendBtn_, &QPushButton::clicked, this, [this] { doSend(); });
   connect(chatInput_, &QLineEdit::returnPressed, this, [this] { doSend(); });
-  dl->addWidget(inputBar);
+  dl->addWidget(inputWrap);
 
   lay->addWidget(detail, 1);
   setSelectedRows(convRows_, selConversation_);
@@ -1925,7 +1944,7 @@ void MainWindow::doSend() {
     bubble->setFixedWidth(
         qMin(430, bubble->fontMetrics().horizontalAdvance(text) + 46));
     bubble->setStyleSheet(
-        QStringLiteral("background:%1;border-radius:14px;padding:9px 13px;")
+        QStringLiteral("background:%1;border-radius:16px;padding:10px 14px;")
             .arg(kSkins[skinIndex_].bubble.name()));
     rl->addWidget(bubble);
     chatLayout_->insertWidget(chatLayout_->count() - 1, row);
@@ -2379,11 +2398,11 @@ void MainWindow::refreshChat() {
       b->setFixedWidth(qMin(430, b->fontMetrics().horizontalAdvance(m.text) + 46));
       b->setStyleSheet(
           m.mine ? QStringLiteral(
-                       "background:%1;border-radius:14px;padding:9px 13px;")
+                       "background:%1;border-radius:16px;padding:10px 14px;")
                        .arg(kSkins[skinIndex_].bubble.name())
-                 : QStringLiteral("background:rgba(255,255,255,0.92);"
-                                  "border:1px solid #e1eae5;border-radius:14px;"
-                                  "padding:9px 13px;"));
+                 : QStringLiteral("background:rgba(255,255,255,0.94);"
+                                  "border:1px solid rgba(255,255,255,0.90);"
+                                  "border-radius:16px;padding:10px 14px;"));
       bubble = b;
     }
     rl->addWidget(bubble);
@@ -3740,7 +3759,7 @@ QWidget *MainWindow::buildSettings() {
     preview->setFixedHeight(44);
     preview->setStyleSheet(
         QStringLiteral("background:qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-                       "stop:0 %1, stop:1 %2);border-radius:10px;")
+                       "stop:0 %1, stop:1 %2);border-radius:12px;")
             .arg(kSkins[i].washA.name(), kSkins[i].washB.name()));
     tl->addWidget(preview);
     auto *nameRow = new QWidget;
@@ -3752,6 +3771,8 @@ QWidget *MainWindow::buildSettings() {
     nrl->addStretch();
     tl->addWidget(nameRow);
     swl->addWidget(tile, 1);
+    skinTiles_.push_back(tile);
+    tile->setProperty("selected", i == skinIndex_);
     connect(tile, &ClickableFrame::clicked, this, [this, i] {
       applySkin(i);
       hint(QStringLiteral("已切换皮肤:%1").arg(kSkins[i].name));
@@ -3982,8 +4003,12 @@ QWidget *MainWindow::buildSettings() {
   auto *abl = vbox(about, 20, 8);
   abl->setContentsMargins(20, 14, 20, 14);
   abl->addWidget(sectionTitle(QStringLiteral("关于")));
-  abl->addWidget(kvRow(QStringLiteral("版本"),
-                       QStringLiteral("0.1.0-native-skeleton(Qt 桌面壳)")));
+#ifdef LL_APP_VERSION
+  const QString appVersion = QStringLiteral(LL_APP_VERSION " (Qt 桌面壳)");
+#else
+  const QString appVersion = QStringLiteral("未知版本 (Qt 桌面壳)");
+#endif
+  abl->addWidget(kvRow(QStringLiteral("版本"), appVersion));
   abl->addWidget(kvRow(QStringLiteral("内核"),
                        QStringLiteral("Rust llcore · ABI v%1")
                            .arg(engine_->abiVersion())));

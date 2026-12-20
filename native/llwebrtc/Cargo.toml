@@ -1,6 +1,6 @@
 [package]
 name = "llwebrtc"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "LittleLaw WebRTC media seam (webrtc-rs PeerConnection/DataChannel/video track) over llcore"
 license = "MIT OR Apache-2.0"

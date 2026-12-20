@@ -60,13 +60,40 @@ build_core() {
   done
   echo "== cargo-ndk 构建 libllcore.so(arm64-v8a/armeabi-v7a/x86_64)=="
   # 在 llcore crate 目录构建;产物落 jniLibs/<abi>/libllcore.so。
-  (cd "$LLCORE_DIR" && cargo ndk \
+  # --platform 26 与 minSdk 对齐写死,不靠 cargo-ndk 默认值
+  # (默认若高于真机 API,加载时报符号缺失而非缺库)。
+  # RUSTFLAGS 给 cdylib 打 SONAME:Rust 产物默认无 SONAME,
+  # 链接它的 llcore_jni 会把构建机绝对路径写进 DT_NEEDED,
+  # APK 内有 .so 真机也 dlopen 失败(code=-100 实测根因);
+  # CMake 侧另用 -l:libllcore.so 双保险。
+  (cd "$LLCORE_DIR" && \
+    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libllcore.so" \
+    cargo ndk \
+      --platform 26 \
       -t arm64-v8a -t armeabi-v7a -t x86_64 \
       -o "$JNILIBS_DIR" \
       build --release)
+  # 校验每个 ABI 产物存在且 SONAME 正确;readelf 取 NDK 自带
+  # llvm-readelf(或系统 readelf),都缺时只警告不假装验过。
+  local readelf=""
+  local ndk="${ANDROID_NDK_HOME:-}"
+  if [ -n "$ndk" ] && [ -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" ]; then
+    readelf="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+  elif [ -n "$ndk" ] && [ -x "$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf" ]; then
+    readelf="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
+  elif command -v readelf >/dev/null 2>&1; then
+    readelf="readelf"
+  fi
   for abi in arm64-v8a armeabi-v7a x86_64; do
     [ -f "$JNILIBS_DIR/$abi/libllcore.so" ] \
       || fail "cargo-ndk 未产出 $JNILIBS_DIR/$abi/libllcore.so,请看上方 cargo 输出。"
+    if [ -n "$readelf" ]; then
+      "$readelf" -d "$JNILIBS_DIR/$abi/libllcore.so" 2>/dev/null \
+        | grep -q "SONAME.*\[libllcore.so\]" \
+        || fail "$abi/libllcore.so 缺 SONAME=libllcore.so(RUSTFLAGS 未生效?),真机将 dlopen 失败,中止。"
+    else
+      echo "  警告:无 readelf,未校验 $abi/libllcore.so 的 SONAME" >&2
+    fi
     echo "  $abi/libllcore.so ($(du -h "$JNILIBS_DIR/$abi/libllcore.so" | cut -f1))"
   done
 }

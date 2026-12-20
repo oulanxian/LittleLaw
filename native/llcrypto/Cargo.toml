@@ -1,6 +1,6 @@
 [package]
 name = "llcrypto"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "LittleLaw native crypto core (SHA-256 / AES-256-GCM / PBKDF2 / P-256)"
 license = "MIT OR Apache-2.0"

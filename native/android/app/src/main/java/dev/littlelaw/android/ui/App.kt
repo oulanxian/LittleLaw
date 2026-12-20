@@ -48,6 +48,7 @@ import dev.littlelaw.android.core.PeerInfo
 import dev.littlelaw.android.ui.theme.LittleLawTheme
 import dev.littlelaw.android.ui.theme.LocalSkinAmbience
 import dev.littlelaw.android.ui.theme.Skin
+import dev.littlelaw.android.ui.theme.liquidGlass
 import kotlinx.coroutines.launch
 
 /**
@@ -125,44 +126,80 @@ fun LittleLawApp(repository: EngineRepository) {
         val ambience = LocalSkinAmbience.current
         val ready = state as? EngineState.Ready
 
+        // 背景晕染铺满全屏(含浮动底栏下方),Scaffold 透明,
+        // 底栏做 iOS 式浮动玻璃胶囊:选中指示只用中性半透明,
+        // 图标线性无背景、不染皮肤(定版审美)。
+        Box(
+            modifier = Modifier.fillMaxSize()
+                .background(ambience.backgroundBrush),
+        ) {
         Scaffold(
+            containerColor = androidx.compose.ui.graphics.Color.Transparent,
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                NavigationBar {
-                    Destination.entries.filter { it.inBottomBar }.forEach { dest ->
-                        NavigationBarItem(
-                            selected = destination == dest && openChat == null &&
-                                openPeer == null,
-                            onClick = {
-                                destination = dest
-                                openChat = null
-                                openPeer = null
-                                showScanPair = false
-                            },
-                            icon = {
-                                dest.icon?.let { icon ->
-                                    val badge = badgeCount(dest, ready)
-                                    if (badge > 0) {
-                                        BadgedBox(badge = {
-                                            Badge { Text("$badge") }
-                                        }) {
-                                            Icon(icon, contentDescription = dest.label)
+                Box(
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .liquidGlass(
+                            ambience,
+                            androidx.compose.foundation.shape
+                                .RoundedCornerShape(28.dp),
+                        ),
+                ) {
+                    NavigationBar(
+                        containerColor =
+                            androidx.compose.ui.graphics.Color.Transparent,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Destination.entries.filter { it.inBottomBar }
+                            .forEach { dest ->
+                                NavigationBarItem(
+                                    selected = destination == dest &&
+                                        openChat == null && openPeer == null,
+                                    onClick = {
+                                        destination = dest
+                                        openChat = null
+                                        openPeer = null
+                                        showScanPair = false
+                                    },
+                                    colors = androidx.compose.material3
+                                        .NavigationBarItemDefaults.colors(
+                                            indicatorColor = androidx.compose
+                                                .material3.MaterialTheme
+                                                .colorScheme.onSurface
+                                                .copy(alpha = 0.08f),
+                                        ),
+                                    icon = {
+                                        dest.icon?.let { icon ->
+                                            val badge = badgeCount(dest, ready)
+                                            if (badge > 0) {
+                                                BadgedBox(badge = {
+                                                    Badge { Text("$badge") }
+                                                }) {
+                                                    Icon(
+                                                        icon,
+                                                        contentDescription =
+                                                            dest.label,
+                                                    )
+                                                }
+                                            } else {
+                                                Icon(
+                                                    icon,
+                                                    contentDescription =
+                                                        dest.label,
+                                                )
+                                            }
                                         }
-                                    } else {
-                                        Icon(icon, contentDescription = dest.label)
-                                    }
-                                }
-                            },
-                            label = { Text(dest.label) },
-                        )
+                                    },
+                                    label = { Text(dest.label) },
+                                )
+                            }
                     }
                 }
             },
         ) { padding ->
             Box(
-                modifier = Modifier.fillMaxSize()
-                    .background(ambience.backgroundBrush)
-                    .padding(padding),
+                modifier = Modifier.fillMaxSize().padding(padding),
             ) {
                 val chat = openChat
                 val peer = openPeer
@@ -261,6 +298,7 @@ fun LittleLawApp(repository: EngineRepository) {
                     }
                 }
             }
+        }
         }
 
         // 配对请求弹窗:安全码核对后确认/拒绝(pairing.respond)。
