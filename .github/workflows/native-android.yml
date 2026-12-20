@@ -1,0 +1,147 @@
+# LittleLaw Android 原生壳 CI(ubuntu runner 编 Compose 壳 + Rust llcore 交叉编译)
+#
+# 【启用方法 — 本文件目前只在本地 feat/rust-core 分支,尚未推送】
+# Muse 的 GitHub App 没有 workflows 写入权限,无法推送 .github/workflows/
+# 下的文件。用户本人手动启用,二选一:
+#   1) 本地:git add .github/workflows/native-android.yml 后 commit 并 push
+#      到 feat/rust-core(或合并进 main);
+#   2) GitHub 网页:仓库 Actions 页 / Add file 新建同名文件,粘贴本文件内容提交。
+# 推送到 feat/rust-core 后,下方 push/pull_request 路径触发即可验证;
+# workflow_dispatch 的手动运行按钮通常要文件进入默认分支(main)后才在
+# Actions 页出现,届时可选择分支运行。无需任何 Secrets。
+#
+# 【产物与签名】只打 assembleDebug:APK 用 Android debug 密钥签名,
+# 可装真机自测,不能上架;release 签名(key.properties)骨架阶段未接,
+# 接入后另加 assembleRelease + Secrets,不要把 keystore 明文入库。
+#
+# 【未验证】本 workflow 编写时未真跑过 CI;Kotlin/Compose/CMake/Gradle
+# 首次编译、cargo-ndk 三 ABI 构建均未验证(见 native/android/README.md
+# 未验证清单),首次运行预留排障时间。
+
+name: native-android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/rust-core, main]
+    paths:
+      - "native/android/**"
+      - "native/llcore/**"
+      - "native/llcrypto/**"
+      - "native/Cargo.toml"
+      - "native/Cargo.lock"
+      - ".github/workflows/native-android.yml"
+  pull_request:
+    paths:
+      - "native/android/**"
+      - "native/llcore/**"
+      - "native/llcrypto/**"
+      - "native/Cargo.toml"
+      - "native/Cargo.lock"
+      - ".github/workflows/native-android.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-debug:
+    name: llcore(cargo-ndk 三 ABI)+ gradle assembleDebug
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # 与 native/android/build.sh、app/build.gradle.kts 对齐的版本:
+      # compile/targetSdk 35、NDK 27.0.12077973、CMake 3.22.1。
+      ANDROID_PLATFORM: android-35
+      ANDROID_BUILD_TOOLS: "35.0.0"
+      ANDROID_NDK_VERSION: 27.0.12077973
+      ANDROID_CMAKE_VERSION: 3.22.1
+    steps:
+      - uses: actions/checkout@v4
+
+      # AGP 8.7.3 / Kotlin 2.0.21 要求 JDK 17(见 native/android/build.gradle.kts)。
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Android SDK 命令行工具
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 SDK platform / build-tools / NDK / CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platforms;$ANDROID_PLATFORM" \
+            "build-tools;$ANDROID_BUILD_TOOLS" \
+            "ndk;$ANDROID_NDK_VERSION" \
+            "cmake;$ANDROID_CMAKE_VERSION"
+          # cargo-ndk 靠 ANDROID_NDK_HOME 找 NDK;build.sh 也认这个变量。
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/ndk"
+
+      - name: 安装 Rust 工具链 + Android 三个 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # 与 build.sh 的 targets 一致:arm64-v8a / armeabi-v7a / x86_64。
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: 缓存 Cargo 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: native-android
+
+      # 预编译二进制安装,避免 cargo install cargo-ndk 现场编译数分钟。
+      - name: 安装 cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      # 复用仓库自带脚本:--core-only 做前置检查(SDK/NDK/target)后
+      # cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 构建 libllcore.so
+      # 到 app/src/main/jniLibs/<abi>/,并生成 local.properties。
+      - name: 交叉编译 llcore(cargo-ndk)
+        working-directory: native/android
+        run: ./build.sh --core-only
+
+      - name: 列出 libllcore.so 产物
+        run: ls -lh native/android/app/src/main/jniLibs/*/libllcore.so
+
+      # gradlew/gradle-wrapper.jar 骨架阶段未入库(见 README 未验证项)。
+      # CI 里用 setup-gradle 装 Gradle 8.9 临时生成 wrapper 再走 ./gradlew;
+      # 生成物不回写仓库,本地仍应按 README 生成 wrapper 并入库,
+      # 入库后本步的生成分支自动跳过。
+      - name: 安装 Gradle 8.9(仅为生成缺失的 wrapper)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: 生成 Gradle wrapper(缺失时)
+        working-directory: native/android
+        run: |
+          if [ ! -x ./gradlew ]; then
+            echo "gradlew 缺失,CI 临时生成(不入库):gradle wrapper --gradle-version 8.9"
+            gradle wrapper --gradle-version 8.9
+          fi
+          ./gradlew --version
+
+      # testDebugUnitTest 跑 RemoteGate 单测;assembleDebug 出 debug APK
+      # (CMake JNI 桥在此链接预编译 libllcore.so)。
+      # settings.gradle.kts 已按 CI 环境变量直连官方源,不走阿里云镜像。
+      - name: gradle 单测 + assembleDebug
+        working-directory: native/android
+        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+
+      - name: 上传 debug APK(debug 密钥签名,非 release)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-android-debug-apk
+          path: native/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
