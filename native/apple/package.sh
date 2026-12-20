@@ -67,7 +67,8 @@ build_ios() {
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
     EXPANDED_CODE_SIGN_IDENTITY="" \
-    2>&1 | tee "$DIST_DIR/package-ios.log" || { tail -n 120 "$DIST_DIR/package-ios.log" >&2; exit 65; }
+    LIBRARY_SEARCH_PATHS="$APPLE_DIR/Libs/aarch64-apple-ios" \
+    2>&1 | tee "$DIST_DIR/package-ios.log" || { grep -E "error:|BUILD FAILED" "$DIST_DIR/package-ios.log" | head -40 >&2; tail -n 120 "$DIST_DIR/package-ios.log" >&2; exit 65; }
   local app="$BUILD_DIR/DerivedData-iOS/Build/Products/Release-iphoneos/LittleLaw.app"
   [ -d "$app" ] || die "找不到构建产物 $app"
   [ -x "$app/LittleLaw" ] || die "$app 里没有可执行文件 LittleLaw"
@@ -99,7 +100,8 @@ build_mac() {
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
     EXPANDED_CODE_SIGN_IDENTITY="" \
-    2>&1 | tee "$DIST_DIR/package-mac.log" || { tail -n 120 "$DIST_DIR/package-mac.log" >&2; exit 65; }
+    LIBRARY_SEARCH_PATHS="$APPLE_DIR/Libs/universal-apple-darwin" \
+    2>&1 | tee "$DIST_DIR/package-mac.log" || { grep -E "error:|BUILD FAILED" "$DIST_DIR/package-mac.log" | head -40 >&2; tail -n 120 "$DIST_DIR/package-mac.log" >&2; exit 65; }
   local app="$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
   [ -d "$app" ] || die "找不到构建产物 $app"
   [ -x "$app/Contents/MacOS/LittleLaw" ] \
