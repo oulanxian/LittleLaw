@@ -60,6 +60,13 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(defaults["discoveryEnabled"], .bool(true))
         XCTAssertEqual(defaults["grpcPort"], .number(47520))
         XCTAssertEqual(defaults["discoveryPort"], .number(47521))
+        // 接收文件默认明文：显式传 false，不靠内核缺省；
+        // 只有显式开启保险库才传 true。
+        XCTAssertEqual(defaults["encryptFilesAtRest"], .bool(false))
+        XCTAssertEqual(
+            TransportSettings(encryptReceivedFiles: true)
+                .configObject()["encryptFilesAtRest"],
+            .bool(true))
         XCTAssertEqual(
             defaults["rendezvousUrl"],
             .string(TransportSettings.defaultRendezvousUrl))
@@ -103,6 +110,9 @@ final class EngineTests: XCTestCase {
         // 未写过时默认启用，不能被 bool(forKey:) 读成 false；
         // 中转预填官方默认。
         XCTAssertTrue(TransportSettings.load(from: defaults).enabled)
+        // 未显式开启过保险库 = 明文保存。
+        XCTAssertFalse(
+            TransportSettings.load(from: defaults).encryptReceivedFiles)
         XCTAssertEqual(
             TransportSettings.load(from: defaults).rendezvousUrl,
             TransportSettings.defaultRendezvousUrl)
@@ -111,9 +121,11 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(TransportSettings.load(from: defaults).rendezvousUrl, "")
         TransportSettings(
             enabled: false, discoveryEnabled: false,
-            rendezvousUrl: "wss://relay.example.com/ws").save(to: defaults)
+            rendezvousUrl: "wss://relay.example.com/ws",
+            encryptReceivedFiles: true).save(to: defaults)
         let loaded = TransportSettings.load(from: defaults)
         XCTAssertFalse(loaded.enabled)
+        XCTAssertTrue(loaded.encryptReceivedFiles)
         XCTAssertFalse(loaded.discoveryEnabled)
         XCTAssertEqual(loaded.rendezvousUrl, "wss://relay.example.com/ws")
     }

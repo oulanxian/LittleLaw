@@ -181,6 +181,7 @@ message Envelope {
     ProfileUpdate profile_update = 22;    // 个人资料(名称/头像)同步
     Noop noop = 23;                       // 序号占位(过期墓碑):仅推进游标
     UnpairNotice unpair_notice = 24;      // 解绑通知(链路恢复后补发)
+    DirectSignal direct_signal = 25;      // 直连信令载体(原生内核扩展,旧端忽略)
   }
 }
 
@@ -188,6 +189,11 @@ message Envelope {
 /// 让接收方游标能连续推进(直接跳过会造成永久空洞,ACK 卡死)。
 message Noop {
   int64 op_seq = 1;
+}
+
+/// 直连信令载体:已认证活链路上承载与中转 signal 同形状的 JSON 载荷。
+message DirectSignal {
+  bytes data = 1;  // signal JSON 载荷字节(UTF-8)
 }
 
 /// 解绑通知:收到方删除本地信任关系与会话,并落墓碑系统消息。

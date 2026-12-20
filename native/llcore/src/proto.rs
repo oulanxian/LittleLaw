@@ -966,6 +966,50 @@ impl UnpairNotice {
     }
 }
 
+/// 直连信令载体(Envelope 字段 25,原生内核扩展):已认证
+/// 活链路(局域网/P2P gRPC)上承载与中转 signal 同形状的
+/// JSON 载荷({kind:"remote",messageBase64} 等),使远控等
+/// 信令在无中转/中转未连时也能经直连到达。旧端不识字段
+/// 25 时按 unknown 保留并忽略(payload 为空),不影响既有
+/// 消息;proto/littlelaw.proto 需同步补此字段定义。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectSignal {
+    /// signal JSON 载荷字节(UTF-8)。
+    pub data: Vec<u8>,
+    /// 字段存在性位掩码(bit=字段号),见模块注释。
+    pub present: u64,
+    pub unknown: Vec<u8>,
+}
+
+impl DirectSignal {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_bytes(&mut out, 1, &self.data, self.present >> 1 & 1 == 1);
+        out.extend_from_slice(&self.unknown);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        let mut r = Reader::new(data);
+        while !r.eof() {
+            let start = r.pos;
+            let (field, wire) = r.read_tag()?;
+            match (field, wire) {
+                (1, 2) => {
+                    msg.present |= 1u64 << 1;
+                    msg.data = r.read_bytes()?.to_vec()
+                }
+                _ => {
+                    r.skip(wire)?;
+                    msg.unknown.extend_from_slice(&data[start..r.pos]);
+                }
+            }
+        }
+        Ok(msg)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LinkAuth {
     pub device_id: String,
@@ -1506,6 +1550,7 @@ pub enum Payload {
     ProfileUpdate(ProfileUpdate),
     Noop(Noop),
     UnpairNotice(UnpairNotice),
+    DirectSignal(DirectSignal),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1547,6 +1592,7 @@ impl Envelope {
             Some(Payload::ProfileUpdate(m)) => put_len_delim(&mut out, 22, &m.encode()),
             Some(Payload::Noop(m)) => put_len_delim(&mut out, 23, &m.encode()),
             Some(Payload::UnpairNotice(m)) => put_len_delim(&mut out, 24, &m.encode()),
+            Some(Payload::DirectSignal(m)) => put_len_delim(&mut out, 25, &m.encode()),
         }
         out.extend_from_slice(&self.unknown);
         out
@@ -1637,6 +1683,11 @@ impl Envelope {
                 }
                 (24, 2) => {
                     msg.payload = Some(Payload::UnpairNotice(UnpairNotice::decode(
+                        r.read_bytes()?,
+                    )?));
+                }
+                (25, 2) => {
+                    msg.payload = Some(Payload::DirectSignal(DirectSignal::decode(
                         r.read_bytes()?,
                     )?));
                 }

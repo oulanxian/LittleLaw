@@ -336,6 +336,101 @@ struct FavoritesView: View {
     }
 }
 
+/// 转发选会话：列出全部会话（私聊=设备、群聊），排除来源
+/// 会话；点选即转发（文本保原文，文件明文原名重发，
+/// 保险库文件先解密导出，见 AppState.forward）。
+struct ForwardPickerView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let message: ChatMessage
+    var excludingConvId: String? = nil
+    @State private var forwardingTo: String?
+
+    private var targets: [ConversationItem] {
+        state.conversations.filter { $0.convId != excludingConvId }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(forwardSummary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+                if targets.isEmpty {
+                    EmptyStateView(
+                        title: "没有其他会话",
+                        message: "先配对其他设备或建群，再转发")
+                } else {
+                    ForEach(targets) { target in
+                        targetRow(target)
+                    }
+                }
+            }
+            .navigationTitle("转发到")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #else
+        .frame(minWidth: 420, minHeight: 480)
+        #endif
+    }
+
+    private var forwardSummary: String {
+        if message.isFileLike {
+            return message.isEncryptedAtRest
+                ? "转发文件 \(message.displayFileName)（保险库加密，将先解密为明文原名再发送）"
+                : "转发文件 \(message.displayFileName)（明文原格式原名）"
+        }
+        return "转发消息：\(message.text ?? "")"
+    }
+
+    private func targetRow(_ target: ConversationItem) -> some View {
+        Button {
+            forwardingTo = target.convId
+            Task {
+                let outcome = await state.forward(
+                    message: message, to: target)
+                forwardingTo = nil
+                state.showNotice(outcome.message)
+                if outcome.ok { dismiss() }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: target.isGroup
+                    ? "person.2" : "person.crop.circle")
+                    .foregroundStyle(.primary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(target.name)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(target.isGroup ? "群聊" : "设备私聊")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if forwardingTo == target.convId {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(forwardingTo != nil)
+    }
+}
+
 /// 聊天页：store.listMessages 真记录 + sync.sendText/sendGroupText
 /// 真落库投递 + transfer.sendFile 附件。发送失败保留输入并报原因，
 /// 不假装已发送；所见气泡从 store 重拉，即落库结果。
@@ -360,11 +455,18 @@ struct ChatView: View {
     @State private var showingGroupInfo = false
     @State private var didHighlight = false
     @State private var detailMessage: ChatMessage?
+    @State private var previewMessage: ChatMessage?
+    @State private var forwardingMessage: ChatMessage?
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             pinnedBanner
             messageScroll
+        }
+        // 输入栏挂 safeAreaInset：键盘弹起时自动贴键盘
+        // 上方并给消息列表留出内边距，不遮最后一条。
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             inputBar
         }
         .navigationTitle(item.name)
@@ -383,6 +485,13 @@ struct ChatView: View {
         .onChange(of: state.conversations) { _, _ in
             // 新消息事件驱动 AppState.refresh 后，会话摘要变化，
             // 聊天记录随之重拉（打开即已读在 loadMessages 内）。
+            Task { await reload() }
+        }
+        .onChange(of: state.fileMessages) { _, _ in
+            // 文件状态变化不改会话摘要（预览/时间不变），
+            // 只靠 conversations 变化重拉会漏掉传输完成：
+            // 最后一个文件对方收完仍显示「传输中 0%」，
+            // 发下一个才刷新。fileMessages 一变就重读本会话。
             Task { await reload() }
         }
         .fileImporter(
@@ -424,6 +533,44 @@ struct ChatView: View {
             .frame(minWidth: 420, minHeight: 480)
             #endif
         }
+        #if os(iOS)
+        .fullScreenCover(item: $previewMessage) { message in
+            MediaPreviewView(
+                media: mediaMessages, initialId: message.msgId,
+                peerLabel: item.name)
+                .environmentObject(state)
+        }
+        #else
+        .sheet(item: $previewMessage) { message in
+            MediaPreviewView(
+                media: mediaMessages, initialId: message.msgId,
+                peerLabel: item.name)
+                .environmentObject(state)
+                .frame(minWidth: 760, minHeight: 560)
+        }
+        #endif
+    }
+
+    /// 本会话可全屏预览的媒体（图片/视频且本体在本机），
+    /// 预览内左右滑动按此顺序切换。
+    private var mediaMessages: [ChatMessage] {
+        messages.filter { message in
+            (message.kind == 1 || message.kind == 3)
+                && !message.isEncryptedAtRest
+                && message.filePath.map {
+                    FileManager.default.fileExists(atPath: $0)
+                } == true
+        }
+    }
+
+    /// 点媒体气泡：图片/视频直接全屏预览；本体不在本机
+    /// 或普通文件/语音才进详情（接收/参数入口）。
+    private func tapFile(_ message: ChatMessage) {
+        if mediaMessages.contains(where: { $0.msgId == message.msgId }) {
+            previewMessage = message
+        } else {
+            detailMessage = message
+        }
     }
 
     /// 消息滚动区。抽出 body 独立成子表达式降类型推断负担。
@@ -461,6 +608,12 @@ struct ChatView: View {
                 }
             }
         }
+        // 转发选会话挂滚动区，不加长 ChatView body modifier 链。
+        .sheet(item: $forwardingMessage) { message in
+            ForwardPickerView(
+                message: message, excludingConvId: item.convId)
+                .environmentObject(state)
+        }
     }
 
     /// 单条消息行。抽出 body 独立成子表达式：整页 modifier
@@ -469,7 +622,7 @@ struct ChatView: View {
         let highlighted: Bool = highlightMsgId == message.msgId
         return MessageBubble(
             message: message, item: item,
-            onTapFile: { detailMessage = message })
+            onTapFile: { tapFile(message) })
             .id(message.msgId)
             .background(
                 highlighted
@@ -486,6 +639,25 @@ struct ChatView: View {
 
     @ToolbarContentBuilder
     private var chatToolbar: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 1) {
+                Text(item.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                if let peerId = item.peerId {
+                    RouteBadge(
+                        route: state.routeInfo(peerId: peerId).route,
+                        label: state.routeInfo(peerId: peerId).label,
+                        compact: true)
+                } else if item.isGroup, let groupId = item.groupId,
+                          let group = state.groups.first(
+                            where: { $0.id == groupId }) {
+                    Text("\((group.memberIds ?? []).count) 位成员")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
         if item.isGroup {
             ToolbarItem {
                 Button {
@@ -682,6 +854,13 @@ struct ChatView: View {
             editing = nil
             draft = quoted + "\n" + draft
         }
+        if !message.isSystem {
+            Button {
+                forwardingMessage = message
+            } label: {
+                Label("转发", systemImage: "arrowshape.turn.up.right")
+            }
+        }
         if let text = message.text, !text.isEmpty {
             Button("复制") {
                 #if os(iOS)
@@ -732,65 +911,142 @@ struct ChatView: View {
         }
     }
 
+    /// 聊天输入栏：液态玻璃胶囊（附件 + 语音 + 多行
+    /// 输入 + 圆形发送），挂 safeAreaInset 贴键盘上方。
+    /// macOS 同胶囊，⌘↩ 发送；多行输入最高 5 行内滚。
     private var inputBar: some View {
-        HStack(spacing: 8) {
-            Menu {
-                Button {
-                    showingPhotoPicker = true
-                } label: {
-                    Label("相册", systemImage: "photo")
-                }
-                #if os(iOS)
-                Button {
-                    showingCamera = true
-                } label: {
-                    Label("拍照", systemImage: "camera")
-                }
-                #endif
-                Button {
-                    showingFileImporter = true
-                } label: {
-                    Label("文件", systemImage: "doc")
-                }
-            } label: {
-                Image(systemName: "plus")
-                    .foregroundStyle(.primary)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("发送附件")
-            .disabled(sending || !state.engineReady)
-            Button {
-                toggleVoiceRecording()
-            } label: {
-                Image(systemName: recordingVoice
-                    ? "stop.circle.fill" : "mic")
-                    .foregroundStyle(recordingVoice ? Color.red : Color.primary)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel(recordingVoice ? "停止并发送语音" : "录语音")
-            .disabled(sending || !state.engineReady)
+        VStack(spacing: 6) {
             if editing != nil {
-                Button("取消编辑") {
-                    editing = nil
-                    draft = ""
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("正在编辑消息")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消编辑") {
+                        editing = nil
+                        draft = ""
+                    }
+                    .font(.caption)
                 }
-                .font(.footnote)
+                .padding(.horizontal, 14)
             }
-            TextField(editing == nil ? "发消息…" : "编辑消息…",
-                      text: $draft, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(1...4)
-            Button(sending ? "发送中" : (editing == nil ? "发送" : "保存")) {
-                sendDraft()
+            if recordingVoice {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 8, height: 8)
+                    Text("录音中，再点麦克风停止并发送")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
             }
-            .disabled(
-                sending
-                    || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            capsuleBar
         }
-        .padding(12)
-        .liquidGlass(cornerRadius: 0)
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
+    private var capsuleBar: some View {
+        HStack(alignment: .bottom, spacing: 4) {
+            attachButton
+            voiceButton
+            TextField(
+                editing == nil ? "发消息…" : "编辑消息…",
+                text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...5)
+                .focused($inputFocused)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 9)
+                .onSubmit { sendDraft() }
+            sendButton
+        }
+        .padding(5)
+        .liquidGlassCapsule()
+    }
+
+    private var attachButton: some View {
+        Menu {
+            Button {
+                showingPhotoPicker = true
+            } label: {
+                Label("相册", systemImage: "photo")
+            }
+            #if os(iOS)
+            Button {
+                showingCamera = true
+            } label: {
+                Label("拍照", systemImage: "camera")
+            }
+            #endif
+            Button {
+                showingFileImporter = true
+            } label: {
+                Label("文件", systemImage: "doc")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .frame(width: 36, height: 36)
+                .contentShape(Circle())
+        }
+        .accessibilityLabel("发送附件")
+        .disabled(sending || !state.engineReady)
+    }
+
+    private var voiceButton: some View {
+        Button {
+            toggleVoiceRecording()
+        } label: {
+            Image(systemName: recordingVoice
+                ? "stop.circle.fill" : "mic")
+                .font(.body)
+                .foregroundStyle(
+                    recordingVoice ? Color.red : Color.primary)
+                .frame(width: 36, height: 36)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(recordingVoice ? "停止并发送语音" : "录语音")
+        .disabled(sending || !state.engineReady)
+    }
+
+    private var sendButton: some View {
+        let canSend = !sending
+            && !draft.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        return Button {
+            sendDraft()
+        } label: {
+            Group {
+                if sending {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: editing == nil
+                        ? "arrow.up" : "checkmark")
+                        .font(.body.weight(.semibold))
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(width: 36, height: 36)
+            .background(
+                canSend ? Color.accentColor
+                    : Color.secondary.opacity(0.35),
+                in: Circle())
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSend)
+        .keyboardShortcut(.return, modifiers: .command)
+        .accessibilityLabel(editing == nil ? "发送" : "保存编辑")
     }
 
     private func reload() async {
@@ -930,17 +1186,33 @@ struct MessageBubble: View {
             VStack(alignment: .leading, spacing: 6) {
                 // 媒体内嵌：图片直显、视频可播、语音点按播放；
                 // 本体不在本机时只显示卡片信息 + 接收入口（详情页）。
-                if message.kind == 1, let url = localFileUrl,
+                if message.kind == 1, !message.isEncryptedAtRest,
+                   let url = localFileUrl,
                    let image = Self.platformImage(url) {
                     Image(decorative: image, scale: 1)
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: 240, maxHeight: 240)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
-                } else if message.kind == 3, let url = localFileUrl {
+                } else if message.kind == 3, !message.isEncryptedAtRest,
+                          let url = localFileUrl {
+                    // 点按直接全屏预览播放（透明层拦截，
+                    // 不让内嵌播放器先吞掉点击）；播放
+                    // 控制在全屏预览里。
                     VideoPlayer(player: AVPlayer(url: url))
                         .frame(width: 240, height: 160)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay {
+                            ZStack {
+                                Color.clear
+                                Image(systemName: "play.circle.fill")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .shadow(radius: 4)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture { onTapFile?() }
+                        }
                 } else if message.kind == 4 {
                     Button {
                         toggleAudio()
@@ -955,7 +1227,8 @@ struct MessageBubble: View {
                         .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
-                    .disabled(localFileUrl == nil)
+                    .disabled(localFileUrl == nil
+                        || message.isEncryptedAtRest)
                 } else {
                     HStack(spacing: 8) {
                         Image(systemName: "doc")
@@ -994,7 +1267,9 @@ struct MessageBubble: View {
     }
 
     private var fileTitle: String {
-        if let name = message.fileName, !name.isEmpty { return name }
+        if message.fileName?.isEmpty == false || message.filePath != nil {
+            return message.displayFileName
+        }
         return Format.kindTag(message.kind)
     }
 
@@ -1047,6 +1322,9 @@ struct MessageBubble: View {
 
     private var fileMeta: String {
         var meta = "\(Format.size(message.fileSize)) · \(Format.fileStateText(message.fileState))"
+        if message.isEncryptedAtRest {
+            meta += " · 保险库加密，点按解密导出"
+        }
         if message.kind == 4, let duration = message.durationMs, duration > 0 {
             meta += " · \(duration / 1000) 秒"
         }
@@ -1093,6 +1371,18 @@ struct MessageBubble: View {
 struct FilesView: View {
     @EnvironmentObject private var state: AppState
     @State private var showingScan = false
+    @State private var previewMessage: ChatMessage?
+
+    /// 可全屏预览的媒体（图片/视频且本体在本机）。
+    private var mediaMessages: [ChatMessage] {
+        state.fileMessages.filter { message in
+            (message.kind == 1 || message.kind == 3)
+                && !message.isEncryptedAtRest
+                && message.filePath.map {
+                    FileManager.default.fileExists(atPath: $0)
+                } == true
+        }
+    }
 
     private var active: [ChatMessage] {
         state.fileMessages.filter { ($0.fileState ?? 0) != 3 }
@@ -1110,7 +1400,7 @@ struct FilesView: View {
                     EmptyStateView(title: "没有进行中的传输")
                 } else {
                     ForEach(active) { message in
-                        FileRow(message: message)
+                        FileRow(message: message) { previewMessage = $0 }
                     }
                 }
             }
@@ -1129,7 +1419,7 @@ struct FilesView: View {
                             ? { showingScan = true } : nil)
                 } else {
                     ForEach(state.fileMessages) { message in
-                        FileRow(message: message)
+                        FileRow(message: message) { previewMessage = $0 }
                     }
                 }
                 if let stats = state.fileStats {
@@ -1143,7 +1433,7 @@ struct FilesView: View {
                     EmptyStateView(title: "暂无已收文件")
                 } else {
                     ForEach(receivedDone.prefix(5)) { message in
-                        FileRow(message: message)
+                        FileRow(message: message) { previewMessage = $0 }
                     }
                 }
             }
@@ -1186,12 +1476,38 @@ struct FilesView: View {
             ScanPairView()
                 .environmentObject(state)
         }
+        #if os(iOS)
+        .fullScreenCover(item: $previewMessage) { message in
+            MediaPreviewView(
+                media: mediaMessages, initialId: message.msgId,
+                peerLabel: "")
+                .environmentObject(state)
+        }
+        #else
+        .sheet(item: $previewMessage) { message in
+            MediaPreviewView(
+                media: mediaMessages, initialId: message.msgId,
+                peerLabel: "")
+                .environmentObject(state)
+                .frame(minWidth: 760, minHeight: 560)
+        }
+        #endif
     }
 }
 
 struct FileRow: View {
     @EnvironmentObject private var state: AppState
     let message: ChatMessage
+    var onPreview: ((ChatMessage) -> Void)? = nil
+    @State private var showingForward = false
+
+    private var previewable: Bool {
+        (message.kind == 1 || message.kind == 3)
+            && !message.isEncryptedAtRest
+            && message.filePath.map {
+                FileManager.default.fileExists(atPath: $0)
+            } == true
+    }
 
     private var received: Bool { message.senderId != state.myId }
     private var peerLabel: String {
@@ -1207,26 +1523,60 @@ struct FileRow: View {
     }
 
     var body: some View {
-        NavigationLink {
-            FileDetailView(message: message, peerLabel: peerLabel)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "doc")
-                    .foregroundStyle(.primary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(message.fileName ?? Format.kindTag(message.kind))
-                        .lineLimit(1)
-                    Text("\(received ? "接收" : "发送") · \(peerLabel) · \(Format.fileStateText(message.fileState))")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        Group {
+            // 图片/视频点击直接全屏预览（信息参数在预览
+            // 右上角感叹号里）；其余文件进详情页。
+            if previewable, let onPreview {
+                Button {
+                    onPreview(message)
+                } label: {
+                    rowContent
                 }
-                Spacer()
-                Text(progressText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+            } else {
+                NavigationLink {
+                    FileDetailView(message: message, peerLabel: peerLabel)
+                } label: {
+                    rowContent
+                }
             }
         }
+        .contextMenu {
+            Button {
+                showingForward = true
+            } label: {
+                Label("转发", systemImage: "arrowshape.turn.up.right")
+            }
+        }
+        .sheet(isPresented: $showingForward) {
+            ForwardPickerView(
+                message: message, excludingConvId: message.convId)
+                .environmentObject(state)
+        }
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 12) {
+            Image(systemName: message.kind == 1
+                ? "photo" : (message.kind == 3 ? "film" : "doc"))
+                .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(message.fileName?.isEmpty == false
+                    || message.filePath != nil
+                    ? message.displayFileName
+                    : Format.kindTag(message.kind))
+                    .lineLimit(1)
+                Text("\(received ? "接收" : "发送") · \(peerLabel) · \(Format.fileStateText(message.fileState))\(message.isEncryptedAtRest ? " · 保险库加密" : "")")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text(progressText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
     }
 
     private var progressText: String {
@@ -1239,72 +1589,164 @@ struct FileRow: View {
     }
 }
 
+/// 文件详情：明文文件直接打开/分享/访达显示；保险库
+/// .llenc 明确标注打不开，给「解密导出」得到明文原格式
+/// 原名后再打开/分享。转发入口同在此（选会话）。
 struct FileDetailView: View {
     @EnvironmentObject private var state: AppState
     let message: ChatMessage
     let peerLabel: String
+    @State private var exportedUrl: URL?
+    @State private var exporting = false
+    @State private var showingForward = false
+
+    /// 实时消息（传输状态随刷新变，入参只是打开时快照；
+    /// 此前详情页停在旧 fileState/进度不更新）。
+    private var live: ChatMessage {
+        state.fileMessages.first { $0.msgId == message.msgId } ?? message
+    }
+
+    private var localPath: String? {
+        guard let path = live.filePath, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else {
+            return nil
+        }
+        return path
+    }
 
     var body: some View {
         List {
-            Section {
+            infoSection
+            actionSection
+        }
+        .navigationTitle(live.displayFileName)
+        .sheet(isPresented: $showingForward) {
+            ForwardPickerView(
+                message: live, excludingConvId: live.convId)
+                .environmentObject(state)
+        }
+    }
+
+    @ViewBuilder
+    private var infoSection: some View {
+        Section {
+            LabeledContent(
+                "方向", value: live.senderId == state.myId ? "发送" : "接收")
+            LabeledContent("对方", value: peerLabel)
+            LabeledContent("大小", value: Format.size(live.fileSize))
+            LabeledContent("状态", value: Format.fileStateText(live.fileState))
+            LabeledContent(
+                "存放",
+                value: live.isEncryptedAtRest
+                    ? "保险库加密（.llenc）" : "明文原格式原名")
+            LabeledContent("时间", value: Format.timeMs(live.createdAtMs))
+            if let fileId = live.fileId,
+               let progress = state.transferProgress[fileId],
+               progress.count == 2, progress[1] > 0 {
                 LabeledContent(
-                    "方向", value: message.senderId == state.myId ? "发送" : "接收")
-                LabeledContent("对方", value: peerLabel)
-                LabeledContent("大小", value: Format.size(message.fileSize))
-                LabeledContent("状态", value: Format.fileStateText(message.fileState))
-                LabeledContent("时间", value: Format.timeMs(message.createdAtMs))
-                if let fileId = message.fileId,
-                   let progress = state.transferProgress[fileId],
-                   progress.count == 2, progress[1] > 0 {
-                    LabeledContent(
-                        "进度",
-                        value: "\(Format.size(progress[0])) / \(Format.size(progress[1]))")
-                }
-                if let path = message.filePath, !path.isEmpty {
-                    LabeledContent("本机路径") {
-                        Text(path)
-                            .font(.footnote)
-                            .monospaced()
-                    }
-                } else {
-                    Text("文件本体不在本机（未下载或已清理）")
+                    "进度",
+                    value: "\(Format.size(progress[0])) / \(Format.size(progress[1]))")
+            }
+            if let path = live.filePath, !path.isEmpty {
+                LabeledContent(
+                    live.isEncryptedAtRest ? "加密存放路径" : "本机路径") {
+                    Text(path)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .monospaced()
+                }
+            } else {
+                Text("文件本体不在本机（未下载或已清理）")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if live.isEncryptedAtRest {
+                Text("这是保险库加密文件，访达/其他 App 直接打开看不了。点下方「解密导出」，得到明文原格式原名文件后可直接打开/分享。默认接收是明文，只有在设置里显式开启文件保险库才会这样加密。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if localPath != nil {
+                Text("已按原格式原名明文保存，可直接打开/分享。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionSection: some View {
+        Section {
+            if live.isEncryptedAtRest {
+                decryptExportRows
+            } else if let localPath {
+                shareRows(url: URL(fileURLWithPath: localPath),
+                          title: "打开 / 分享文件")
+            }
+            if localPath != nil {
+                Button {
+                    showingForward = true
+                } label: {
+                    IconLabel(
+                        title: "转发到其他会话 / 设备",
+                        systemImage: "arrowshape.turn.up.right")
                 }
             }
-            Section {
-                if let path = message.filePath, !path.isEmpty,
-                   FileManager.default.fileExists(atPath: path) {
-                    ShareLink(item: URL(fileURLWithPath: path)) {
-                        IconLabel(title: "打开 / 分享文件", systemImage: "square.and.arrow.up")
-                    }
-                    #if os(macOS)
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting(
-                            [URL(fileURLWithPath: path)])
-                    } label: {
-                        IconLabel(title: "在访达中显示", systemImage: "folder")
-                    }
-                    #endif
+            receiveRows
+        }
+    }
+
+    @ViewBuilder
+    private var decryptExportRows: some View {
+        if let exportedUrl {
+            shareRows(url: exportedUrl, title: "打开 / 分享解密后的文件")
+            Text("已导出：\(exportedUrl.lastPathComponent)")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else {
+            Button {
+                exporting = true
+                Task {
+                    exportedUrl = await state.decryptExport(message: live)
+                    exporting = false
                 }
-                if message.senderId != state.myId,
-                   (message.fileState ?? 0) != 3 {
-                    Button {
-                        Task { await state.receiveFile(message: message) }
-                    } label: {
-                        IconLabel(title: "接收 / 重试下载", systemImage: "arrow.down.circle")
-                    }
-                    if (message.fileState ?? 0) == 2 {
-                        Button(role: .destructive) {
-                            Task { await state.cancelReceive(message: message) }
-                        } label: {
-                            IconLabel(title: "取消接收", systemImage: "xmark.circle")
-                        }
-                    }
+            } label: {
+                IconLabel(
+                    title: exporting ? "解密导出中…" : "解密导出",
+                    systemImage: "lock.open")
+            }
+            .disabled(exporting || localPath == nil)
+        }
+    }
+
+    @ViewBuilder
+    private func shareRows(url: URL, title: String) -> some View {
+        ShareLink(item: url) {
+            IconLabel(title: title, systemImage: "square.and.arrow.up")
+        }
+        #if os(macOS)
+        Button {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } label: {
+            IconLabel(title: "在访达中显示", systemImage: "folder")
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var receiveRows: some View {
+        if live.senderId != state.myId,
+           (live.fileState ?? 0) != 3 {
+            Button {
+                Task { await state.receiveFile(message: message) }
+            } label: {
+                IconLabel(title: "接收 / 重试下载", systemImage: "arrow.down.circle")
+            }
+            if (live.fileState ?? 0) == 2 {
+                Button(role: .destructive) {
+                    Task { await state.cancelReceive(message: message) }
+                } label: {
+                    IconLabel(title: "取消接收", systemImage: "xmark.circle")
                 }
             }
         }
-        .navigationTitle(message.fileName ?? "文件")
     }
 }
 
@@ -1399,6 +1841,311 @@ struct GroupInfoView: View {
         .presentationDetents([.medium, .large])
         #else
         .frame(minWidth: 400, minHeight: 480)
+        #endif
+    }
+}
+
+
+/// 全屏媒体预览：图片/视频点击直接进入（不弹信息
+/// 参数），左右滑动切换同会话媒体，图片双指缩放/
+/// 双击放大/拖动平移，视频直接播放。右上角感叹号
+/// 点开才显示信息参数（FileDetailView）。
+struct MediaPreviewView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let media: [ChatMessage]
+    let initialId: String
+    var peerLabel: String = ""
+    @State private var currentId: String = ""
+    @State private var showingInfo = false
+    @State private var showingForward = false
+
+    private var current: ChatMessage? {
+        media.first { $0.msgId == currentId } ?? media.first
+    }
+
+    private var currentIndex: Int {
+        media.firstIndex { $0.msgId == currentId } ?? 0
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            pager
+            topBar
+        }
+        .onAppear {
+            if currentId.isEmpty {
+                currentId = media.contains { $0.msgId == initialId }
+                    ? initialId : (media.first?.msgId ?? "")
+            }
+        }
+        .sheet(isPresented: $showingInfo) {
+            if let current {
+                NavigationStack {
+                    FileDetailView(
+                        message: current, peerLabel: peerLabel)
+                        .environmentObject(state)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { showingInfo = false }
+                            }
+                        }
+                }
+                #if os(iOS)
+                .presentationDetents([.medium, .large])
+                #else
+                .frame(minWidth: 440, minHeight: 480)
+                #endif
+            }
+        }
+        .sheet(isPresented: $showingForward) {
+            if let current {
+                ForwardPickerView(
+                    message: current, excludingConvId: current.convId)
+                    .environmentObject(state)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pager: some View {
+        #if os(iOS)
+        TabView(selection: $currentId) {
+            ForEach(media) { message in
+                MediaPageView(message: message)
+                    .tag(message.msgId)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        #else
+        ZStack {
+            if let current {
+                MediaPageView(message: current)
+                    .id(current.msgId)
+            }
+            HStack {
+                pageButton(systemImage: "chevron.left", delta: -1)
+                Spacer()
+                pageButton(systemImage: "chevron.right", delta: 1)
+            }
+            .padding(.horizontal, 12)
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    @ViewBuilder
+    private func pageButton(systemImage: String, delta: Int) -> some View {
+        let target = currentIndex + delta
+        Button {
+            if media.indices.contains(target) {
+                currentId = media[target].msgId
+            }
+        } label: {
+            Image(systemName: systemImage)
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(Color.white.opacity(0.15), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!media.indices.contains(target))
+        .opacity(media.indices.contains(target) ? 1 : 0.3)
+    }
+    #endif
+
+    @ViewBuilder
+    private var topBar: some View {
+        VStack {
+            HStack(spacing: 12) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(Color.white.opacity(0.15), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭预览")
+                Spacer()
+                if media.count > 1 {
+                    Text("\(currentIndex + 1) / \(media.count)")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                Spacer()
+                if let current,
+                   let path = current.filePath, !path.isEmpty,
+                   !current.isEncryptedAtRest {
+                    ShareLink(item: URL(fileURLWithPath: path)) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Color.white.opacity(0.15), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("分享文件")
+                    Button {
+                        showingForward = true
+                    } label: {
+                        Image(systemName: "arrowshape.turn.up.right")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Color.white.opacity(0.15), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("转发")
+                }
+                // 感叹号：点开才显示信息参数。
+                Button {
+                    showingInfo = true
+                } label: {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(Color.white.opacity(0.15), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("文件信息")
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            Spacer()
+            if let name = current?.fileName, !name.isEmpty {
+                Text(name)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                    .padding(.bottom, 14)
+                    .padding(.horizontal, 24)
+            }
+        }
+    }
+}
+
+/// 预览单页：图片缩放平移 / 视频播放。
+private struct MediaPageView: View {
+    let message: ChatMessage
+    @State private var player: AVPlayer?
+
+    private var url: URL? {
+        guard let path = message.filePath, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else {
+            return nil
+        }
+        return URL(fileURLWithPath: path)
+    }
+
+    var body: some View {
+        Group {
+            if message.kind == 3, let url {
+                VideoPlayer(player: player)
+                    .onAppear {
+                        if player == nil {
+                            player = AVPlayer(url: url)
+                        }
+                        player?.play()
+                    }
+                    .onDisappear {
+                        player?.pause()
+                    }
+            } else if let url {
+                ZoomableImageView(url: url)
+            } else {
+                Text("文件本体不在本机")
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 图片缩放：双指捏合（1~5 倍）、放大后拖动平移、
+/// 双击在 1 倍/2.5 倍间切换。未放大时不抢 TabView
+/// 的左右滑动（拖动手势仅 scale>1 时启用）。
+private struct ZoomableImageView: View {
+    let url: URL
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        Group {
+            if let image = Self.platformImage(url) {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Text("图片无法解码")
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+        }
+        .scaleEffect(scale)
+        .offset(offset)
+        .gesture(magnifyGesture)
+        .simultaneousGesture(panGesture)
+        .onTapGesture(count: 2) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if scale > 1 {
+                    scale = 1
+                    lastScale = 1
+                    offset = .zero
+                    lastOffset = .zero
+                } else {
+                    scale = 2.5
+                    lastScale = 2.5
+                }
+            }
+        }
+    }
+
+    private var magnifyGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                scale = min(5, max(1, lastScale * value))
+            }
+            .onEnded { _ in
+                lastScale = scale
+                if scale <= 1 {
+                    offset = .zero
+                    lastOffset = .zero
+                }
+            }
+    }
+
+    private var panGesture: some Gesture {
+        DragGesture()
+            .onChanged { value in
+                guard scale > 1 else { return }
+                offset = CGSize(
+                    width: lastOffset.width + value.translation.width,
+                    height: lastOffset.height + value.translation.height)
+            }
+            .onEnded { _ in
+                lastOffset = offset
+            }
+    }
+
+    private static func platformImage(_ url: URL) -> CGImage? {
+        #if os(iOS)
+        return UIImage(contentsOfFile: url.path)?.cgImage
+        #elseif os(macOS)
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        var rect = CGRect(origin: .zero, size: image.size)
+        return image.cgImage(
+            forProposedRect: &rect, context: nil, hints: nil)
+        #else
+        return nil
         #endif
     }
 }

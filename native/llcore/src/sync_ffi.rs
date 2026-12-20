@@ -363,6 +363,18 @@ pub(crate) fn event_to_json(e: &Event) -> Value {
             ("type", s("unpairNoticeReceived")),
             ("peerId", s(peer_id)),
         ]),
+        Event::DirectSignalReceived { peer_id, data } => obj(vec![
+            ("type", s("directSignalReceived")),
+            ("peerId", s(peer_id)),
+            (
+                "payload",
+                std::str::from_utf8(data)
+                    .ok()
+                    .and_then(|text| crate::json::parse(text).ok())
+                    .unwrap_or(Value::Null),
+            ),
+            ("dataBase64", s(&base64_encode(data))),
+        ]),
     }
 }
 

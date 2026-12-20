@@ -1,6 +1,7 @@
 #include "engine.h"
 
 #include <QDir>
+#include <cstring>
 #include <QJsonArray>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -48,7 +49,10 @@ bool Engine::open(const QString &dataDir, const QString &deviceName,
                            {"discoveryEnabled", true},
                            {"discoveryTargets", targets},
                            {"announceIntervalMs", 3000},
-                           {"autoAcceptFiles", true}};
+                           {"autoAcceptFiles", true},
+                           // 显式写出:默认明文原名落盘。
+                           {"encryptFilesAtRest",
+                            transport.encryptFilesAtRest}};
   if (!transport.rendezvousUrl.isEmpty())
     transportObj.insert(QStringLiteral("rendezvousUrl"),
                         transport.rendezvousUrl);
@@ -57,7 +61,7 @@ bool Engine::open(const QString &dataDir, const QString &deviceName,
       {"deviceName", deviceName},
       {"deviceModel", deviceModel},
       {"platform", QStringLiteral("linux-qt")},
-      {"useVault", false},
+      {"useVault", transport.encryptFilesAtRest},
       {"transport", transportObj},
   };
   const QByteArray bytes =
@@ -315,6 +319,40 @@ QByteArray Engine::backupDecrypt(const QString &passphrase,
                                  const QByteArray &packed, QString *error) {
   return callBackup(llcore_backup_decrypt, passphrase, packed,
                     "llcore_backup_decrypt", error);
+}
+
+bool Engine::vaultDecryptFile(const QString &encPath,
+                              const QString &outPath, QString *error) {
+  const QByteArray dir = dataDir_.toUtf8();
+  const QByteArray enc = encPath.toUtf8();
+  const QByteArray out = outPath.toUtf8();
+  uint8_t key[32];
+  int rc = llcore_vault_key_open(
+      reinterpret_cast<const uint8_t *>(dir.constData()),
+      static_cast<size_t>(dir.size()), key);
+  if (rc != LLCORE_OK) {
+    if (error)
+      *error = QStringLiteral("打开保险库密钥失败(%1:%2)")
+                   .arg(rc)
+                   .arg(errText(rc));
+    return false;
+  }
+  rc = llcore_vault_decrypt_file(
+      key, reinterpret_cast<const uint8_t *>(enc.constData()),
+      static_cast<size_t>(enc.size()),
+      reinterpret_cast<const uint8_t *>(out.constData()),
+      static_cast<size_t>(out.size()));
+  // 主密钥用完即清,不留内存副本。
+  std::memset(key, 0, sizeof(key));
+  if (rc != LLCORE_OK) {
+    if (error)
+      *error = QStringLiteral("解密导出失败(%1:%2,文件可能已损坏或"
+                              "不属于本机保险库)")
+                   .arg(rc)
+                   .arg(errText(rc));
+    return false;
+  }
+  return true;
 }
 
 QJsonObject Engine::refreshInfo() {

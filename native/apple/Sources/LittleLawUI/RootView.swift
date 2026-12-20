@@ -14,102 +14,174 @@ public struct RootView: View {
 
     public init() {}
 
+    /// 全局呈现优先级：来电 > 远控邀请 > 公网邀请 >
+    /// 配对请求 > 远控会话。此前根视图叠三个 .alert +
+    /// 一个 .sheet，SwiftUI 同层多 alert/sheet 互相吞
+    /// 呈现，是「对方无提示」的一大来源；现统一单
+    /// sheet(item:) 驱动，任意页面都能弹。
+    private enum RootSheet: String, Identifiable {
+        case call, remoteInvite, publicInvite, pair, remoteSession
+        var id: String { rawValue }
+    }
+
+    private var activeSheet: RootSheet? {
+        if state.callState.state != "idle" { return .call }
+        if state.remoteAlert != nil { return .remoteInvite }
+        if state.publicAlert != nil { return .publicInvite }
+        if state.pairAlert != nil { return .pair }
+        if state.remoteSessionPresented, state.remoteSessionLive {
+            return .remoteSession
+        }
+        return nil
+    }
+
     public var body: some View {
         rootContent
             // toast 置顶且只覆盖 banner 本体：overlay 内容
             // 之外的区域不拦截触摸（此前 glassEffect 的
             // 命中区异常导致点穿/关不掉，真机反馈）。
             .overlay(alignment: .top) { noticeBanner }
+            .overlay(alignment: .bottom) { sessionPill }
             .zIndex(1)
-            .alert(
-                "配对请求",
-                isPresented: Binding(
-                    get: { state.pairAlert != nil },
-                    set: { if !$0 { state.pairAlert = nil } })
-            ) {
-                if let request = state.pairAlert {
-                    Button("确认配对") {
-                        Task { await state.respondPair(request: request, accept: true) }
+            .sheet(item: Binding(
+                get: { activeSheet },
+                set: { newValue in
+                    if newValue == nil {
+                        handleSheetDismiss()
                     }
-                    Button("拒绝", role: .cancel) {
-                        Task { await state.respondPair(request: request, accept: false) }
-                    }
-                }
-            } message: {
-                if let request = state.pairAlert {
-                    Text("「\(request.displayName)」请求与你配对。\n安全码 \(Format.pin(request.pin))，请与对方核对一致后再确认。")
-                }
-            }
-            .alert(
-                "协助请求",
-                isPresented: Binding(
-                    get: { state.remoteAlert != nil },
-                    set: { if !$0 { state.remoteAlert = nil } })
-            ) {
-                if let incoming = state.remoteAlert {
-                    Button("允许") {
-                        Task {
-                            await state.remoteRespond(
-                                peerId: incoming.peerId, accept: true)
-                        }
-                    }
-                    Button("拒绝", role: .cancel) {
-                        Task {
-                            await state.remoteRespond(
-                                peerId: incoming.peerId, accept: false)
-                        }
-                    }
-                }
-            } message: {
-                if let incoming = state.remoteAlert {
-                    Text(assistAlertText(incoming))
-                }
-            }
-            .alert(
-                "公网远控请求",
-                isPresented: Binding(
-                    get: { state.publicAlert != nil },
-                    set: { if !$0 { state.publicAlert = nil } })
-            ) {
-                if state.publicAlert != nil {
-                    Button("允许") {
-                        Task { await state.publicRespond(accept: true) }
-                    }
-                    Button("拒绝", role: .cancel) {
-                        Task { await state.publicRespond(accept: false) }
-                    }
-                }
-            } message: {
-                if let incoming = state.publicAlert {
-                    Text("「\(incoming.peerName)」凭验证码请求协助你的屏幕。\n安全码 \(incoming.safetyCode)，请与对方核对一致后再允许。允许后可随时在协助页断开。")
-                }
-            }
-            // 通话界面：来电/呼叫/通话中全屏呈现，挂断后自动关。
-            .sheet(isPresented: Binding(
-                get: { state.callState.state != "idle" },
-                set: { if !$0 { Task { await state.endCall() } } })
-            ) {
-                CallView()
+                })
+            ) { sheet in
+                sheetContent(sheet)
                     .environmentObject(state)
-                    #if os(iOS)
-                    .presentationDetents([.large])
-                    .interactiveDismissDisabled()
-                    #else
-                    .frame(minWidth: 420, minHeight: 560)
-                    #endif
             }
     }
 
-    private func assistAlertText(_ incoming: RemoteIncoming) -> String {
-        var text = "「\(incoming.peerName)」请求\(state.permInput ? "查看并操作" : "查看")你的屏幕。"
-        if !incoming.safetyCode.isEmpty {
-            text += "\n安全码 \(incoming.safetyCode)，请与对方核对。"
+    @ViewBuilder
+    private func sheetContent(_ sheet: RootSheet) -> some View {
+        switch sheet {
+        case .call:
+            CallView()
+                #if os(iOS)
+                .presentationDetents([.large])
+                .interactiveDismissDisabled()
+                #else
+                .frame(minWidth: 420, minHeight: 560)
+                #endif
+        case .remoteInvite:
+            if let incoming = state.remoteAlert {
+                RemoteInviteView(incoming: incoming, isPublic: false)
+                    #if os(iOS)
+                    .presentationDetents([.medium, .large])
+                    .interactiveDismissDisabled()
+                    #else
+                    .frame(minWidth: 440, minHeight: 520)
+                    #endif
+            }
+        case .publicInvite:
+            if let incoming = state.publicAlert {
+                RemoteInviteView(incoming: incoming, isPublic: true)
+                    #if os(iOS)
+                    .presentationDetents([.medium, .large])
+                    .interactiveDismissDisabled()
+                    #else
+                    .frame(minWidth: 440, minHeight: 520)
+                    #endif
+            }
+        case .pair:
+            if let request = state.pairAlert {
+                PairConfirmView(request: request)
+                    #if os(iOS)
+                    .presentationDetents([.medium])
+                    #else
+                    .frame(minWidth: 420, minHeight: 380)
+                    #endif
+            }
+        case .remoteSession:
+            RemoteSessionView()
+                #if os(iOS)
+                .presentationDetents([.large])
+                #else
+                .frame(minWidth: 720, minHeight: 640)
+                #endif
         }
-        if !incoming.reason.isEmpty {
-            text += "\n对方说明：\(incoming.reason)"
+    }
+
+    /// sheet 被系统关闭（macOS 关窗/下滑）时的收尾：
+    /// 通话=挂断、邀请=拒绝、配对=稍后、远控=收起不断开。
+    private func handleSheetDismiss() {
+        switch activeSheet {
+        case .call:
+            Task { await state.endCall() }
+        case .remoteInvite:
+            if let incoming = state.remoteAlert {
+                Task {
+                    await state.remoteRespond(
+                        peerId: incoming.peerId, accept: false)
+                }
+            }
+        case .publicInvite:
+            Task { await state.publicRespond(accept: false) }
+        case .pair:
+            state.pairAlert = nil
+        case .remoteSession:
+            state.remoteSessionPresented = false
+        case nil:
+            break
         }
-        text += "\n允许后你可随时在协助页断开。"
-        return text
+    }
+
+    /// 远控会话悬浮条：界面收起后会话继续，任意页面
+    /// 可见状态并一键再打开/断开。
+    @ViewBuilder
+    private var sessionPill: some View {
+        if state.remoteSessionLive, !state.remoteSessionPresented,
+           state.callState.state == "idle" {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 8, height: 8)
+                Text(sessionPillText)
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+                Button("打开") {
+                    state.remoteSessionPresented = true
+                }
+                .font(.footnote.weight(.semibold))
+                Button("断开", role: .destructive) {
+                    Task {
+                        if state.remoteState.state != "idle" {
+                            await state.remoteEnd()
+                        } else {
+                            await state.publicEnd()
+                        }
+                    }
+                }
+                .font(.footnote)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(
+                    Color.primary.opacity(0.12), lineWidth: 1)
+            }
+            .shadow(color: Color.black.opacity(0.12), radius: 8, y: 2)
+            .padding(.bottom, 64)
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private var sessionPillText: String {
+        if state.remoteState.state == "requesting"
+            || ["dialing", "requesting"]
+                .contains(state.publicRemote.controllerState) {
+            return "协助申请中，等待对方授权"
+        }
+        if state.remoteState.role == "controller"
+            || state.publicRemote.controllerState == "active" {
+            return "远控会话进行中（主控）"
+        }
+        return "远控会话进行中（对方查看中）"
     }
 
     /// 顶部 toast：系统材质背景 + 描边（不用 glassEffect，

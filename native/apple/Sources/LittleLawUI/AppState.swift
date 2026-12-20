@@ -215,6 +215,16 @@ public final class AppState: ObservableObject {
     @Published public var callMuted = false
     @Published public var callSpeaker = false
     @Published public var callCameraOn = true
+    /// 独立远控界面是否呈现（根视图全局 sheet；收起不
+    /// 断会话，悬浮条可再打开）。会话 active/申请中自动置位。
+    @Published public var remoteSessionPresented = false
+    /// 远控会话开始时刻（界面计时；idle 时 nil）。
+    @Published public private(set) var remoteSessionSince: Date?
+    /// 远控画质/帧率选择（工具栏；经 remote.mediaConfigure
+    /// 下发内核，帧轮询间隔随帧率调整）。
+    @Published public private(set) var remoteMediaWidth = 1280
+    @Published public private(set) var remoteMediaHeight = 720
+    @Published public private(set) var remoteMediaFps = 30
     /// 进行中的主动配对（deviceId 集合，取消入口用）。
     @Published public private(set) var pairingInFlight: Set<String> = []
     /// 本机局域网地址 "IP:端口"（多网卡列全，refresh 更新；
@@ -239,6 +249,17 @@ public final class AppState: ObservableObject {
     private var handledAnswerBlobs: Set<String> = []
     private var frameTask: Task<Void, Never>?
     private var framePeerId: String?
+    /// 本机主动结束标记：区分「我挂断/取消」与「对方拒绝/
+    /// 超时/断线」，后者必须给明确原因提示，前者不误报失败。
+    private var callLocalEnd = false
+    private var remoteLocalEnd = false
+    private var publicLocalEnd = false
+    /// 呼叫/申请发出时刻（超时看门狗：事件丢了也不能
+    /// 永远停在「正在呼叫/等待授权」无提示）。
+    private var callOutgoingSince: Date?
+    private var remoteRequestSince: Date?
+    private var publicRequestSince: Date?
+    private var sessionPolling = false
 
     public init() {
         loadLocalFeatures()
@@ -362,17 +383,41 @@ public final class AppState: ObservableObject {
         return deviceId.isEmpty ? "未知设备" : String(deviceId.prefix(8)) + "…"
     }
 
-    public func linkText(peerId: String) -> String {
+    /// 当前连接模式（route 契约优先：lan/p2p/relay/offline
+    /// + 内核中文 routeLabel；旧内核无 route 时回退
+    /// sync.linkKind 口径，不编造 P2P/局域网细分）。
+    public func routeInfo(peerId: String) -> (route: String, label: String) {
+        if let peer = peers.first(where: { $0.deviceId == peerId }),
+           let route = peer.route, !route.isEmpty {
+            if let label = peer.routeLabel, !label.isEmpty {
+                return (route, label)
+            }
+            return (route, Self.routeLabel(route))
+        }
         switch linkKinds[peerId] {
-        case "direct": return "在线 · 直连"
-        case "mailbox": return "在线 · 中继"
-        default: return "离线"
+        case "direct": return ("direct", "直连")
+        case "mailbox": return ("relay", "中继")
+        default: return ("offline", "离线排队")
         }
     }
 
+    static func routeLabel(_ route: String) -> String {
+        switch route {
+        case "lan": return "局域网直连"
+        case "p2p": return "P2P"
+        case "relay": return "中继"
+        case "offline": return "离线排队"
+        default: return route
+        }
+    }
+
+    public func linkText(peerId: String) -> String {
+        let info = routeInfo(peerId: peerId)
+        return info.route == "offline" ? info.label : "在线 · \(info.label)"
+    }
+
     public func isOnline(peerId: String) -> Bool {
-        let kind = linkKinds[peerId]
-        return kind == "direct" || kind == "mailbox"
+        routeInfo(peerId: peerId).route != "offline"
     }
 
     private var permissions: RemotePermissions {
@@ -599,18 +644,24 @@ public final class AppState: ObservableObject {
         }
         linkKinds = kinds
         safetyCodes = codes
+        // 已完成文件清掉残留进度，避免气泡停在旧百分比。
+        for message in fileMessages where message.fileState == 3 {
+            if let fileId = message.fileId {
+                transferProgress.removeValue(forKey: fileId)
+            }
+        }
         do {
-            remoteState = try await engine.remoteState()
-            surfaceRemoteAlertIfNeeded()
-            syncFramePolling()
+            applyRemoteState(try await engine.remoteState())
         } catch { note("remote.state", error) }
         do {
-            publicRemote = try await engine.remotePublicState()
-            if !publicRemote.codeIssued {
-                publicCode = nil
-            }
-            surfacePublicAlertIfNeeded()
+            applyPublicState(try await engine.remotePublicState())
         } catch { note("remote.publicState", error) }
+        // 通话状态同样靠轮询兜底：此前 refresh 从不拉
+        // call.state，来电只靠事件，事件一丢对方毫无提示。
+        // 旧内核无 call.state 时静默（发起侧超时看门狗兜底）。
+        if let pulled = try? await engine.callState() {
+            applyCallState(pulled)
+        }
         // 未读角标跟随会话未读总数（清未读后自动归零）。
         #if os(iOS)
         try? await UNUserNotificationCenter.current()
@@ -693,6 +744,240 @@ public final class AppState: ObservableObject {
         return name.isEmpty ? tag : "\(tag) \(name)"
     }
 
+    // MARK: - 通话/远控状态转移（事件与轮询共用一条路）
+
+    /// 断点修复：此前来电/远控邀请只靠事件驱动 UI，
+    /// refresh 不拉 call.state、tick 不轮询，事件一丢
+    /// （后台/订阅晚到/类型名漂移）对方就毫无提示。
+    /// 现在事件与 1 秒轮询都汇到 apply*，转移在此统一
+    /// 弹窗/提示/呈现独立界面，重复应用同状态无副作用。
+    func applyCallState(_ new: CallStateInfo) {
+        let prev = callState
+        // 轮询可能在 call.request 刚发出、内核状态还没
+        // 翻到 outgoing 时读到 idle，别把刚拨的电话误杀：
+        // 本地 outgoing 2 秒内忽略 idle 回读。
+        if new.state == "idle", prev.state == "outgoing",
+           let since = callOutgoingSince,
+           Date().timeIntervalSince(since) < 2 {
+            return
+        }
+        if new.state == "incoming", prev.state != "incoming" {
+            callLocalEnd = false
+            postLocalNotification(
+                title: new.video ? "视频通话" : "语音通话",
+                body: "\(peerName(new.peerId ?? "")) 正在呼叫你")
+        }
+        if new.state == "outgoing", prev.state != "outgoing" {
+            callLocalEnd = false
+            if callOutgoingSince == nil { callOutgoingSince = Date() }
+        }
+        if new.state == "active" {
+            callOutgoingSince = nil
+        }
+        if new.state == "idle", prev.state != "idle" {
+            let name = peerName(prev.peerId ?? "")
+            let reason = (new.reason?.isEmpty == false) ? new.reason! : nil
+            if !callLocalEnd {
+                switch prev.state {
+                case "outgoing":
+                    showNotice(
+                        reason.map { "呼叫「\(name)」失败：\($0)" }
+                            ?? "呼叫「\(name)」未接通：对方拒绝、无应答或已离线（当前连接：\(routeInfo(peerId: prev.peerId ?? "").label)）。请确认对方在线并打开了 LittleLaw",
+                        seconds: 7)
+                case "incoming":
+                    showNotice(
+                        reason.map { "「\(name)」的来电已结束：\($0)" }
+                            ?? "「\(name)」已取消呼叫", seconds: 6)
+                default:
+                    showNotice(
+                        reason.map { "通话已结束：\($0)" } ?? "通话已结束",
+                        seconds: 5)
+                }
+            }
+            callOutgoingSince = nil
+            callLocalEnd = false
+        }
+        // 保留本地已知的 startedAt/peerId/video（轮询回读
+        // 个别字段缺失时不把界面打回空白）。
+        var merged = new
+        if merged.peerId == nil { merged.peerId = prev.peerId }
+        if merged.state == "active", merged.startedAtMs == nil {
+            merged.startedAtMs = prev.startedAtMs
+                ?? Int64(Date().timeIntervalSince1970 * 1000)
+        }
+        if merged.state != "idle", prev.state != "idle",
+           merged.peerId == prev.peerId {
+            merged.video = new.video || prev.video
+        }
+        callState = merged
+    }
+
+    func applyRemoteState(_ new: RemoteStateInfo) {
+        let prev = remoteState
+        if new.state == "requesting", prev.state != "requesting" {
+            remoteLocalEnd = false
+            if remoteRequestSince == nil { remoteRequestSince = Date() }
+            remoteSessionPresented = true
+        }
+        if new.state == "active", prev.state != "active" {
+            remoteRequestSince = nil
+            remoteSessionSince = Date()
+            remoteSessionPresented = true
+            showNotice(prev.role == "host" || new.role == "host"
+                ? "协助会话已建立，对方正在查看你的屏幕"
+                : "协助会话已建立")
+        }
+        if new.state == "idle", prev.state != "idle" {
+            if !remoteLocalEnd {
+                if prev.state == "requesting" {
+                    showNotice(
+                        "协助申请未通过：对方拒绝、未响应或已离线（当前连接：\(routeInfo(peerId: prev.peerId ?? "").label)）",
+                        seconds: 7)
+                } else if prev.state == "active" {
+                    showNotice("协助会话已结束（对方断开或连接中断）",
+                               seconds: 6)
+                }
+            }
+            remoteRequestSince = nil
+            remoteSessionSince = nil
+            remoteSessionPresented = false
+            remoteLocalEnd = false
+        }
+        remoteState = new
+        surfaceRemoteAlertIfNeeded()
+        syncFramePolling()
+    }
+
+    func applyPublicState(_ new: PublicRemoteState) {
+        let prev = publicRemote
+        if !new.codeIssued {
+            publicCode = nil
+        }
+        let dialing = ["dialing", "requesting"].contains(new.controllerState)
+        let wasDialing = ["dialing", "requesting"].contains(prev.controllerState)
+        if dialing, !wasDialing {
+            publicLocalEnd = false
+            if publicRequestSince == nil { publicRequestSince = Date() }
+            remoteSessionPresented = true
+        }
+        if new.controllerState == "active",
+           prev.controllerState != "active" {
+            publicRequestSince = nil
+            if remoteSessionSince == nil { remoteSessionSince = Date() }
+            remoteSessionPresented = true
+            showNotice("公网远控会话已建立")
+        }
+        if new.hostState == "active", prev.hostState != "active" {
+            if remoteSessionSince == nil { remoteSessionSince = Date() }
+            remoteSessionPresented = true
+            showNotice("公网远控会话已建立，对方正在查看你的屏幕")
+        }
+        let controllerEnded = wasDialing
+            && ["idle", "done"].contains(new.controllerState)
+        if controllerEnded {
+            if !publicLocalEnd {
+                showNotice(
+                    "公网远控未接通：对方拒绝、验证码不正确或对方不在线",
+                    seconds: 7)
+            }
+            publicRequestSince = nil
+            publicLocalEnd = false
+            if remoteState.state == "idle" {
+                remoteSessionPresented = false
+                remoteSessionSince = nil
+            }
+        }
+        if prev.controllerState == "active",
+           new.controllerState != "active",
+           remoteState.state == "idle" {
+            remoteSessionPresented = false
+            remoteSessionSince = nil
+            if !publicLocalEnd {
+                showNotice("公网远控会话已结束", seconds: 6)
+            }
+            publicLocalEnd = false
+        }
+        if prev.hostState == "active", new.hostState != "active",
+           remoteState.state == "idle",
+           new.controllerState != "active" {
+            remoteSessionPresented = false
+            remoteSessionSince = nil
+        }
+        publicRemote = new
+        surfacePublicAlertIfNeeded()
+        syncFramePolling()
+    }
+
+    /// 远控会话是否进行中/申请中（独立界面与悬浮条口径）。
+    public var remoteSessionLive: Bool {
+        remoteState.state == "active" || remoteState.state == "requesting"
+            || publicRemote.controllerState == "active"
+            || ["dialing", "requesting"].contains(publicRemote.controllerState)
+            || publicRemote.hostState == "active"
+    }
+
+    /// 1 秒轮询 call/remote/public 状态 + 超时看门狗 +
+    /// 传输中文件状态重读。事件只是加速通道，轮询保证
+    /// 来电/邀请/结束/文件完成最终一定驱动到 UI。
+    func pollSessionStates() async {
+        guard let engine, !sessionPolling else { return }
+        sessionPolling = true
+        defer { sessionPolling = false }
+        if let pulled = try? await engine.callState() {
+            applyCallState(pulled)
+        }
+        if let pulled = try? await engine.remoteState() {
+            applyRemoteState(pulled)
+        }
+        if let pulled = try? await engine.remotePublicState() {
+            applyPublicState(pulled)
+        }
+        await enforceSessionTimeouts(engine: engine)
+    }
+
+    private func enforceSessionTimeouts(engine: LittleLawEngine) async {
+        let now = Date()
+        // 呼叫 45 秒无应答：主动挂断并说明原因，不无限转圈。
+        if callState.state == "outgoing", let since = callOutgoingSince,
+           now.timeIntervalSince(since) > 45 {
+            let name = peerName(callState.peerId ?? "")
+            let label = routeInfo(peerId: callState.peerId ?? "").label
+            callLocalEnd = true
+            if let peerId = callState.peerId {
+                _ = try? await engine.callEnd(peerId: peerId)
+            }
+            callState = .idle
+            callOutgoingSince = nil
+            callLocalEnd = false
+            showNotice(
+                "呼叫「\(name)」超时无应答（45 秒）：对方可能离线、未打开 LittleLaw 或没看到来电。当前连接：\(label)",
+                seconds: 8)
+        }
+        // 协助申请 60 秒无人授权：撤回并说明，不假装还在等。
+        if remoteState.state == "requesting",
+           let since = remoteRequestSince,
+           now.timeIntervalSince(since) > 60 {
+            let name = peerName(remoteState.peerId ?? "")
+            remoteLocalEnd = true
+            _ = try? await engine.remoteEnd(
+                peerId: remoteState.peerId ?? "")
+            showNotice(
+                "向「\(name)」的协助申请超时（60 秒无人授权），已撤回。对方可能离线或没看到邀请",
+                seconds: 8)
+            await refresh()
+        }
+        if ["dialing", "requesting"].contains(publicRemote.controllerState),
+           let since = publicRequestSince,
+           now.timeIntervalSince(since) > 60 {
+            publicLocalEnd = true
+            _ = try? await engine.remotePublicEnd()
+            showNotice(
+                "公网远控拨号超时（60 秒对方未确认），已取消。请核对设备 ID 与验证码、确认对方在线",
+                seconds: 8)
+            await refresh()
+        }
+    }
+
     private func surfacePairAlertIfNeeded() {
         let liveIds = Set(pendingPairRequests.map(\.requestId))
         shownPairIds.formIntersection(liveIds)
@@ -704,6 +989,10 @@ public final class AppState: ObservableObject {
     }
 
     private func surfaceRemoteAlertIfNeeded() {
+        // 申请已被处理/过期时清掉残留弹窗，不让旧邀请挡屏。
+        if remoteState.state != "incoming" {
+            remoteAlert = nil
+        }
         // 事件没赶上时靠 remote.state 回放待授权申请，弹窗不丢。
         guard remoteAlert == nil, remoteState.state == "incoming",
               let peerId = remoteState.peerId, !peerId.isEmpty else { return }
@@ -718,12 +1007,13 @@ public final class AppState: ObservableObject {
 
     /// 顶部 toast：约 4 秒自动消失；新 notice 重置计时，
     /// 不会被上一条的计时器提前关掉（按 id 核对）。
-    public func showNotice(_ text: String) {
+    public func showNotice(_ text: String, seconds: Double = 4) {
         let item = NoticeItem(text: text)
         notice = item
         noticeTask?.cancel()
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(
+                nanoseconds: UInt64(max(1, seconds) * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             if self.notice?.id == item.id {
                 self.notice = nil
@@ -1395,6 +1685,123 @@ public final class AppState: ObservableObject {
         }
     }
 
+    /// 解密导出保险库文件：.llenc 经内核解密为明文原格式
+    /// 原名，落 <dataDir>/exports/<原名>（同名加 (1)/(2)…），
+    /// 返回可直接打开/分享的 URL；失败给详细原因不假装成功。
+    /// 明文文件直接返回原文件 URL（无需导出）。
+    public func decryptExport(message: ChatMessage) async -> URL? {
+        guard let path = message.filePath, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else {
+            showNotice("解密导出失败：文件本体不在本机，先接收完成再导出")
+            return nil
+        }
+        if !message.isEncryptedAtRest {
+            return URL(fileURLWithPath: path)
+        }
+        guard let engine else {
+            showNotice("解密导出失败：内核未连接")
+            return nil
+        }
+        do {
+            let dest = try claimExportUrl(fileName: message.displayFileName)
+            let exported = try await engine.decryptExport(
+                path: path, destPath: dest.path)
+            showNotice("已解密导出 \(URL(fileURLWithPath: exported).lastPathComponent)，可直接打开/分享")
+            return URL(fileURLWithPath: exported)
+        } catch {
+            showNotice(failureText("解密导出", error))
+            return nil
+        }
+    }
+
+    /// exports 目录里领取不冲突的原名路径（name.ext ->
+    /// name (1).ext …），导出文件保持原名原扩展名。
+    private func claimExportUrl(fileName: String) throws -> URL {
+        let base = dataDirectory ?? FileManager.default.temporaryDirectory
+        let exports = base.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: exports, withIntermediateDirectories: true)
+        let safeName = fileName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        let name = safeName.isEmpty ? "文件" : safeName
+        var candidate = exports.appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        let stem = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        for index in 1...999 {
+            let renamed = ext.isEmpty
+                ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
+            candidate = exports.appendingPathComponent(renamed)
+            if !FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return exports.appendingPathComponent(
+            "\(Int64(Date().timeIntervalSince1970 * 1000))-\(name)")
+    }
+
+    /// 一键把已有保险库 .llenc 全部解密迁移为明文原名
+    /// （transfer.vaultMigrate，保留密文原件不删）。
+    public func migrateVaultFiles() async {
+        guard let engine else {
+            showNotice("迁移失败：内核未连接")
+            return
+        }
+        do {
+            let result = try await engine.vaultMigrate()
+            await refresh()
+            if result.migrated == 0 && result.failed == 0 {
+                showNotice("没有需要迁移的加密文件，接收文件已是明文")
+            } else if result.failed == 0 {
+                showNotice("已把 \(result.migrated) 个加密文件解密为明文原名，可直接打开/分享")
+            } else {
+                showNotice("已迁移 \(result.migrated) 个，\(result.failed) 个失败（本体缺失或解密认证失败），可在文件详情逐个解密导出")
+            }
+        } catch {
+            showNotice(failureText("迁移加密文件", error))
+        }
+    }
+
+    /// 转发消息到其他会话/设备（sync.forwardMessage）：
+    /// 文本保原文与富文本标注；文件/图片/视频/语音以明文
+    /// 原格式原名重发，保险库 .llenc 内核先解密再发，
+    /// 绝不把密文转发给对方。
+    public func forward(
+        message: ChatMessage, to target: ConversationItem
+    ) async -> (ok: Bool, message: String) {
+        guard let engine else { return (false, "内核未连接，无法转发") }
+        if message.isSystem {
+            return (false, "系统消息不能转发")
+        }
+        if message.isFileLike {
+            guard let path = message.filePath, !path.isEmpty,
+                  FileManager.default.fileExists(atPath: path),
+                  (message.fileState ?? 0) == 3 || message.senderId == myId
+            else {
+                return (false, "文件本体不在本机或未接收完成，先接收完成再转发")
+            }
+        } else if (message.text ?? "").isEmpty {
+            return (false, "这条消息没有可转发的文本")
+        }
+        do {
+            let outcome = try await engine.forwardMessage(
+                msgId: message.msgId,
+                peerId: target.peerId, groupId: target.groupId)
+            guard outcome["message"] != nil else {
+                return (false, "转发失败：内核未返回消息")
+            }
+            await refresh()
+            return (true, message.isFileLike
+                ? "已转发 \(message.displayFileName) 到「\(target.name)」"
+                : "已转发到「\(target.name)」")
+        } catch {
+            return (false, failureText("转发", error))
+        }
+    }
+
     // MARK: - 协助（remote.* 信令；画面媒体未接，不放假画面）
 
     private func appendRemoteLog(_ text: String) {
@@ -1428,10 +1835,12 @@ public final class AppState: ObservableObject {
             appendRemoteLog(routed
                 ? "申请已发出，等待对方授权"
                 : "中转未连接，申请信令已排队（\(queued) 条），连上后自动发出")
+            remoteSessionPresented = true
             await refresh()
             showNotice(routed
                 ? "已向 \(peer.displayName) 发出协助申请，等待对方授权"
-                : "协助申请已排队：中转未连接，连上后自动发出")
+                : "协助申请已排队：中转未连接，连上后自动发出（对方现在收不到邀请）",
+                seconds: routed ? 4 : 7)
         } catch {
             appendRemoteLog(failureText("协助申请", error) + "；信令未发出")
             await refresh()
@@ -1445,7 +1854,13 @@ public final class AppState: ObservableObject {
             showNotice("内核未连接，无法回应协助申请")
             return
         }
+        if !accept { remoteLocalEnd = true }
         do {
+            if accept {
+                // 弹窗里勾选的权限同步为本机上限再授权，
+                // 内核按交集收紧，不给超出勾选的权限。
+                await configureRemote()
+            }
             _ = try await engine.remoteRespond(
                 peerId: peerId, accept: accept, permissions: permissions)
             remoteAlert = nil
@@ -1462,6 +1877,7 @@ public final class AppState: ObservableObject {
     /// 断开/取消协助（remote.end 幂等；本地状态以 remote.state 为准）。
     public func remoteEnd() async {
         guard let engine else { return }
+        remoteLocalEnd = true
         let peerId = remoteState.peerId ?? remoteAlert?.peerId ?? ""
         do {
             _ = try await engine.remoteEnd(peerId: peerId)
@@ -1470,6 +1886,7 @@ public final class AppState: ObservableObject {
             appendRemoteLog(failureText("断开信令", error) + "（本地状态以内核为准）")
         }
         remoteAlert = nil
+        remoteSessionPresented = false
         await refresh()
         showNotice("协助会话已结束")
     }
@@ -1477,6 +1894,9 @@ public final class AppState: ObservableObject {
     // MARK: - 公网远控（remote.public*）
 
     private func surfacePublicAlertIfNeeded() {
+        if publicRemote.hostState != "incoming" {
+            publicAlert = nil
+        }
         guard publicAlert == nil, publicRemote.hostState == "incoming" else {
             return
         }
@@ -1563,6 +1983,9 @@ public final class AppState: ObservableObject {
                 deviceId: target, code: trimmedCode,
                 permissions: permissions)
             appendRemoteLog("已拨号公网远控 \(target)，等待对方确认")
+            publicLocalEnd = false
+            publicRequestSince = Date()
+            remoteSessionPresented = true
             await refresh()
             showNotice("已发出拨号，等待对方确认")
         } catch {
@@ -1573,6 +1996,9 @@ public final class AppState: ObservableObject {
 
     public func publicRespond(accept: Bool) async {
         guard let engine else { return }
+        if accept {
+            await configureRemote()
+        }
         do {
             _ = try await engine.remotePublicRespond(
                 accept: accept, permissions: permissions)
@@ -1586,12 +2012,14 @@ public final class AppState: ObservableObject {
 
     public func publicEnd() async {
         guard let engine else { return }
+        publicLocalEnd = true
         do {
             _ = try await engine.remotePublicEnd()
             appendRemoteLog("公网远控会话已断开")
         } catch {
             appendRemoteLog(failureText("断开公网远控", error))
         }
+        remoteSessionPresented = false
         await refresh()
         showNotice("公网远控会话已结束")
     }
@@ -1666,7 +2094,11 @@ public final class AppState: ObservableObject {
                         }
                     }
                     failures = 0
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    let interval = self.remoteMediaFps >= 30
+                        ? 100_000_000
+                        : (self.remoteMediaFps >= 15
+                            ? 200_000_000 : 500_000_000)
+                    try? await Task.sleep(nanoseconds: UInt64(interval))
                 } catch {
                     failures += 1
                     if failures == 1 {
@@ -1722,35 +2154,72 @@ public final class AppState: ObservableObject {
     // MARK: - 通话（约定 call.*；内核未上线如实失败）
 
     /// 发起语音/视频通话（call.request 真 facade）。
-    /// 调用报错时界面自动回到 idle 并报原因，不假装拨通。
+    /// 离线先刷新再如实拦截并说明，不打开假装呼叫的界面；
+    /// 内核报错/立即结束同样给明确原因；45 秒无应答由
+    /// 轮询看门狗挂断提示（enforceSessionTimeouts）。
     public func startCall(peer: Peer, video: Bool) async {
         guard let engine else {
-            showNotice("内核未连接，无法通话")
+            showNotice("内核未连接，无法通话", seconds: 6)
             return
         }
         guard callState.state == "idle" else {
-            showNotice("已有通话进行中")
+            showNotice("已有通话进行中", seconds: 5)
+            return
+        }
+        await refresh()
+        let route = routeInfo(peerId: peer.deviceId)
+        if route.route == "offline" {
+            showNotice(
+                "无法呼叫「\(peer.displayName)」：对方当前离线（离线排队只适用于消息，通话需要对方在线并打开 LittleLaw）。等对方上线后再拨",
+                seconds: 8)
             return
         }
         callMuted = false
         callSpeaker = video
         callCameraOn = video
+        callLocalEnd = false
+        callOutgoingSince = Date()
         callState = CallStateInfo(
             state: "outgoing", peerId: peer.deviceId,
             video: video, startedAtMs: nil)
         do {
-            _ = try await engine.callRequest(
+            let outcome = try await engine.callRequest(
                 peerId: peer.deviceId, video: video)
-            showNotice("正在呼叫 \(peer.displayName)…")
+            // 内核立即回报已结束（对方忙/拒绝/不可达）：
+            // 直接说明原因，不停在呼叫界面转圈。
+            if let call = outcome["call"] {
+                let pulled = CallStateInfo(raw: call)
+                if pulled.state == "idle" || pulled.state == "ended" {
+                    callOutgoingSince = nil
+                    callState = .idle
+                    let reason = pulled.reason
+                        ?? outcome["reason"]?.stringValue
+                        ?? outcome["message"]?.stringValue
+                    showNotice(
+                        reason.map {
+                            "呼叫「\(peer.displayName)」失败：\($0)"
+                        } ?? "呼叫「\(peer.displayName)」失败：对方不可达（当前连接：\(route.label)），请确认对方在线并打开了 LittleLaw",
+                        seconds: 8)
+                    return
+                }
+            }
+            if outcome["transportRouted"]?.boolValue == false {
+                showNotice(
+                    "呼叫信令未能直达「\(peer.displayName)」（当前连接：\(route.label)），正在经中继重试；对方长时间无提示请确认其在线",
+                    seconds: 7)
+            }
         } catch {
+            callOutgoingSince = nil
             callState = .idle
-            showNotice(failureText("呼叫未发出", error)
-                + "。请确认对方在线且已配对；现版 Flutter 可通话")
+            showNotice(failureText("呼叫", error)
+                + "。当前连接：\(route.label)；请确认对方在线且已配对",
+                seconds: 8)
         }
     }
 
     public func respondCall(accept: Bool) async {
         guard let engine, let peerId = callState.peerId else { return }
+        if !accept { callLocalEnd = true }
         do {
             _ = try await engine.callRespond(peerId: peerId, accept: accept)
             if accept {
@@ -1759,11 +2228,13 @@ public final class AppState: ObservableObject {
                     startedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
             } else {
                 callState = .idle
+                callLocalEnd = false
             }
         } catch {
             callState = .idle
+            callLocalEnd = false
             showNotice(failureText(accept ? "接听失败" : "拒绝失败", error)
-                + "。请确认对方在线")
+                + "。对方可能已挂断或连接已断开", seconds: 7)
         }
     }
 
@@ -1788,11 +2259,61 @@ public final class AppState: ObservableObject {
             callState = .idle
             return
         }
+        let wasActive = callState.state == "active"
+        callLocalEnd = true
         if let engine {
             _ = try? await engine.callEnd(peerId: peerId)
         }
         callState = .idle
-        showNotice("通话已结束")
+        callOutgoingSince = nil
+        callLocalEnd = false
+        showNotice(wasActive ? "通话已结束" : "已取消呼叫")
+    }
+
+    /// 远控画质/帧率（工具栏）：下发 remote.mediaConfigure，
+    /// 失败如实提示且不改本地选择（不假装已生效）。
+    public func applyRemoteMedia(
+        width: Int, height: Int, fps: Int
+    ) async {
+        guard let engine else {
+            showNotice("内核未连接，画质未生效", seconds: 6)
+            return
+        }
+        do {
+            try await engine.remoteMediaConfigure(
+                width: width, height: height, maxFps: fps)
+            remoteMediaWidth = width
+            remoteMediaHeight = height
+            remoteMediaFps = fps
+            appendRemoteLog("画质已切换 \(width)×\(height) · \(fps)fps")
+            showNotice("画质已切换：\(height)p · \(fps)fps")
+        } catch {
+            showNotice(failureText("画质切换", error), seconds: 7)
+        }
+    }
+
+    /// 把本机剪贴板文本同步到被控端（remote.sendInput
+    /// clipboard 事件；对方未授予剪贴板权限时内核报错，
+    /// sendRemoteInput 如实提示一次）。
+    public func sendRemoteClipboard() async {
+        let text: String?
+        #if os(iOS)
+        text = UIPasteboard.general.string
+        #elseif os(macOS)
+        text = NSPasteboard.general.string(forType: .string)
+        #else
+        text = nil
+        #endif
+        guard let text, !text.isEmpty else {
+            showNotice("本机剪贴板没有文本，未同步", seconds: 6)
+            return
+        }
+        await sendRemoteInput(event: [
+            "kind": .string("clipboard"),
+            "format": .string("text"),
+            "text": .string(text),
+        ])
+        showNotice("剪贴板已同步到对方")
     }
 
     // MARK: - 备份 / 恢复（壳侧数据目录，含身份私钥）
@@ -1966,11 +2487,9 @@ public final class AppState: ObservableObject {
             await refresh()
         case "remoteAccepted":
             appendRemoteLog("对方已接受协助，会话进行中")
-            showNotice("协助会话已建立")
             await refresh()
         case "remoteRejected":
             appendRemoteLog("对方拒绝了协助请求")
-            showNotice("对方拒绝了协助请求")
             await refresh()
         case "remoteEnded", "remoteRequestExpired", "remoteRequestRejected":
             let message = event.payload["message"]?.stringValue ?? ""
@@ -2022,21 +2541,19 @@ public final class AppState: ObservableObject {
             appendRemoteLog("公网远控事件：\(event.type)")
             await refresh()
         case "callRequested", "callOfferReceived":
-            // 约定 call 事件 + sync 层既有 callOfferReceived。
+            // 约定 call 事件 + sync 层既有 callOfferReceived；
+            // 与轮询共用 applyCallState，重复到达不重复弹窗。
             let peerId = event.payload["peerId"]?.stringValue ?? ""
             let video = event.payload["video"]?.boolValue ?? false
-            callState = CallStateInfo(
+            applyCallState(CallStateInfo(
                 state: "incoming", peerId: peerId,
-                video: video, startedAtMs: nil)
-            postLocalNotification(
-                title: video ? "视频通话" : "语音通话",
-                body: "\(peerName(peerId)) 正在呼叫你")
+                video: video, startedAtMs: nil))
         case "callAccepted", "callAnswerReceived":
             if callState.state == "outgoing" || callState.state == "incoming" {
-                callState = CallStateInfo(
+                applyCallState(CallStateInfo(
                     state: "active", peerId: callState.peerId,
                     video: callState.video,
-                    startedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+                    startedAtMs: Int64(Date().timeIntervalSince1970 * 1000)))
             }
         case "callStateChanged":
             // 内核 call 状态机事件（module=call）。
@@ -2044,42 +2561,40 @@ public final class AppState: ObservableObject {
             let peerId = event.payload["peerId"]?.stringValue
                 ?? callState.peerId
             let video = event.payload["video"]?.boolValue ?? callState.video
+            let reason = event.payload["reason"]?.stringValue
+                ?? event.payload["message"]?.stringValue
             switch stateText {
-            case "incoming":
-                callState = CallStateInfo(
-                    state: "incoming", peerId: peerId,
-                    video: video, startedAtMs: nil)
-                postLocalNotification(
-                    title: video ? "视频通话" : "语音通话",
-                    body: "\(peerName(peerId ?? "")) 正在呼叫你")
-            case "outgoing", "connecting":
-                callState = CallStateInfo(
-                    state: "outgoing", peerId: peerId,
-                    video: video, startedAtMs: nil)
-            case "active":
-                callState = CallStateInfo(
-                    state: "active", peerId: peerId, video: video,
-                    startedAtMs: callState.startedAtMs
-                        ?? Int64(Date().timeIntervalSince1970 * 1000))
+            case "incoming", "outgoing", "connecting", "active":
+                applyCallState(CallStateInfo(
+                    state: stateText == "connecting" ? "outgoing" : stateText,
+                    peerId: peerId, video: video,
+                    startedAtMs: stateText == "active"
+                        ? callState.startedAtMs : nil))
             default:
-                if callState.state != "idle",
-                   let reason = event.payload["reason"]?.stringValue,
-                   !reason.isEmpty {
-                    showNotice("通话结束：\(reason)")
-                }
-                callState = .idle
+                applyCallState(CallStateInfo(
+                    state: "idle", peerId: peerId, video: video,
+                    startedAtMs: nil, reason: reason))
             }
         case "callRejected", "callEnded", "callEndReceived":
-            let message = event.payload["message"]?.stringValue ?? ""
-            if callState.state != "idle" {
-                showNotice(message.isEmpty ? "通话已结束" : "通话结束：\(message)")
-            }
-            callState = .idle
+            let message = event.payload["message"]?.stringValue
+                ?? event.payload["reason"]?.stringValue
+            applyCallState(CallStateInfo(
+                state: "idle", peerId: callState.peerId,
+                video: callState.video, startedAtMs: nil,
+                reason: (message?.isEmpty == false) ? message : nil))
         case "progress":
             if let fileId = event.payload["fileId"]?.stringValue {
                 let done = event.payload["doneBytes"]?.intValue ?? 0
                 let total = event.payload["totalBytes"]?.intValue ?? 0
                 transferProgress[fileId] = [Int64(done), Int64(total)]
+                // 传完必须重读 transfer 状态：此前只更新
+                // 百分比字典，fileState 停在「传输中」，
+                // 最后一个文件对方收完也显示 0%/传输中，
+                // 发下一个文件触发会话刷新才变。完成即
+                // refresh 拉 fileMessages，聊天页随之重读。
+                if total > 0, done >= total {
+                    await refresh()
+                }
             }
         case "deviceDiscovered":
             let deviceId = event.payload["device"]?["info"]?["deviceId"]?.stringValue
@@ -2199,8 +2714,24 @@ public final class AppState: ObservableObject {
             while !Task.isCancelled {
                 try? await engine.tick()
                 rounds += 1
-                if rounds % 10 == 0, let self {
-                    if let info = try? await engine.info() {
+                if let self {
+                    // 每秒轮询通话/远控状态：事件丢了来电/
+                    // 邀请/结束也一定驱动 UI（断点修复）。
+                    if rounds % 2 == 0 {
+                        await self.pollSessionStates()
+                    }
+                    // 有文件在传时每 2 秒重读 transfer 状态：
+                    // 完成事件没赶上时 fileState 也能从
+                    // 「传输中」翻到已完成，不等下一个文件。
+                    if rounds % 4 == 0,
+                       self.fileMessages.contains(where: {
+                           ($0.fileState ?? 0) == 1
+                               || ($0.fileState ?? 0) == 2
+                       }) {
+                        await self.refresh()
+                    }
+                    if rounds % 10 == 0,
+                       let info = try? await engine.info() {
                         self.info = info
                     }
                 }

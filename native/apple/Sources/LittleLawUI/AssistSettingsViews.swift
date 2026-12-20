@@ -153,9 +153,12 @@ struct AssistView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(peer.displayName)
-                            Text(state.linkText(peerId: peer.deviceId))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                            RouteBadge(
+                                route: state.routeInfo(
+                                    peerId: peer.deviceId).route,
+                                label: state.routeInfo(
+                                    peerId: peer.deviceId).label,
+                                compact: true)
                         }
                         Spacer()
                         Button("申请协助") {
@@ -223,6 +226,12 @@ struct AssistView: View {
                 ) {
                     Task { await state.remoteEnd() }
                 }
+            }
+            if state.remoteSessionLive {
+                Button("打开远控界面") {
+                    state.remoteSessionPresented = true
+                }
+                .buttonStyle(.borderedProminent)
             }
             if isControlling {
                 RemoteFrameView()
@@ -382,6 +391,7 @@ public struct SettingsView: View {
     @State private var backupUrl: URL?
     @State private var backingUp = false
     @State private var showingRestorePicker = false
+    @State private var migratingVault = false
     @State private var restoreCandidate: URL?
 
     public init() {}
@@ -389,6 +399,7 @@ public struct SettingsView: View {
     public var body: some View {
         List {
             identitySection
+            fileStorageSection
             networkSection
             skinSection
             generalSection
@@ -458,11 +469,42 @@ public struct SettingsView: View {
                         .lineLimit(2)
                 }
             }
-            LabeledContent(
-                "文件保险库",
-                value: state.info?.vaultEnabled == true ? "已开启" : "未开启")
             LabeledContent("已配对设备", value: "\(state.peers.count) 台")
             Text("身份私钥只存在本机，换机靠加密备份迁移；安全码与配对对象有关，在设备详情内核对")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// 接收文件存放：默认明文原格式原名（访达/iOS 直接
+    /// 打开/分享）；保险库只有显式开启才加密新接收文件。
+    @ViewBuilder
+    private var fileStorageSection: some View {
+        Section("接收文件") {
+            LabeledContent(
+                "当前存放",
+                value: state.transportSettings.encryptReceivedFiles
+                    ? "保险库加密（.llenc）" : "明文原格式原名")
+            if draft != nil {
+                Toggle("文件保险库（加密接收文件）", isOn: encryptBinding)
+                Text("默认关闭：接收文件按原格式原名明文保存，在访达/iOS 里可直接打开/分享。只有显式开启后，新接收文件才加密存为 .llenc，访达/其他 App 打不开，需在文件详情里点「解密导出」得到明文。关闭保险库不会自动解密已有的 .llenc，旧文件逐个解密导出即可。保存后重启引擎生效。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button(applying ? "应用中…" : "保存并重启引擎") {
+                    applyDraft()
+                }
+                .disabled(applying || draft == state.transportSettings)
+            }
+            Button(migratingVault
+                ? "正在解密迁移…" : "已有加密文件一键解密为明文") {
+                migratingVault = true
+                Task {
+                    await state.migrateVaultFiles()
+                    migratingVault = false
+                }
+            }
+            .disabled(migratingVault || !state.engineReady)
+            Text("把以前保险库加密的 .llenc 全部解密为明文原格式原名并更新文件记录（密文原件保留不删）；之后在访达/iOS 里可直接打开/分享。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -639,6 +681,17 @@ public struct SettingsView: View {
             set: { newValue in
                 var current = draft ?? state.transportSettings
                 current.discoveryEnabled = newValue
+                draft = current
+            })
+    }
+
+    private var encryptBinding: Binding<Bool> {
+        Binding(
+            get: { draft?.encryptReceivedFiles
+                ?? state.transportSettings.encryptReceivedFiles },
+            set: { newValue in
+                var current = draft ?? state.transportSettings
+                current.encryptReceivedFiles = newValue
                 draft = current
             })
     }

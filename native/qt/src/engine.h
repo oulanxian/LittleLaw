@@ -21,6 +21,9 @@ public:
     int discoveryPort = 47521;
     QStringList discoveryTargets; // "host:port" 手动目标(同机测试)
     QString rendezvousUrl;        // ws(s):// 中转;空=不连中转
+    // 文件保险库:默认关,接收文件明文原名落盘可直接打开;
+    // 只有用户显式开启才加密为 .llenc。
+    bool encryptFilesAtRest = false;
   };
 
   // dataDir 下加载或创建 identity 三文件 + littlelaw.db,并以
@@ -53,6 +56,10 @@ public:
                            const QByteArray &plaintext, QString *error);
   QByteArray backupDecrypt(const QString &passphrase,
                            const QByteArray &packed, QString *error);
+  // 旧保险库文件(.llenc)一键解密导出为明文原名
+  // (llcore_vault_key_open + llcore_vault_decrypt_file)。
+  bool vaultDecryptFile(const QString &encPath, const QString &outPath,
+                        QString *error);
 
   // 通用 JSON 分发:{"method": method, ...fields} -> outcome 对象。
   // 失败返回空对象并填 error。探长重试约定(逐字节相同 request)在此封装。

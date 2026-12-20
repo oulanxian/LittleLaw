@@ -182,6 +182,25 @@ object LlCore {
             )
     }
 
+    /**
+     * 保险库文件解密导出(llcore_vault_key_open +
+     * llcore_vault_decrypt_file):旧 .llenc 文件一键解密为
+     * 明文原名。dataDir 为引擎数据目录(vault.key 所在)。
+     */
+    fun vaultDecryptFile(dataDir: String, encPath: String, outPath: String) {
+        load()
+        val ok = nativeVaultDecryptFile(
+            dataDir.toByteArray(Charsets.UTF_8),
+            encPath.toByteArray(Charsets.UTF_8),
+            outPath.toByteArray(Charsets.UTF_8),
+        )
+        if (!ok) {
+            throw LlCoreException(
+                nativeLastErrorCode(), "vaultDecryptFile", nativeLastError(),
+            )
+        }
+    }
+
     // ---- JNI 入口(实现:cpp/llcore_jni.cpp,proguard 保留规则见 app/proguard-rules.pro)
     private external fun nativeAbiVersion(): Int
     private external fun nativeLastError(): String
@@ -200,4 +219,7 @@ object LlCore {
     private external fun nativeBackupDecrypt(
         passphrase: ByteArray, packed: ByteArray,
     ): ByteArray?
+    private external fun nativeVaultDecryptFile(
+        dataDir: ByteArray, encPath: ByteArray, outPath: ByteArray,
+    ): Boolean
 }

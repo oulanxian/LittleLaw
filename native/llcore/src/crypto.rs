@@ -2,7 +2,7 @@
 //! 字节格式与 Dart 现版逐字节兼容(金标向量冻结),原语复用 llcrypto。
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -134,7 +134,8 @@ impl FileVault {
         header.push(2);
         header.extend_from_slice(nonce);
         header.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
-        let mut out = header.clone();
+        let mut out = Vec::with_capacity(header.len() + plaintext.len() + 64);
+        out.extend_from_slice(&header);
         for (index, chunk) in plaintext.chunks(VAULT_CHUNK_SIZE).enumerate() {
             let aad: &[u8] = if index == 0 { &header } else { &[] };
             let ct_tag = llcrypto::aes256_gcm_encrypt(
@@ -152,7 +153,11 @@ impl FileVault {
     pub fn decrypt_bytes(&self, packed: &[u8]) -> Result<Vec<u8>> {
         let (version, nonce, expected_total, header) = parse_vault_header(packed)?;
         let mut pos = header.len();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(
+            expected_total
+                .map(|n| n.min(packed.len() as u64) as usize)
+                .unwrap_or(0),
+        );
         let mut index: u32 = 0;
         while pos < packed.len() {
             if packed.len() - pos < 4 {
@@ -209,28 +214,41 @@ impl FileVault {
         }
         let tmp = tmp_sibling(out_path);
         let result = (|| -> Result<()> {
-            let mut src = fs::File::open(plain_path)?;
-            let mut dst = fs::File::create(&tmp)?;
+            let mut src = BufReader::with_capacity(256 * 1024, fs::File::open(plain_path)?);
+            let mut dst = BufWriter::with_capacity(256 * 1024, fs::File::create(&tmp)?);
             dst.write_all(&header)?;
-            let mut buf = vec![0u8; VAULT_CHUNK_SIZE];
-            let mut index: u32 = 0;
-            loop {
-                let n = read_full(&mut src, &mut buf)?;
-                if n == 0 {
-                    break;
+            // 1MiB 分块有界并行加密(背压见 run_chunk_pipeline)。
+            let jobs = std::iter::from_fn(move || {
+                let mut buf = vec![0u8; VAULT_CHUNK_SIZE];
+                match read_full(&mut src, &mut buf) {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some(Ok(buf))
+                    }
+                    Err(e) => Some(Err(e)),
                 }
-                let aad: &[u8] = if index == 0 { &header } else { &[] };
-                let ct_tag = llcrypto::aes256_gcm_encrypt(
-                    &self.key,
-                    &Self::chunk_iv(&nonce, index, false),
-                    aad,
-                    &buf[..n],
-                );
-                dst.write_all(&((ct_tag.len() - 16) as u32).to_le_bytes())?;
-                dst.write_all(&ct_tag)?;
-                index += 1;
-            }
-            dst.sync_all()?;
+            });
+            let header_ref = &header;
+            run_chunk_pipeline(
+                jobs,
+                &|index, chunk: Vec<u8>| {
+                    let aad: &[u8] = if index == 0 { header_ref } else { &[] };
+                    Ok(llcrypto::aes256_gcm_encrypt(
+                        &self.key,
+                        &Self::chunk_iv(&nonce, index, false),
+                        aad,
+                        &chunk,
+                    ))
+                },
+                |_index, ct_tag: Vec<u8>| {
+                    dst.write_all(&((ct_tag.len() - 16) as u32).to_le_bytes())?;
+                    dst.write_all(&ct_tag)?;
+                    Ok(())
+                },
+            )?;
+            dst.flush()?;
+            dst.get_ref().sync_all()?;
             Ok(())
         })();
         finish_tmp(result, &tmp, out_path)
@@ -239,7 +257,7 @@ impl FileVault {
     /// 文件→文件解密(兼容 v1/v2,流式)。失败不留半包明文:
     /// 先写临时文件,全部校验通过才 rename 到目标。
     pub fn decrypt_file(&self, enc_path: &Path, out_path: &Path) -> Result<()> {
-        let mut src = fs::File::open(enc_path)?;
+        let mut src = BufReader::with_capacity(256 * 1024, fs::File::open(enc_path)?);
         let mut head = [0u8; 24];
         let head_len = read_full(&mut src, &mut head)?;
         let (version, nonce, expected_total, header_len) = {
@@ -255,52 +273,177 @@ impl FileVault {
         }
         let tmp = tmp_sibling(out_path);
         let result = (|| -> Result<()> {
-            let mut dst = fs::File::create(&tmp)?;
-            let mut index: u32 = 0;
+            let mut dst = BufWriter::with_capacity(256 * 1024, fs::File::create(&tmp)?);
             let mut produced: u64 = 0;
-            loop {
+            // 1MiB 分块有界并行解密;明文先落 tmp,全部块
+            // 认证通过才 rename,失败不留半包明文。
+            let jobs = std::iter::from_fn(move || {
                 let mut len_bytes = [0u8; 4];
-                let n = read_full(&mut stream, &mut len_bytes)?;
-                if n == 0 {
-                    break;
+                match read_full(&mut stream, &mut len_bytes) {
+                    Ok(0) => None,
+                    Ok(n) if n < 4 => {
+                        Some(Err(Error::Format("truncated vault file")))
+                    }
+                    Ok(_) => {
+                        let len = u32::from_le_bytes(len_bytes) as usize;
+                        if len > VAULT_CHUNK_SIZE {
+                            return Some(Err(Error::Format(
+                                "chunk too large (corrupt?)",
+                            )));
+                        }
+                        let mut ct_tag = vec![0u8; len + 16];
+                        match read_full(&mut stream, &mut ct_tag) {
+                            Ok(n) if n < len + 16 => {
+                                Some(Err(Error::Format("truncated vault file")))
+                            }
+                            Ok(_) => Some(Ok(ct_tag)),
+                            Err(e) => Some(Err(e)),
+                        }
+                    }
+                    Err(e) => Some(Err(e)),
                 }
-                if n < 4 {
-                    return Err(Error::Format("truncated vault file"));
-                }
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                if len > VAULT_CHUNK_SIZE {
-                    return Err(Error::Format("chunk too large (corrupt?)"));
-                }
-                let mut ct_tag = vec![0u8; len + 16];
-                if read_full(&mut stream, &mut ct_tag)? < len + 16 {
-                    return Err(Error::Format("truncated vault file"));
-                }
-                let aad: &[u8] = if index == 0 && version == 2 {
-                    &header
-                } else {
-                    &[]
-                };
-                let plain = llcrypto::aes256_gcm_decrypt(
-                    &self.key,
-                    &Self::chunk_iv(&nonce, index, version == 1),
-                    aad,
-                    &ct_tag,
-                )
-                .ok_or(Error::Auth)?;
-                dst.write_all(&plain)?;
-                produced += plain.len() as u64;
-                index += 1;
-            }
+            });
+            let header_ref = &header;
+            run_chunk_pipeline(
+                jobs,
+                &|index, ct_tag: Vec<u8>| {
+                    let aad: &[u8] = if index == 0 && version == 2 {
+                        header_ref
+                    } else {
+                        &[]
+                    };
+                    llcrypto::aes256_gcm_decrypt(
+                        &self.key,
+                        &Self::chunk_iv(&nonce, index, version == 1),
+                        aad,
+                        &ct_tag,
+                    )
+                    .ok_or(Error::Auth)
+                },
+                |_index, plain: Vec<u8>| {
+                    dst.write_all(&plain)?;
+                    produced += plain.len() as u64;
+                    Ok(())
+                },
+            )?;
             if let Some(total) = expected_total {
                 if produced != total {
                     return Err(Error::Format("vault file truncated (length mismatch)"));
                 }
             }
-            dst.sync_all()?;
+            dst.flush()?;
+            dst.get_ref().sync_all()?;
             Ok(())
         })();
         finish_tmp(result, &tmp, out_path)
     }
+}
+
+/// 有界并行分块流水线:reader 线程顺序读块 → N 个 worker
+/// 并行加/解密(块 IV 按序号独立,天然可并行)→ 主线程按
+/// 序号有序写出。双向 sync_channel 容量 2N 形成背压,
+/// 在途内存 ≤ 约 4N 块(默认 N≤4,1MiB/块 ≈ 16MiB 上限),
+/// 与文件大小无关;任一环节出错即停线并传播首个错误。
+fn run_chunk_pipeline<J, R>(
+    jobs: impl Iterator<Item = Result<J>> + Send,
+    process: &(dyn Fn(u32, J) -> Result<R> + Sync),
+    mut consume: impl FnMut(u32, R) -> Result<()>,
+) -> Result<()>
+where
+    J: Send,
+    R: Send,
+{
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    if workers == 1 {
+        for (index, job) in jobs.enumerate() {
+            let index = index as u32;
+            consume(index, process(index, job?)?)?;
+        }
+        return Ok(());
+    }
+    let (job_tx, job_rx) =
+        std::sync::mpsc::sync_channel::<(u32, Result<J>)>(workers * 2);
+    let (result_tx, result_rx) =
+        std::sync::mpsc::sync_channel::<(u32, Result<R>)>(workers * 2);
+    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    std::thread::scope(|scope| {
+        // reader:顺序编号投递,队列满时阻塞(背压)。
+        let reader_result_tx = result_tx.clone();
+        scope.spawn(move || {
+            for (index, job) in jobs.enumerate() {
+                let index = index as u32;
+                match job {
+                    Ok(job) => {
+                        if job_tx.send((index, Ok(job))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = reader_result_tx.send((index, Err(e)));
+                        return;
+                    }
+                }
+            }
+        });
+        for _ in 0..workers {
+            let job_rx = job_rx.clone();
+            let result_tx = result_tx.clone();
+            scope.spawn(move || loop {
+                let next = {
+                    let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    rx.recv()
+                };
+                let Ok((index, job)) = next else {
+                    return;
+                };
+                let result = job.and_then(|job| process(index, job));
+                if result_tx.send((index, result)).is_err() {
+                    return;
+                }
+            });
+        }
+        drop(result_tx);
+        // 有序写出:乱序到达先入缓冲,齐序才 consume。
+        let mut pending: std::collections::BTreeMap<u32, Result<R>> =
+            std::collections::BTreeMap::new();
+        let mut next_index: u32 = 0;
+        let mut first_error: Option<Error> = None;
+        while let Ok((index, result)) = result_rx.recv() {
+            pending.insert(index, result);
+            while let Some(result) = pending.remove(&next_index) {
+                match result.and_then(|r| consume(next_index, r)) {
+                    Ok(()) => next_index += 1,
+                    Err(e) => {
+                        first_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            if first_error.is_some() {
+                break;
+            }
+        }
+        // 出错时关结果通道,worker/reader 随之退出不死锁。
+        drop(result_rx);
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
+}
+
+/// 读 v2 头声明的明文总长(只读 24B 头,不解密);
+/// v1 无总长/非 vault 文件返回 None。供解密缓存复用校验。
+pub fn vault_plaintext_len(path: &Path) -> Option<u64> {
+    use std::io::Read as _;
+    let mut head = [0u8; 24];
+    let mut file = fs::File::open(path).ok()?;
+    let n = file.read(&mut head).ok()?;
+    let (_, _, total, _) = parse_vault_header(&head[..n]).ok()?;
+    total
 }
 
 fn parse_vault_header(packed: &[u8]) -> Result<(u8, [u8; 12], Option<u64>, &[u8])> {

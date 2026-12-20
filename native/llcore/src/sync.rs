@@ -122,6 +122,13 @@ pub enum Event {
     UnpairNoticeReceived {
         peer_id: String,
     },
+    /// 直连信令(Envelope DirectSignal,载荷为 signal JSON
+    /// 字节,与中转 signal 同形状):门面拦截转 remote/call
+    /// 等状态机,不落库、不进离线邮箱。
+    DirectSignalReceived {
+        peer_id: String,
+        data: Vec<u8>,
+    },
 }
 
 /// 一次引擎调用的全部产出:待发信封 + 事件 +(发送类方法的)消息本体。
@@ -1177,6 +1184,12 @@ impl SyncEngine {
                         peer_id: peer_id.to_string(),
                     });
                 }
+            }
+            Some(Payload::DirectSignal(signal)) => {
+                out.events.push(Event::DirectSignalReceived {
+                    peer_id: peer_id.to_string(),
+                    data: signal.data.clone(),
+                });
             }
             Some(Payload::Heartbeat(hb)) => {
                 if !hb.reply {

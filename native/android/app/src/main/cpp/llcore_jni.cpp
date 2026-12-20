@@ -293,4 +293,30 @@ Java_dev_littlelaw_android_core_LlCore_nativeBackupDecrypt(
                         });
 }
 
+JNIEXPORT jboolean JNICALL
+Java_dev_littlelaw_android_core_LlCore_nativeVaultDecryptFile(
+    JNIEnv* env, jobject, jbyteArray data_dir, jbyteArray enc_path,
+    jbyteArray out_path) {
+    ByteArrayRef dir(env, data_dir);
+    ByteArrayRef enc(env, enc_path);
+    ByteArrayRef out(env, out_path);
+    uint8_t key[32];
+    int rc = llcore_vault_key_open(dir.ptr(), dir.size(), key);
+    if (rc != LLCORE_OK) {
+        SetError(rc, "llcore_vault_key_open");
+        return JNI_FALSE;
+    }
+    rc = llcore_vault_decrypt_file(key, enc.ptr(), enc.size(),
+                                   out.ptr(), out.size());
+    // 主密钥用完即清,不留内存副本。
+    std::memset(key, 0, sizeof(key));
+    if (rc != LLCORE_OK) {
+        SetError(rc, "llcore_vault_decrypt_file");
+        return JNI_FALSE;
+    }
+    g_last_code = 0;
+    g_last_error.clear();
+    return JNI_TRUE;
+}
+
 }  // extern "C"

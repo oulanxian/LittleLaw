@@ -36,6 +36,11 @@ data class TransportSettings(
      * 进后台释放,回前台重新获取并重扫发现。
      */
     val keepAliveInBackground: Boolean = false,
+    /**
+     * 文件保险库(接收文件落盘加密 .llenc)。默认关:接收文件
+     * 以明文原名存放可直接打开;只有用户显式开启才加密。
+     */
+    val encryptFilesAtRest: Boolean = false,
 ) {
     /** 去掉首尾空白后的中转 URL(持久化与传内核都用这个形态)。 */
     val normalizedRendezvousUrl: String get() = rendezvousUrl.trim()
@@ -73,6 +78,8 @@ data class TransportSettings(
             .put("scanIntervalMs", 15000)
             .put("heartbeatIntervalMs", 15000)
             .put("autoAcceptFiles", true)
+            // 显式写出,不靠内核缺省:默认明文原名落盘。
+            .put("encryptFilesAtRest", encryptFilesAtRest)
         val url = normalizedRendezvousUrl
         if (url.isNotEmpty()) {
             json.put("rendezvousUrl", url)
@@ -87,6 +94,7 @@ data class TransportSettings(
             .putString(KEY_RENDEZVOUS_URL, normalizedRendezvousUrl)
             .putBoolean(KEY_RENDEZVOUS_INITIALIZED, true)
             .putBoolean(KEY_KEEP_ALIVE, keepAliveInBackground)
+            .putBoolean(KEY_ENCRYPT_FILES, encryptFilesAtRest)
             .apply()
     }
 
@@ -102,6 +110,7 @@ data class TransportSettings(
         private const val KEY_DISCOVERY_ENABLED = "transport.discoveryEnabled"
         private const val KEY_RENDEZVOUS_URL = "transport.rendezvousUrl"
         private const val KEY_KEEP_ALIVE = "transport.keepAliveInBackground"
+        private const val KEY_ENCRYPT_FILES = "transport.encryptFilesAtRest"
         private const val KEY_RENDEZVOUS_INITIALIZED =
             "transport.rendezvousInitialized"
 
@@ -128,6 +137,7 @@ data class TransportSettings(
                     DEFAULT_RENDEZVOUS_URL
                 },
                 keepAliveInBackground = prefs.getBoolean(KEY_KEEP_ALIVE, false),
+                encryptFilesAtRest = prefs.getBoolean(KEY_ENCRYPT_FILES, false),
             )
         }
 

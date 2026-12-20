@@ -51,18 +51,38 @@ data class PeerInfo(
     val lastSeenMs: Long,
     /** sync.linkKind 真状态:direct/mailbox/offline。 */
     val linkKind: String = "offline",
+    /** 内核契约连接模式:lan/p2p/relay/offline(peer.route)。 */
+    val route: String = "",
+    /** 内核给的模式文案(peer.routeLabel),优先原样展示。 */
+    val routeLabel: String = "",
     /** pairing.pinFor 安全码原文 6 位,无则空。 */
     val safetyCode: String = "",
 ) {
     val displayName: String
         get() = deviceName.ifEmpty { deviceId.take(8) + "…" }
-    val online: Boolean get() = linkKind == "direct" || linkKind == "mailbox"
-    val linkText: String
-        get() = when (linkKind) {
-            "direct" -> "在线 · 直连"
-            "mailbox" -> "在线 · 中继"
-            else -> "离线"
+    /** 有效模式:route 缺失(旧内核)时由 linkKind 兜底推导。 */
+    val effectiveRoute: String
+        get() = route.ifEmpty {
+            when (linkKind) {
+                "direct" -> "lan"
+                "mailbox" -> "relay"
+                else -> "offline"
+            }
         }
+    val online: Boolean
+        get() = effectiveRoute != "offline" ||
+            linkKind == "direct" || linkKind == "mailbox"
+    /** 连接模式徽标文案:routeLabel 原样优先,否则按 route 映射。 */
+    val routeText: String
+        get() = routeLabel.ifEmpty {
+            when (effectiveRoute) {
+                "lan" -> "局域网直连"
+                "p2p" -> "P2P直连"
+                "relay" -> "中继"
+                else -> "离线排队"
+            }
+        }
+    val linkText: String get() = routeText
 }
 
 /** 局域网发现到的设备(discovery.current 的子集)。 */
@@ -155,6 +175,11 @@ data class RemoteStateInfo(
     val pendingSafetyCode: String = "",
     val queuedSignals: Int = 0,
     val transportRouted: Boolean = true,
+    /** 会话已授予权限(host/controllerSession.permissions)。 */
+    val permInput: Boolean = false,
+    val permClipboard: Boolean = false,
+    val permFile: Boolean = false,
+    val pendingDeadlineMs: Long = 0,
 )
 
 /** 待授权协助申请(remoteRequested 事件 / remote.state 回放)。 */
@@ -163,6 +188,14 @@ data class RemoteIncoming(
     val peerName: String,
     val safetyCode: String = "",
     val reason: String = "",
+    /** 对方申请的权限(requestedPermissions);状态回放时内核
+     *  pendingRequest 不带权限,requestedKnown=false,弹窗按
+     *  本机默认开关预选并明示。 */
+    val requestedInput: Boolean = false,
+    val requestedClipboard: Boolean = true,
+    val requestedFile: Boolean = true,
+    val requestedKnown: Boolean = false,
+    val deadlineMs: Long = 0,
 )
 
 /** 公网临时协助状态(remote.publicInfo 的 public 对象子集)。 */
@@ -181,12 +214,20 @@ data class PublicRemoteInfo(
  * 带内核报错原文,界面如实展示,不假装已拨通)。
  */
 data class CallStateInfo(
+    /** idle/outgoing/incoming/connecting/active(内核 call.state)。 */
     val state: String = "idle",
     val peerId: String = "",
     val video: Boolean = false,
     val startedAtMs: Long = 0,
     val unavailable: String? = null,
-)
+    val muted: Boolean = false,
+    val cameraOff: Boolean = false,
+    /** 上次结束/失败原因(lastReason:rejected/timeout/…)。 */
+    val lastReason: String = "",
+    val callId: String = "",
+) {
+    val inCall: Boolean get() = state != "idle"
+}
 
 /** 一帧远控画面(约定 remote.frameLatest -> {frame|null})。 */
 data class RemoteFrameInfo(
@@ -405,6 +446,8 @@ class EngineRepository(context: Context) {
                 .put("deviceName", Build.MODEL ?: "Android")
                 .put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
                 .put("grpcPort", TransportSettings.DEFAULT_GRPC_PORT)
+                // 保险库只在用户显式开启时加密;默认明文原名。
+                .put("useVault", settings.encryptFilesAtRest)
                 .put("transport", settings.toJson())
             engine = LlCore.createEngine(config)
             refreshInternal()
@@ -509,24 +552,76 @@ class EngineRepository(context: Context) {
                     relevant = true
                 }
                 "callRequested", "callAccepted", "callRejected",
-                "callEnded", "callStateChanged" -> {
-                    // 约定 call.* 事件(内核接入后推送);状态以
-                    // call.state 拉取为准,这里只触发刷新+提示。
+                "callEnded", "callStateChanged", "callMediaChanged",
+                "callGlare", "callIceRestarting", "callSignalDropped",
+                "callSignalUndelivered" -> {
+                    // 内核 call 事件:来电弹窗以事件触发、call.state
+                    // 回放兜底(见 refreshInternal);结束带 reason
+                    // 明示失败原因,不只报「已结束」。
                     val peerId = event.optString("peerId")
+                    val reason = event.optString("reason")
                     when (event.optString("type")) {
                         "callRequested" -> {
                             _callAlert.value = peerId
+                            if (!foreground) {
+                                notifyIfEnabled(
+                                    NotificationPrefs.KEY_REMOTE,
+                                    "来电",
+                                    "「${peerNameOf(peerId)}」请求与你通话," +
+                                        "打开 LittleLaw 接听",
+                                )
+                            }
                             showNotice("${peerNameOf(peerId)} 请求通话")
                         }
-                        "callAccepted" -> showNotice("对方已接听")
+                        "callAccepted" -> {
+                            _callAlert.value = null
+                            showNotice("对方已接听")
+                        }
                         "callRejected" -> {
                             _callAlert.value = null
                             showNotice("对方拒绝了通话")
                         }
                         "callEnded" -> {
                             _callAlert.value = null
-                            showNotice("通话已结束")
+                            showNotice(callEndText(reason))
                         }
+                        "callStateChanged" -> {
+                            when (event.optString("state")) {
+                                "incoming" -> _callAlert.value = peerId
+                                "idle", "ended" -> {
+                                    _callAlert.value = null
+                                    if (reason.isNotEmpty()) {
+                                        showNotice(callEndText(reason))
+                                    }
+                                }
+                                "active" -> _callAlert.value = null
+                            }
+                        }
+                        "callMediaChanged" -> {
+                            _callState.value = _callState.value.copy(
+                                muted = event.optBoolean(
+                                    "muted", _callState.value.muted,
+                                ),
+                                cameraOff = event.optBoolean(
+                                    "cameraOff", _callState.value.cameraOff,
+                                ),
+                            )
+                        }
+                        "callGlare" -> showNotice(
+                            "双方同时拨打,已保留本机呼叫",
+                        )
+                        "callIceRestarting" -> showNotice(
+                            "通话连接中断,正在重连…",
+                        )
+                        "callSignalDropped", "callSignalUndelivered" ->
+                            showNotice(
+                                "通话信令未送达" +
+                                    if (reason.isEmpty()) {
+                                        ":对方可能离线或中转未连接"
+                                    } else {
+                                        ":$reason"
+                                    },
+                            )
                     }
                     refreshCallState()
                     relevant = true
@@ -542,11 +637,22 @@ class EngineRepository(context: Context) {
                             "协助请求", "「$name」请求查看你的屏幕,打开 LittleLaw 授权",
                         )
                     }
+                    val requested = event.optJSONObject(
+                        "requestedPermissions",
+                    ) ?: event.optJSONObject("permissions")
                     _remoteAlert.value = RemoteIncoming(
                         peerId = peerId,
                         peerName = name,
                         safetyCode = event.optString("safetyCode"),
                         reason = event.optString("reason"),
+                        requestedInput =
+                            requested?.optBoolean("input") ?: permInput,
+                        requestedClipboard =
+                            requested?.optBoolean("clipboard") ?: permClipboard,
+                        requestedFile =
+                            requested?.optBoolean("file") ?: permFile,
+                        requestedKnown = requested != null,
+                        deadlineMs = event.optLong("deadlineMs"),
                     )
                     // 壳侧第二道门:仅已配对设备进待授权(内核已卡,
                     // 这里再卡一道,解绑后旧列表不放行)。
@@ -564,13 +670,33 @@ class EngineRepository(context: Context) {
                     relevant = true
                 }
                 "remoteAccepted" -> {
-                    appendRemoteLog("对方已接受协助,会话进行中(画面媒体未接)")
-                    showNotice("协助会话已建立")
+                    _remoteAlert.value = null
+                    remoteInputLogged = false
+                    appendRemoteLog("对方已接受协助,会话进行中")
+                    showNotice("协助会话已建立,可在远控界面查看对方屏幕")
+                    relevant = true
+                }
+                "publicRequested" -> {
+                    // 公网临时协助申请:协助页 hostState=incoming
+                    // 处确认;这里先弹窗式提示,不让申请无声过期。
+                    val name = event.optString("peerName")
+                        .ifEmpty { "临时协助申请人" }
+                    appendRemoteLog("收到 $name 的临时协助申请,等待你确认")
+                    showNotice("「$name」请求临时协助,请到协助页确认")
                     relevant = true
                 }
                 "remoteRejected" -> {
-                    appendRemoteLog("对方拒绝了协助请求")
-                    showNotice("对方拒绝了协助请求")
+                    _remoteAlert.value = null
+                    val reason = event.optString("message")
+                        .ifEmpty { event.optString("reason") }
+                    appendRemoteLog(
+                        "对方拒绝了协助请求" +
+                            if (reason.isEmpty()) "" else ":$reason",
+                    )
+                    showNotice(
+                        "对方拒绝了协助请求" +
+                            if (reason.isEmpty()) "" else ":$reason",
+                    )
                     relevant = true
                 }
                 "remoteEnded", "remoteRequestExpired", "remoteRequestRejected" -> {
@@ -587,14 +713,46 @@ class EngineRepository(context: Context) {
                     injectRemoteInput(event.optJSONObject("event"))
                 }
                 "progress" -> {
+                    // 进度只更新进度表即时上屏;终态(done/failed/
+                    // cancelled)必须触发全量 refresh 让 fileState
+                    // 落到已完成——此前终态不刷新,多文件最后一个
+                    // 收完仍停在旧百分比,要发下一个才被带刷新。
                     val fileId = event.optString("fileId")
                     if (fileId.isNotEmpty()) {
+                        val total = event.optLong("totalBytes")
+                        val done = event.optLong("doneBytes")
+                        val state = event.optString("state")
                         transferProgress[fileId] = listOf(
-                            event.optLong("doneBytes"),
-                            event.optLong("totalBytes"),
+                            if (state == "done" && total > 0) total
+                            else done.coerceIn(0, maxOf(total, done)),
+                            total,
                         )
                         publishProgress()
+                        if (state == "done" || state == "failed" ||
+                            state == "cancelled"
+                        ) {
+                            relevant = true
+                        }
                     }
+                }
+                "serveStarted", "serveFinished", "receiveFinished" -> {
+                    // 发送侧完成以 serveFinished 为准(无 fileState
+                    // 变更事件);此前落 else 被吞,最后一个文件
+                    // 对方已收完本机仍显示 0%/传输中。
+                    val fileId = event.optString("fileId")
+                    val total = event.optLong("totalBytes")
+                    if (fileId.isNotEmpty() && total > 0) {
+                        val done = if (
+                            event.optString("type") == "serveStarted"
+                        ) {
+                            transferProgress[fileId]?.getOrNull(0) ?: 0L
+                        } else {
+                            total
+                        }
+                        transferProgress[fileId] = listOf(done, total)
+                        publishProgress()
+                    }
+                    relevant = true
                 }
                 "deviceDiscovered" -> {
                     val deviceId = event.optJSONObject("device")
@@ -608,7 +766,7 @@ class EngineRepository(context: Context) {
                 "reactionsChanged", "messageStateChanged", "profileReceived",
                 "groupSynced", "groupAvatarReceived", "unpairNoticeReceived",
                 "fileMessageArrived", "fileCancelled", "fileStateChanged",
-                "receiveFinished", "receiveFailed", "deviceExpired",
+                "receiveFailed", "serveAborted", "deviceExpired",
                 "connected", "disconnected", "peerOnline", "peerOffline",
                 "peerStatusChanged", "clipboardReceived" -> relevant = true
                 else -> Unit
@@ -620,6 +778,20 @@ class EngineRepository(context: Context) {
     private fun publishProgress() {
         val ready = _state.value as? EngineState.Ready ?: return
         _state.value = ready.copy(transferProgress = transferProgress.toMap())
+    }
+
+    /** 通话结束原因文案(lastReason/reason 原值映射 + 原文兜底)。 */
+    private fun callEndText(reason: String): String = when (reason) {
+        "", "hangup", "ended", "normal" -> "通话已结束"
+        "rejected", "declined", "busy" -> "对方拒绝了通话"
+        "timeout", "noAnswer", "ringTimeout" ->
+            "对方未接听(响铃超时),通话已结束"
+        "cancelled", "canceled" -> "通话已取消"
+        "offline", "peerOffline", "undelivered" ->
+            "通话未接通:对方离线或信令未送达"
+        "iceFailed", "connectionFailed", "failed" ->
+            "通话连接失败(网络/ICE),已结束"
+        else -> "通话已结束:$reason"
     }
 
     private fun peerNameOf(deviceId: String): String =
@@ -673,12 +845,15 @@ class EngineRepository(context: Context) {
             }
             // 链路与安全码逐台拉(已配对设备量级小;失败按离线/无码)。
             val peers = rawPeers.map { peer ->
-                val kind = runCatching {
+                // route/routeLabel 契约在 peer 上;linkKind 结果
+                // 若也带 route 则以更新的为准。
+                val link = runCatching {
                     current.call(
                         "sync.linkKind",
                         JSONObject().put("peerId", peer.deviceId),
-                    ).optString("kind", "offline")
-                }.getOrDefault("offline")
+                    )
+                }.getOrNull()
+                val kind = link?.optString("kind", "offline") ?: "offline"
                 val pin = if (peer.certFingerprint.length == 64) {
                     runCatching {
                         current.call(
@@ -689,7 +864,14 @@ class EngineRepository(context: Context) {
                 } else {
                     ""
                 }
-                peer.copy(linkKind = kind, safetyCode = pin)
+                peer.copy(
+                    linkKind = kind,
+                    safetyCode = pin,
+                    route = link?.optString("route")
+                        ?.ifEmpty { null } ?: peer.route,
+                    routeLabel = link?.optString("routeLabel")
+                        ?.ifEmpty { null } ?: peer.routeLabel,
+                )
             }.sortedByDescending { it.online }
             val groups = fetch("store.allGroups", emptyList()) {
                 parseGroups(current.call("store.allGroups"))
@@ -720,11 +902,28 @@ class EngineRepository(context: Context) {
             val discovered = fetch("discovery.current", emptyList()) {
                 parseDiscovered(current.call("discovery.current"))
             }
-            val remote = fetch("remote.state", RemoteStateInfo()) {
+            // remote/call 状态回放失败不污染 loadError:
+            // 旧内核无此方法时界面已在通话/远控页如实报错。
+            val remote = runCatching {
                 parseRemoteState(current.call("remote.state"))
-            }
+            }.getOrDefault(_remoteState.value)
             val publicRemote = fetch("remote.publicInfo", PublicRemoteInfo()) {
                 parsePublicRemote(current.call("remote.publicInfo"))
+            }
+            // 通话状态回放:来电事件若在后台/弹窗前错过,靠
+            // call.state=incoming 把来电弹窗补上,不靠事件单点。
+            val call = runCatching {
+                parseCallState(current.call("call.state"))
+            }.getOrDefault(_callState.value)
+            _callState.value = call
+            if (call.state == "incoming" && call.peerId.isNotEmpty()) {
+                if (_callAlert.value != call.peerId) {
+                    _callAlert.value = call.peerId
+                }
+            } else if (_callAlert.value != null &&
+                call.state != "incoming"
+            ) {
+                _callAlert.value = null
             }
             _state.value = EngineState.Ready(
                 self = self,
@@ -777,17 +976,26 @@ class EngineRepository(context: Context) {
                 peerId = remote.peerId,
                 peerName = remote.pendingPeerName.ifEmpty { peerNameOf(remote.peerId) },
                 safetyCode = remote.pendingSafetyCode,
+                requestedInput = permInput,
+                requestedClipboard = permClipboard,
+                requestedFile = permFile,
+                requestedKnown = false,
+                deadlineMs = remote.pendingDeadlineMs,
             )
         }
     }
 
     // ---- 动作(发送/配对/附件/协助);结果经 notice 回报 ----
 
-    private fun permissionsJson(): JSONObject = JSONObject()
+    private fun permissionsJson(
+        input: Boolean = permInput,
+        clipboard: Boolean = permClipboard,
+        file: Boolean = permFile,
+    ): JSONObject = JSONObject()
         .put("view", true)
-        .put("input", permInput)
-        .put("clipboard", permClipboard)
-        .put("file", permFile)
+        .put("input", input)
+        .put("clipboard", clipboard)
+        .put("file", file)
 
     private fun engineOrNotice(): LlCore.Engine? {
         val current = engine
@@ -939,6 +1147,119 @@ class EngineRepository(context: Context) {
                     )
                     else -> onResult(false, failures.firstOrNull() ?: "发送文件失败")
                 }
+            }
+        }
+    }
+
+    /**
+     * 转发消息到其他会话/设备:文本走 sendText,文件走
+     * transfer.sendFile(本地明文或 .llenc 均可,内核供源前
+     * 解密);文件未下载到本机时明确报错,不假装转发。
+     */
+    fun forwardMessage(
+        message: ChatMessage,
+        target: ConversationItem,
+        onResult: (Boolean, String) -> Unit,
+    ) {
+        if (!message.isFileLike) {
+            if (message.text.isEmpty()) {
+                onResult(false, "空消息无法转发")
+                return
+            }
+            sendText(target, message.text, onResult)
+            return
+        }
+        val current = engineOrNotice()
+            ?: return onResult(false, "内核未连接,无法转发")
+        val local = message.filePath.takeIf { it.isNotEmpty() }
+            ?.let { File(it) }?.takeIf { it.isFile }
+        if (local == null) {
+            onResult(false, "文件尚未下载到本机,先接收完成再转发")
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                val fields = JSONObject()
+                    .put("path", local.absolutePath)
+                if (target.isGroup) {
+                    val groupId = target.groupId
+                    check(!groupId.isNullOrEmpty()) { "群会话缺少 groupId" }
+                    fields.put("groupId", groupId)
+                } else {
+                    val peerId = target.peerId
+                    check(!peerId.isNullOrEmpty()) { "会话缺少对端 deviceId" }
+                    fields.put("peerId", peerId)
+                }
+                if (message.text.isNotEmpty()) {
+                    fields.put("caption", message.text)
+                }
+                current.call("transfer.sendFile", fields)
+            }
+            refreshInternal()
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = {
+                        onResult(true, "已转发到「${target.name}」")
+                    },
+                    onFailure = {
+                        onResult(false, "转发失败:${it.message}")
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * 一键解密导出:旧保险库文件(.llenc)解密为明文原名导出
+     * 到 exports/;明文文件直接复制导出。回调 (导出路径, error)。
+     */
+    fun decryptExport(
+        message: ChatMessage,
+        onResult: (String?, String?) -> Unit,
+    ) {
+        val local = message.filePath.takeIf { it.isNotEmpty() }
+            ?.let { File(it) }?.takeIf { it.isFile }
+        if (local == null) {
+            onResult(null, "文件尚未下载到本机,无法导出")
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                val exportDir = File(
+                    appContext.filesDir, "littlelaw/exports",
+                ).apply { mkdirs() }
+                val originalName = message.fileName.ifEmpty {
+                    local.name.removeSuffix(".llenc")
+                }
+                var out = File(exportDir, originalName)
+                var n = 1
+                while (out.exists()) {
+                    val base = originalName.substringBeforeLast('.', originalName)
+                    val ext = originalName.substringAfterLast('.', "")
+                    out = File(
+                        exportDir,
+                        if (ext.isEmpty()) "$base ($n)" else "$base ($n).$ext",
+                    )
+                    n++
+                }
+                if (local.name.endsWith(".llenc")) {
+                    LlCore.vaultDecryptFile(
+                        dataDirFile().absolutePath,
+                        local.absolutePath,
+                        out.absolutePath,
+                    )
+                } else {
+                    local.copyTo(out)
+                }
+                out.absolutePath
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it, null) },
+                    onFailure = {
+                        onResult(null, "解密导出失败:${it.message}")
+                    },
+                )
             }
         }
     }
@@ -1115,9 +1436,23 @@ class EngineRepository(context: Context) {
         }
     }
 
-    /** 授权/拒绝协助申请(弹窗与协助页共用)。 */
-    fun remoteRespond(peerId: String, accept: Boolean) {
+    /**
+     * 授权/拒绝协助申请(弹窗勾选权限后调用;未传则用本机默认
+     * 开关)。接受时把勾选结果同步回默认开关与壳侧门控。
+     */
+    fun remoteRespond(
+        peerId: String,
+        accept: Boolean,
+        input: Boolean = permInput,
+        clipboard: Boolean = permClipboard,
+        file: Boolean = permFile,
+    ) {
         val current = engineOrNotice() ?: return
+        if (accept) {
+            permInput = input
+            permClipboard = clipboard
+            permFile = file
+        }
         scope.launch {
             runCatching {
                 current.call(
@@ -1125,7 +1460,10 @@ class EngineRepository(context: Context) {
                     JSONObject()
                         .put("peerId", peerId)
                         .put("accept", accept)
-                        .put("permissions", permissionsJson()),
+                        .put(
+                            "permissions",
+                            permissionsJson(input, clipboard, file),
+                        ),
                 )
             }.fold(
                 onSuccess = {
@@ -1174,6 +1512,59 @@ class EngineRepository(context: Context) {
             _remoteAlert.value = null
             refreshInternal()
             showNotice("协助会话已结束")
+        }
+    }
+
+    /**
+     * 主控端键鼠/触控事件(remote.sendInput)。kind 形状见
+     * llcore.h:pointerDown/Up/Move、wheel、keyDown/Up、
+     * textInput、clipboard;坐标 0..1 归一化。失败只提示一次
+     * (移动事件高频,避免 Snackbar 刷屏),日志留原因。
+     */
+    fun remoteSendInput(peerId: String, event: JSONObject) {
+        val current = engine ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "remote.sendInput",
+                    JSONObject().put("peerId", peerId).put("event", event),
+                )
+            }.onFailure {
+                if (!remoteInputLogged) {
+                    remoteInputLogged = true
+                    appendRemoteLog("操作事件未发出:${it.message}")
+                    showNotice("操作未发出:${it.message}")
+                }
+            }
+        }
+    }
+
+    /** 远控画质/帧率(remote.mediaConfigure;失败如实提示)。 */
+    fun remoteMediaConfigure(maxFps: Int, width: Int, height: Int) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "remote.mediaConfigure",
+                    JSONObject()
+                        .put("codec", "vp8")
+                        .put("allowRawFallback", true)
+                        .put("maxFps", maxFps)
+                        .put("width", width)
+                        .put("height", height),
+                )
+            }.fold(
+                onSuccess = {
+                    appendRemoteLog(
+                        "画质已设为 ${width}x$height · ${maxFps}fps",
+                    )
+                    showNotice("画质/帧率已更新:${width}x$height · ${maxFps}fps")
+                },
+                onFailure = {
+                    appendRemoteLog("画质设置失败:${it.message}")
+                    showNotice("画质设置未生效:${it.message}")
+                },
+            )
         }
     }
 
@@ -1720,13 +2111,15 @@ class EngineRepository(context: Context) {
         scope.launch {
             runCatching { current.call("call.state") }.fold(
                 onSuccess = { outcome ->
-                    val call = outcome.optJSONObject("call")
-                    _callState.value = CallStateInfo(
-                        state = call?.optString("state", "idle") ?: "idle",
-                        peerId = call?.optString("peerId") ?: "",
-                        video = call?.optBoolean("video") ?: false,
-                        startedAtMs = call?.optLong("startedAtMs") ?: 0,
-                    )
+                    val call = parseCallState(outcome)
+                    _callState.value = call
+                    if (call.state == "incoming" &&
+                        call.peerId.isNotEmpty()
+                    ) {
+                        _callAlert.value = call.peerId
+                    } else if (call.state != "incoming") {
+                        _callAlert.value = null
+                    }
                 },
                 onFailure = {
                     _callState.value = CallStateInfo(unavailable = it.message)
@@ -1745,15 +2138,36 @@ class EngineRepository(context: Context) {
                         .put("video", video),
                 )
             }.fold(
-                onSuccess = {
-                    _callState.value = CallStateInfo(
-                        state = "requesting", peerId = peer.deviceId,
-                        video = video,
+                onSuccess = { outcome ->
+                    val routed = outcome.optBoolean("transportRouted", true)
+                    _callState.value = parseCallState(outcome).let {
+                        if (it.state == "idle") {
+                            it.copy(
+                                state = "outgoing",
+                                peerId = peer.deviceId,
+                                video = video,
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                    showNotice(
+                        if (routed) {
+                            "正在呼叫 ${peer.displayName}(${peer.routeText})…"
+                        } else {
+                            "呼叫信令已排队:中转未连接,对方可能收不到," +
+                                "请确认连接模式/中转状态"
+                        },
                     )
-                    showNotice("正在呼叫 ${peer.displayName}…")
+                    refreshCallState()
                 },
                 onFailure = {
-                    _callState.value = CallStateInfo(unavailable = it.message)
+                    _callState.value = CallStateInfo(
+                        peerId = peer.deviceId,
+                        video = video,
+                        unavailable = it.message,
+                        lastReason = it.message ?: "",
+                    )
                     showNotice("通话未发出:${it.message}")
                 },
             )
@@ -1771,9 +2185,16 @@ class EngineRepository(context: Context) {
             }.fold(
                 onSuccess = {
                     _callAlert.value = null
+                    if (!accept) showNotice("已拒绝通话")
                     refreshCallState()
+                    refreshInternal()
                 },
-                onFailure = { showNotice("通话回应未发出:${it.message}") },
+                onFailure = {
+                    // 回应失败保留弹窗,可重试,不假装已接听/拒绝。
+                    showNotice(
+                        "${if (accept) "接听" else "拒绝"}未发出:${it.message}",
+                    )
+                },
             )
         }
     }
@@ -1786,9 +2207,54 @@ class EngineRepository(context: Context) {
                     "call.end",
                     JSONObject().put("peerId", peerId),
                 )
-            }
+            }.fold(
+                onSuccess = { showNotice("通话已结束") },
+                onFailure = {
+                    showNotice("挂断信令未发出:${it.message}(本地状态以内核为准)")
+                },
+            )
             _callAlert.value = null
-            _callState.value = CallStateInfo()
+            refreshCallState()
+            refreshInternal()
+        }
+    }
+
+    /** 静音开关(call.setMuted;失败原因提示且状态以回读为准)。 */
+    fun callSetMuted(muted: Boolean) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "call.setMuted",
+                    JSONObject().put("muted", muted),
+                )
+            }.fold(
+                onSuccess = {
+                    _callState.value = _callState.value.copy(muted = muted)
+                    refreshCallState()
+                },
+                onFailure = { showNotice("静音切换未生效:${it.message}") },
+            )
+        }
+    }
+
+    /** 摄像头开关(call.setCameraOff)。 */
+    fun callSetCameraOff(cameraOff: Boolean) {
+        val current = engineOrNotice() ?: return
+        scope.launch {
+            runCatching {
+                current.call(
+                    "call.setCameraOff",
+                    JSONObject().put("cameraOff", cameraOff),
+                )
+            }.fold(
+                onSuccess = {
+                    _callState.value =
+                        _callState.value.copy(cameraOff = cameraOff)
+                    refreshCallState()
+                },
+                onFailure = { showNotice("摄像头切换未生效:${it.message}") },
+            )
         }
     }
 
@@ -2140,6 +2606,8 @@ class EngineRepository(context: Context) {
                 lastPort = p.optInt("lastPort"),
                 pairedAtMs = p.optLong("pairedAtMs"),
                 lastSeenMs = p.optLong("lastSeenMs"),
+                route = p.optString("route"),
+                routeLabel = p.optString("routeLabel"),
             )
         }
     }
@@ -2313,6 +2781,9 @@ class EngineRepository(context: Context) {
     private fun parseRemoteState(outcome: JSONObject): RemoteStateInfo {
         val remote = outcome.optJSONObject("remote") ?: return RemoteStateInfo()
         val pending = remote.optJSONObject("pendingRequest")
+        val session = remote.optJSONObject("hostSession")
+            ?: remote.optJSONObject("controllerSession")
+        val perms = session?.optJSONObject("permissions")
         return RemoteStateInfo(
             state = remote.optString("state", "idle"),
             role = remote.optString("role"),
@@ -2322,6 +2793,27 @@ class EngineRepository(context: Context) {
             pendingSafetyCode = pending?.optString("safetyCode") ?: "",
             queuedSignals = remote.optInt("queuedSignals"),
             transportRouted = remote.optBoolean("transportRouted", true),
+            permInput = perms?.optBoolean("input") ?: false,
+            permClipboard = perms?.optBoolean("clipboard") ?: false,
+            permFile = perms?.optBoolean("file") ?: false,
+            pendingDeadlineMs = pending?.optLong("deadlineMs") ?: 0,
+        )
+    }
+
+    private fun parseCallState(outcome: JSONObject): CallStateInfo {
+        val call = outcome.optJSONObject("call") ?: return CallStateInfo(
+            state = outcome.optString("state", "idle"),
+        )
+        return CallStateInfo(
+            state = call.optString("state", "idle"),
+            peerId = call.optString("peerId"),
+            video = call.optBoolean("video"),
+            startedAtMs = call.optLong("startedAtMs")
+                .takeIf { it > 0 } ?: call.optLong("activeSinceMs"),
+            muted = call.optBoolean("muted"),
+            cameraOff = call.optBoolean("cameraOff"),
+            lastReason = call.optString("lastReason"),
+            callId = call.optString("callId"),
         )
     }
 

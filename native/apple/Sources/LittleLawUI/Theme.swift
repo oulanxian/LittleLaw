@@ -67,6 +67,62 @@ extension View {
             background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
         }
     }
+
+    /// 液态玻璃胶囊（聊天输入栏）：iOS 26 / macOS 26 系统
+    /// glassEffect 胶囊，低版本 ultraThinMaterial 胶囊 + 描边。
+    @ViewBuilder
+    func liquidGlassCapsule() -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            glassEffect(.regular, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(
+                        Color.primary.opacity(0.08), lineWidth: 1)
+                }
+        } else {
+            background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(
+                        Color.primary.opacity(0.12), lineWidth: 1)
+                }
+                .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+        }
+    }
+}
+
+/// 连接模式徽标：色点 + 中文名，让用户一眼知道当前走
+/// 局域网直连 / P2P / 中继 / 离线排队（route 契约，
+/// 见 Peer.route）。颜色只表状态，不染皮肤。
+struct RouteBadge: View {
+    let route: String
+    let label: String
+    var compact: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: compact ? 6 : 7, height: compact ? 6 : 7)
+            Text(label)
+                .font(compact ? .caption2 : .caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, compact ? 0 : 7)
+        .padding(.vertical, compact ? 0 : 3)
+        .background(
+            compact ? Color.clear : Color.secondary.opacity(0.10),
+            in: Capsule())
+        .accessibilityLabel("连接模式：\(label)")
+    }
+
+    private var dotColor: Color {
+        switch route {
+        case "lan", "direct": return .green
+        case "p2p": return .blue
+        case "relay", "mailbox": return .orange
+        default: return Color.secondary.opacity(0.6)
+        }
+    }
 }
 
 /// 空状态：简洁文字 + 可选动作，不放大图标（定版减法）。

@@ -81,6 +81,11 @@ public final class LittleLawEngine: @unchecked Sendable {
             "dataDir": .string(dataDirectory.path),
             "platform": .string(platform),
             "grpcPort": .number(Double(TransportSettings.defaultGrpcPort)),
+            // 门面 transfer 的保险库与 transport 落盘加密同开关：
+            // 默认 false 明文原格式原名，只有用户显式开启才加密。
+            // 显式写出，避免 transport 关闭时内核缺省又把
+            // 手动接收文件存成访达打不开的 .llenc。
+            "useVault": .bool(transport.encryptReceivedFiles),
             "transport": .object(transport.configObject()),
         ]
         if let deviceName, !deviceName.isEmpty {

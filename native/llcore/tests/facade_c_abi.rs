@@ -129,8 +129,8 @@ fn facade_engine_smoke() {
     assert_eq!(s(&info_a, "fingerprint").len(), 64);
     assert_eq!(
         info_a.get("vaultEnabled"),
-        Some(&Value::Bool(true)),
-        "dataDir 缺省开 vault"
+        Some(&Value::Bool(false)),
+        "默认明文落盘,vault 仅显式开启"
     );
 
     // 未知模块/方法报错。

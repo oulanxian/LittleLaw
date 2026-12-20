@@ -9,8 +9,9 @@ import Foundation
 /// rendezvousRootCertsPem（wss 时注入系统信任锚，见
 /// SystemRootCerts；该 API 仅 macOS，iOS 靠内核内嵌根集）。
 ///
-/// 壳只暴露用户真正要改的三项（enabled、discoveryEnabled、
-/// rendezvousUrl），其余取头文件缺省值并在 config 里显式写出，
+/// 壳只暴露用户真正要改的四项（enabled、discoveryEnabled、
+/// rendezvousUrl、encryptReceivedFiles），其余取头文件缺省值
+/// 并在 config 里显式写出，
 /// 避免内核缺省变更时壳行为悄悄漂移。注意头文件约束：
 /// transport.enabled=true 须给 dataDir、身份走 dataDir 三文件，
 /// 不接受显式 identity——本壳本来就走 dataDir，天然满足。
@@ -32,6 +33,11 @@ public struct TransportSettings: Equatable, Sendable {
     /// 用户在设置里主动清空后尊重已存空值，不再填回
     /// （见 load 的初始化标记）。
     public var rendezvousUrl: String
+    /// 文件保险库：是否把新接收文件加密落盘（.llenc）。
+    /// 默认关 = 明文原格式原名保存，访达/iOS 可直接打开/分享；
+    /// 只有用户在设置里显式开启才加密。关掉不自动解密旧
+    /// .llenc，旧文件在文件详情里逐个「解密导出」。
+    public var encryptReceivedFiles: Bool
 
     /// 官方默认中转（圣克拉拉节点，带 9443 端口）。
     public static let defaultRendezvousUrl = "wss://littlelaw.joywiki.cc:9443/ws"
@@ -44,11 +50,13 @@ public struct TransportSettings: Equatable, Sendable {
     public init(
         enabled: Bool = true,
         discoveryEnabled: Bool = true,
-        rendezvousUrl: String = TransportSettings.defaultRendezvousUrl
+        rendezvousUrl: String = TransportSettings.defaultRendezvousUrl,
+        encryptReceivedFiles: Bool = false
     ) {
         self.enabled = enabled
         self.discoveryEnabled = discoveryEnabled
         self.rendezvousUrl = rendezvousUrl
+        self.encryptReceivedFiles = encryptReceivedFiles
     }
 
     /// 去掉首尾空白后的中转 URL（持久化与传内核都用这个形态）。
@@ -86,6 +94,9 @@ public struct TransportSettings: Equatable, Sendable {
             "scanIntervalMs": .number(15000),
             "heartbeatIntervalMs": .number(15000),
             "autoAcceptFiles": .bool(true),
+            // 显式写出：默认 false 明文原格式原名落盘，
+            // 不靠内核缺省（缺省一变接收文件又变打不开的密文）。
+            "encryptFilesAtRest": .bool(encryptReceivedFiles),
         ]
         let url = normalizedRendezvousUrl
         if !url.isEmpty {
@@ -107,6 +118,7 @@ public struct TransportSettings: Equatable, Sendable {
         static let enabled = "transport.enabled"
         static let discoveryEnabled = "transport.discoveryEnabled"
         static let rendezvousUrl = "transport.rendezvousUrl"
+        static let encryptReceivedFiles = "transport.encryptReceivedFiles"
         /// 是否已初始化过中转配置（save 时置位）。区分
         /// 「从未配置、应预填默认中转」与「用户主动清空、
         /// 尊重空值」，避免把清空又填回。
@@ -128,13 +140,17 @@ public struct TransportSettings: Equatable, Sendable {
             discoveryEnabled: defaults.object(forKey: Keys.discoveryEnabled) as? Bool ?? true,
             rendezvousUrl: (initialized || storedUrl != nil)
                 ? (storedUrl ?? "")
-                : defaultRendezvousUrl)
+                : defaultRendezvousUrl,
+            // 未写过 = 从未显式开启保险库 = 明文保存。
+            encryptReceivedFiles: defaults.object(
+                forKey: Keys.encryptReceivedFiles) as? Bool ?? false)
     }
 
     public func save(to defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: Keys.enabled)
         defaults.set(discoveryEnabled, forKey: Keys.discoveryEnabled)
         defaults.set(normalizedRendezvousUrl, forKey: Keys.rendezvousUrl)
+        defaults.set(encryptReceivedFiles, forKey: Keys.encryptReceivedFiles)
         defaults.set(true, forKey: Keys.rendezvousInitialized)
     }
 }

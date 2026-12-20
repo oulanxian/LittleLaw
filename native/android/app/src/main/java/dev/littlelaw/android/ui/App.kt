@@ -20,12 +20,21 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -82,6 +91,27 @@ fun LittleLawApp(repository: EngineRepository) {
         var showScanPair by remember { mutableStateOf(false) }
         var scanPairMyCode by remember { mutableStateOf(false) }
         val callAlert by repository.callAlert.collectAsState()
+        val callState by repository.callState.collectAsState()
+        var showCallScreen by remember { mutableStateOf(false) }
+        var showRemoteScreen by remember { mutableStateOf(false) }
+        // 通话进入呼叫/连接/进行中自动打开独立通话界面;
+        // 来电未接时先弹窗,接听后状态变化再自动进。
+        LaunchedEffect(callState.state, callState.peerId) {
+            if (callState.state == "outgoing" ||
+                callState.state == "connecting" ||
+                callState.state == "active"
+            ) {
+                showCallScreen = true
+            }
+        }
+        // 远控会话建立自动打开独立远控界面(主控看画面操作,
+        // 被控看共享状态/断开),不再埋在协助页里。
+        val remoteState = (state as? EngineState.Ready)?.remote
+        LaunchedEffect(remoteState?.state, remoteState?.peerId) {
+            if (remoteState?.state == "active") {
+                showRemoteScreen = true
+            }
+        }
         val snackbar = remember { SnackbarHostState() }
         val scope = rememberCoroutineScope()
         val showNotice: (String) -> Unit = { text ->
@@ -212,6 +242,8 @@ fun LittleLawApp(repository: EngineRepository) {
                             repository = repository,
                             targetPeer = assistTarget,
                             onBack = { destination = Destination.WORKBENCH },
+                            onOpenRemote = { showRemoteScreen = true },
+                            onNotice = showNotice,
                         )
                         Destination.SETTINGS -> SettingsScreen(
                             state = state,
@@ -256,64 +288,208 @@ fun LittleLawApp(repository: EngineRepository) {
             )
         }
 
-        // 协助授权弹窗:remote.respond 接受/拒绝。
+        // 被控邀请弹窗:权限勾选(不超过对方申请范围)后
+        // remote.respond;不可点外部误关,只能接受/拒绝,
+        // 避免邀请无声消失对方一直等。
         remoteAlert?.let { incoming ->
+            var grantInput by remember(incoming.peerId) {
+                mutableStateOf(incoming.requestedInput)
+            }
+            var grantClipboard by remember(incoming.peerId) {
+                mutableStateOf(incoming.requestedClipboard)
+            }
+            var grantFile by remember(incoming.peerId) {
+                mutableStateOf(incoming.requestedFile)
+            }
+            val inviter = ready?.peers
+                ?.firstOrNull { it.deviceId == incoming.peerId }
             AlertDialog(
-                onDismissRequest = { repository.dismissRemoteAlert() },
-                title = { Text("协助请求") },
+                onDismissRequest = { /* 必须接受或拒绝 */ },
+                title = { Text("远程协助邀请") },
                 text = {
-                    Text(
-                        buildString {
-                            append(
-                                "「${incoming.peerName}」请求" +
-                                    if (repository.permInput) {
-                                        "查看并操作你的屏幕。"
-                                    } else {
-                                        "查看你的屏幕。"
-                                    },
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "「${incoming.peerName}」请求查看你的屏幕" +
+                                if (incoming.requestedInput) {
+                                    "并进行操作。"
+                                } else {
+                                    "。"
+                                },
+                        )
+                        RouteBadge(inviter)
+                        if (incoming.safetyCode.isNotEmpty()) {
+                            Text(
+                                "安全码 ${incoming.safetyCode}," +
+                                    "请与对方核对一致后再允许。",
                             )
-                            if (incoming.safetyCode.isNotEmpty()) {
-                                append("\n安全码 ${incoming.safetyCode},请与对方核对。")
-                            }
-                            if (incoming.reason.isNotEmpty()) {
-                                append("\n对方说明:${incoming.reason}")
-                            }
-                            append("\n允许后你可随时在协助页断开。")
-                        },
-                    )
+                        }
+                        if (incoming.reason.isNotEmpty()) {
+                            Text("对方说明:${incoming.reason}")
+                        }
+                        if (!incoming.requestedKnown) {
+                            Text(
+                                "对方申请权限明细未随邀请到达," +
+                                    "以下按本机默认预选,请确认后再允许。",
+                            )
+                        }
+                        Text("允许的权限(可收紧):")
+                        PermCheckRow(
+                            "查看屏幕", checked = true, enabled = false,
+                        ) {}
+                        PermCheckRow(
+                            "操作(鼠标/键盘/触控)",
+                            checked = grantInput,
+                            enabled = !incoming.requestedKnown ||
+                                incoming.requestedInput,
+                        ) { grantInput = it }
+                        PermCheckRow(
+                            "同步剪贴板",
+                            checked = grantClipboard,
+                            enabled = !incoming.requestedKnown ||
+                                incoming.requestedClipboard,
+                        ) { grantClipboard = it }
+                        PermCheckRow(
+                            "传输文件",
+                            checked = grantFile,
+                            enabled = !incoming.requestedKnown ||
+                                incoming.requestedFile,
+                        ) { grantFile = it }
+                        Text("允许后你可随时在被控界面一键断开。")
+                    }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        repository.remoteRespond(incoming.peerId, accept = true)
+                    Button(onClick = {
+                        repository.remoteRespond(
+                            incoming.peerId, accept = true,
+                            input = grantInput,
+                            clipboard = grantClipboard,
+                            file = grantFile,
+                        )
                     }) { Text("允许") }
                 },
                 dismissButton = {
-                    TextButton(onClick = {
-                        repository.remoteRespond(incoming.peerId, accept = false)
+                    OutlinedButton(onClick = {
+                        repository.remoteRespond(
+                            incoming.peerId, accept = false,
+                        )
                     }) { Text("拒绝") }
                 },
             )
         }
 
-        // 来电弹窗(callRequested 事件;接听/拒绝走 call.respond)。
+        // 来电弹窗:语音/视频 + 连接模式,接听/拒绝;
+        // 不可点外部误关(此前误关后对方一直响铃无提示)。
         callAlert?.let { peerId ->
-            val callerName = ready?.peerName(peerId) ?: peerId.take(8) + "…"
+            val caller = ready?.peers
+                ?.firstOrNull { it.deviceId == peerId }
+            val callerName = caller?.displayName
+                ?: ready?.peerName(peerId) ?: peerId.take(8) + "…"
             AlertDialog(
-                onDismissRequest = { repository.dismissCallAlert() },
-                title = { Text("来电") },
-                text = { Text("「$callerName」请求与你通话") },
+                onDismissRequest = { /* 必须接听或拒绝 */ },
+                title = {
+                    Text(
+                        if (callState.video) "视频来电" else "语音来电",
+                    )
+                },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("「$callerName」请求与你通话")
+                        RouteBadge(caller)
+                    }
+                },
                 confirmButton = {
-                    TextButton(onClick = {
+                    Button(onClick = {
                         repository.callRespond(peerId, accept = true)
                     }) { Text("接听") }
                 },
                 dismissButton = {
-                    TextButton(onClick = {
+                    OutlinedButton(onClick = {
                         repository.callRespond(peerId, accept = false)
                     }) { Text("拒绝") }
                 },
             )
         }
+
+        // 独立通话界面(呼叫/连接/进行中自动打开)。
+        if (showCallScreen && callState.state != "idle" &&
+            callState.state != "incoming"
+        ) {
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { showCallScreen = false },
+                properties =
+                    androidx.compose.ui.window.DialogProperties(
+                        usePlatformDefaultWidth = false,
+                    ),
+            ) {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        androidx.compose.material3.MaterialTheme
+                            .colorScheme.background,
+                    ),
+                ) {
+                    CallScreen(
+                        peer = ready?.peers?.firstOrNull {
+                            it.deviceId == callState.peerId
+                        },
+                        ready = ready,
+                        repository = repository,
+                        onClose = { showCallScreen = false },
+                    )
+                }
+            }
+        }
+
+        // 独立远控界面(会话 active 自动打开,协助页也可进入)。
+        if (showRemoteScreen) {
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { showRemoteScreen = false },
+                properties =
+                    androidx.compose.ui.window.DialogProperties(
+                        usePlatformDefaultWidth = false,
+                    ),
+            ) {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        androidx.compose.material3.MaterialTheme
+                            .colorScheme.background,
+                    ),
+                ) {
+                    RemoteScreen(
+                        ready = ready,
+                        repository = repository,
+                        onClose = { showRemoteScreen = false },
+                        onNotice = showNotice,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermCheckRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = if (enabled) onCheckedChange else null,
+            enabled = enabled,
+        )
+        Text(
+            label + if (!enabled && !checked) "(对方未申请)" else "",
+            modifier = Modifier.padding(start = 4.dp),
+        )
     }
 }
 

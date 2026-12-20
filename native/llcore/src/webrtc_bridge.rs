@@ -322,7 +322,7 @@ impl Outcome {
         self.outgoing.is_empty() && self.actions.is_empty() && self.events.is_empty()
     }
 
-    fn extend(&mut self, other: Outcome) {
+    pub(crate) fn extend(&mut self, other: Outcome) {
         self.outgoing.extend(other.outgoing);
         self.actions.extend(other.actions);
         self.events.extend(other.events);
@@ -530,8 +530,14 @@ struct CallSession {
     phase: CallState,
     generation: u64,
     /// 被叫待接听的 offer SDP;主叫记录自己发出的 offer SDP。
+    /// 空串 = 占位响铃信令(壳无 PC 时门面先发空 SDP 让对方
+    /// 响铃),之后真实 SDP 可替换重发一次。
     local_offer_sdp: Option<String>,
     remote_offer_sdp: Option<String>,
+    /// 我方已发 answer SDP(空串为占位接听信令,同上可替换)。
+    local_answer_sdp: Option<String>,
+    /// 对方 answer SDP(空串为占位,真实 SDP 到达时补 SRD)。
+    remote_answer_sdp: Option<String>,
     remote_desc_set: bool,
     ice_connected: bool,
     /// answer 已处理(防重复 SRD;ICE 重启 answer 除外)。
@@ -741,6 +747,8 @@ impl WebRtcBridge {
             generation,
             local_offer_sdp: None,
             remote_offer_sdp: None,
+            local_answer_sdp: None,
+            remote_answer_sdp: None,
             remote_desc_set: false,
             ice_connected: false,
             answered: false,
@@ -797,7 +805,11 @@ impl WebRtcBridge {
         if !is_restart && call.phase != CallState::Outgoing {
             return Ok(Outcome::default());
         }
-        if call.local_offer_sdp.is_some() && !is_restart {
+        // 已发真实 SDP 不重发;占位空 SDP 可被真实 SDP 替换
+        // 重发一次(对方响铃期更新 remote offer)。
+        let replacing_placeholder = matches!(&call.local_offer_sdp, Some(s) if s.is_empty())
+            && !sdp.is_empty();
+        if call.local_offer_sdp.is_some() && !is_restart && !replacing_placeholder {
             return Ok(Outcome::default());
         }
         call.local_offer_sdp = Some(sdp.to_string());
@@ -805,7 +817,7 @@ impl WebRtcBridge {
             call.restart_offer_pending = false;
             call.awaiting_restart_answer = true;
             call.restart_deadline_ms = Some(now_ms + ICE_RESTART_TIMEOUT_MS);
-        } else {
+        } else if !replacing_placeholder {
             call.ring_deadline_ms = Some(now_ms + CALL_RING_TIMEOUT_MS);
         }
         let (peer_id, call_id, video) = (call.peer_id.clone(), call.call_id.clone(), call.video);
@@ -837,37 +849,38 @@ impl WebRtcBridge {
         call.phase = CallState::Connecting;
         call.ring_deadline_ms = None;
         call.connect_deadline_ms = Some(now_ms + CALL_CONNECT_TIMEOUT_MS);
-        call.remote_desc_set = true;
         let (peer_id, generation, video) = (call.peer_id.clone(), call.generation, call.video);
         let sdp = call.remote_offer_sdp.clone().unwrap_or_default();
-        let early = std::mem::take(&mut call.early_candidates);
-        let mut actions = vec![
-            Action::CreatePeerConnection {
-                peer_id: peer_id.clone(),
-                purpose: Purpose::Call,
-                generation,
-            },
-            Action::SetRemoteDescription {
+        // 占位空 SDP:只建 PC,不发 SRD/CreateAnswer(真实
+        // offer 到达时补,见 on_call_offer);早到候选继续缓冲。
+        call.remote_desc_set = !sdp.is_empty();
+        let mut actions = vec![Action::CreatePeerConnection {
+            peer_id: peer_id.clone(),
+            purpose: Purpose::Call,
+            generation,
+        }];
+        if !sdp.is_empty() {
+            actions.push(Action::SetRemoteDescription {
                 peer_id: peer_id.clone(),
                 purpose: Purpose::Call,
                 generation,
                 kind: SdpKind::Offer,
                 sdp,
-            },
-        ];
-        for candidate in early {
-            actions.push(Action::AddIceCandidate {
+            });
+            for candidate in std::mem::take(&mut call.early_candidates) {
+                actions.push(Action::AddIceCandidate {
+                    peer_id: peer_id.clone(),
+                    purpose: Purpose::Call,
+                    generation,
+                    candidate,
+                });
+            }
+            actions.push(Action::CreateAnswer {
                 peer_id: peer_id.clone(),
                 purpose: Purpose::Call,
                 generation,
-                candidate,
             });
         }
-        actions.push(Action::CreateAnswer {
-            peer_id: peer_id.clone(),
-            purpose: Purpose::Call,
-            generation,
-        });
         Outcome {
             outgoing: Vec::new(),
             actions,
@@ -892,6 +905,16 @@ impl WebRtcBridge {
         if call.phase != CallState::Connecting && !call.restart_answer_pending {
             return Ok(Outcome::default());
         }
+        // 已发真实 answer SDP 不重发;占位空 SDP 可替换重发。
+        let replacing_placeholder = matches!(&call.local_answer_sdp, Some(s) if s.is_empty())
+            && !sdp.is_empty();
+        if call.local_answer_sdp.is_some()
+            && !call.restart_answer_pending
+            && !replacing_placeholder
+        {
+            return Ok(Outcome::default());
+        }
+        call.local_answer_sdp = Some(sdp.to_string());
         call.restart_answer_pending = false;
         let (peer_id, call_id) = (call.peer_id.clone(), call.call_id.clone());
         Ok(Outcome {
@@ -1020,6 +1043,8 @@ impl WebRtcBridge {
             generation,
             local_offer_sdp: None,
             remote_offer_sdp: Some(offer.sdp.clone()),
+            local_answer_sdp: None,
+            remote_answer_sdp: None,
             remote_desc_set: false,
             ice_connected: false,
             answered: false,
@@ -1049,6 +1074,54 @@ impl WebRtcBridge {
     fn on_call_offer(&mut self, peer_id: &str, offer: &CallOffer, now_ms: i64) -> Result<Outcome> {
         if let Some(call) = self.call.as_mut() {
             if peer_id == call.peer_id && offer.call_id == call.call_id {
+                // 响铃期 SDP 更新:占位空 SDP 先响铃、真实 SDP
+                // 后到(或主叫重协商),更新待接听 offer,不
+                // 重复响铃事件;接听时 SRD 用最新 SDP。
+                if call.role == Role::Answerer
+                    && call.phase == CallState::Incoming
+                    && call.remote_offer_sdp.as_deref() != Some(offer.sdp.as_str())
+                {
+                    call.remote_offer_sdp = Some(offer.sdp.clone());
+                    call.video = offer.video;
+                    return Ok(Outcome::default());
+                }
+                // 已接听但此前只有占位空 SDP:真实 offer 到达
+                // 补 SRD+早到候选+CreateAnswer(非 ICE 重启,
+                // 不计重启次数)。
+                if call.role == Role::Answerer
+                    && call.phase == CallState::Connecting
+                    && matches!(&call.remote_offer_sdp, Some(s) if s.is_empty())
+                    && !offer.sdp.is_empty()
+                {
+                    call.remote_offer_sdp = Some(offer.sdp.clone());
+                    call.remote_desc_set = true;
+                    let generation = call.generation;
+                    let mut actions = vec![Action::SetRemoteDescription {
+                        peer_id: peer_id.to_string(),
+                        purpose: Purpose::Call,
+                        generation,
+                        kind: SdpKind::Offer,
+                        sdp: offer.sdp.clone(),
+                    }];
+                    for candidate in std::mem::take(&mut call.early_candidates) {
+                        actions.push(Action::AddIceCandidate {
+                            peer_id: peer_id.to_string(),
+                            purpose: Purpose::Call,
+                            generation,
+                            candidate,
+                        });
+                    }
+                    actions.push(Action::CreateAnswer {
+                        peer_id: peer_id.to_string(),
+                        purpose: Purpose::Call,
+                        generation,
+                    });
+                    return Ok(Outcome {
+                        outgoing: Vec::new(),
+                        actions,
+                        events: Vec::new(),
+                    });
+                }
                 // 同通话的 offer:被叫侧且 SDP 已变且处于
                 // connecting/active = 对方 ICE 重启 offer;
                 // 其余为重复投递,静默忽略(Dart 同口径)。
@@ -1162,33 +1235,71 @@ impl WebRtcBridge {
                 events: Vec::new(),
             });
         }
+        // 占位接听(空 SDP)后真实 answer SDP 到达:补 SRD
+        // 动作,不重复状态事件。
+        if call.phase == CallState::Connecting
+            && call.answered
+            && answer.accepted
+            && matches!(&call.remote_answer_sdp, Some(s) if s.is_empty())
+            && !answer.sdp.is_empty()
+        {
+            call.remote_answer_sdp = Some(answer.sdp.clone());
+            call.remote_desc_set = true;
+            let generation = call.generation;
+            let early = std::mem::take(&mut call.early_candidates);
+            let mut actions = vec![Action::SetRemoteDescription {
+                peer_id: peer_id.to_string(),
+                purpose: Purpose::Call,
+                generation,
+                kind: SdpKind::Answer,
+                sdp: answer.sdp.clone(),
+            }];
+            for candidate in early {
+                actions.push(Action::AddIceCandidate {
+                    peer_id: peer_id.to_string(),
+                    purpose: Purpose::Call,
+                    generation,
+                    candidate,
+                });
+            }
+            return Ok(Outcome {
+                outgoing: Vec::new(),
+                actions,
+                events: Vec::new(),
+            });
+        }
         if call.phase != CallState::Outgoing || call.answered {
             return Ok(Outcome::default());
         }
         call.answered = true;
+        call.remote_answer_sdp = Some(answer.sdp.clone());
         call.ring_deadline_ms = None;
         if !answer.accepted {
             return Ok(self.teardown_call("reject"));
         }
         call.phase = CallState::Connecting;
         call.connect_deadline_ms = Some(now_ms + CALL_CONNECT_TIMEOUT_MS);
-        call.remote_desc_set = true;
+        // 占位空 SDP 不发 SRD(PC 会拒空描述),真实 SDP
+        // 到达时在上方分支补 SRD+早到候选。
+        call.remote_desc_set = !answer.sdp.is_empty();
         let (generation, video) = (call.generation, call.video);
-        let early = std::mem::take(&mut call.early_candidates);
-        let mut actions = vec![Action::SetRemoteDescription {
-            peer_id: peer_id.to_string(),
-            purpose: Purpose::Call,
-            generation,
-            kind: SdpKind::Answer,
-            sdp: answer.sdp.clone(),
-        }];
-        for candidate in early {
-            actions.push(Action::AddIceCandidate {
+        let mut actions = Vec::new();
+        if !answer.sdp.is_empty() {
+            actions.push(Action::SetRemoteDescription {
                 peer_id: peer_id.to_string(),
                 purpose: Purpose::Call,
                 generation,
-                candidate,
+                kind: SdpKind::Answer,
+                sdp: answer.sdp.clone(),
             });
+            for candidate in std::mem::take(&mut call.early_candidates) {
+                actions.push(Action::AddIceCandidate {
+                    peer_id: peer_id.to_string(),
+                    purpose: Purpose::Call,
+                    generation,
+                    candidate,
+                });
+            }
         }
         Ok(Outcome {
             outgoing: Vec::new(),

@@ -133,6 +133,10 @@ int main(int argc, char *argv[]) {
   }
   if (parser.isSet(rvOpt))
     transport.rendezvousUrl = parser.value(rvOpt);
+  // 文件保险库默认关(明文原名),设置页显式开启才加密。
+  transport.encryptFilesAtRest =
+      QSettings().value(QStringLiteral("vault/encryptFilesAtRest"), false)
+          .toBool();
   const bool ok = engine.open(dataDir, parser.value(nameOpt),
                               QSysInfo::prettyProductName(), &engineError,
                               transport);

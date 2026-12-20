@@ -38,6 +38,11 @@ public struct Peer: Codable, Equatable, Identifiable, Sendable {
     public var lastPort: Int?
     public var pairedAtMs: Int64?
     public var lastSeenMs: Int64?
+    /// 当前连接模式（内核契约）：lan（局域网直连）/ p2p /
+    /// relay（中继）/ offline（离线排队）；旧内核缺失为 nil，
+    /// 壳回退 sync.linkKind 口径。routeLabel 为内核给的中文名。
+    public var route: String?
+    public var routeLabel: String?
 
     public var id: String { deviceId }
     public var isMine: Bool { isSelfDevice ?? false }
@@ -100,6 +105,26 @@ public struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
     public var id: String { msgId }
     public var isSystem: Bool { kind == 5 }
     public var isFileLike: Bool { (kind ?? 0) >= 1 && (kind ?? 0) <= 4 }
+
+    /// 本机存放是否为保险库密文（.llenc 后缀）。默认明文
+    /// 保存时为 false，可直接打开/分享；只有用户显式开启
+    /// 文件保险库后新接收文件才为 true，须解密导出才可打开。
+    public var isEncryptedAtRest: Bool {
+        filePath?.hasSuffix(".llenc") == true
+    }
+
+    /// 展示/导出用的原文件名：优先 fileName，缺失时取
+    /// 本机路径基名并剥掉 .llenc，不把密文后缀带给用户。
+    public var displayFileName: String {
+        if let fileName, !fileName.isEmpty {
+            return fileName.hasSuffix(".llenc")
+                ? String(fileName.dropLast(".llenc".count)) : fileName
+        }
+        guard let filePath, !filePath.isEmpty else { return "文件" }
+        let base = (filePath as NSString).lastPathComponent
+        return base.hasSuffix(".llenc")
+            ? String(base.dropLast(".llenc".count)) : base
+    }
 }
 
 /// store.fileStorageStats 结果 {count, bytes}。
@@ -216,6 +241,11 @@ public struct RemoteStateInfo: Equatable, Sendable {
     public var pendingDeadlineMs: Int64?
     public var queuedSignals: Int
     public var transportRouted: Bool
+    /// 本会话实际授予/获得的权限（内核 permissions 子对象，
+    /// 缺失为 nil，界面退回本机开关口径，不假装知道对方授予）。
+    public var grantedInput: Bool? = nil
+    public var grantedClipboard: Bool? = nil
+    public var grantedFile: Bool? = nil
 
     public static let idle = RemoteStateInfo(
         state: "idle", role: nil, peerId: nil, capability: nil,
@@ -248,6 +278,10 @@ public struct RemoteStateInfo: Equatable, Sendable {
         pendingDeadlineMs = pending["deadlineMs"]?.intValue.map { Int64($0) }
         queuedSignals = raw["queuedSignals"]?.intValue ?? 0
         transportRouted = raw["transportRouted"]?.boolValue ?? true
+        let granted = raw["permissions"] ?? raw["grantedPermissions"] ?? .null
+        grantedInput = granted["input"]?.boolValue
+        grantedClipboard = granted["clipboard"]?.boolValue
+        grantedFile = granted["file"]?.boolValue
     }
 }
 
@@ -614,6 +648,62 @@ extension LittleLawEngine {
         _ = try await call(
             method: "transfer.receiveFile",
             params: ["peerId": .string(peerId), "msgId": .string(msgId)])
+    }
+
+    /// 解密导出保险库文件（transfer.vaultDecryptExport
+    /// {path,outPath} -> {ok,path,bytes}）：把 .llenc 解密为
+    /// 明文原格式原名写到 outPath，返回实际落盘路径。
+    /// 明文文件不走此入口，直接打开/分享原文件。
+    public func decryptExport(
+        path: String, destPath: String
+    ) async throws -> String {
+        let outcome = try await call(
+            method: "transfer.vaultDecryptExport",
+            params: [
+                "path": .string(path),
+                "outPath": .string(destPath),
+            ])
+        if let exported = outcome["path"]?.stringValue, !exported.isEmpty {
+            return exported
+        }
+        if FileManager.default.fileExists(atPath: destPath) {
+            return destPath
+        }
+        throw LlcoreError.malformedResult(
+            "transfer.vaultDecryptExport 未返回导出路径")
+    }
+
+    /// 一键迁移旧保险库文件（transfer.vaultMigrate
+    /// {deleteEncrypted} -> {ok,migratedCount,failedCount,…}）：
+    /// 全部 .llenc 解密为明文原名并更新消息 filePath。
+    /// 壳传 deleteEncrypted=false 保留密文原件，不擅自删。
+    public func vaultMigrate() async throws -> (migrated: Int, failed: Int) {
+        let outcome = try await call(
+            method: "transfer.vaultMigrate",
+            params: ["deleteEncrypted": .bool(false)])
+        return (
+            migrated: outcome["migratedCount"]?.intValue ?? 0,
+            failed: outcome["failedCount"]?.intValue ?? 0)
+    }
+
+    /// 转发消息到其他会话（sync.forwardMessage
+    /// {msgId,peerId?|groupId?} -> {ok,message,…}）：文本保
+    /// entities，文件以明文副本重发（.llenc 内核先解密），
+    /// 新 msgId/fileId。文件本体不在本机时内核报错。
+    @discardableResult
+    public func forwardMessage(
+        msgId: String, peerId: String?, groupId: String?
+    ) async throws -> JSONValue {
+        var params: [String: JSONValue] = ["msgId": .string(msgId)]
+        if let groupId, !groupId.isEmpty {
+            params["groupId"] = .string(groupId)
+        } else if let peerId, !peerId.isEmpty {
+            params["peerId"] = .string(peerId)
+        } else {
+            throw LlcoreError.invalidArgument
+        }
+        return try await call(
+            method: "sync.forwardMessage", params: params)
     }
 
     /// 取消接收（transfer.cancelReceive{fileId}）。
@@ -1023,16 +1113,21 @@ public struct CallStateInfo: Equatable, Sendable {
     public var peerId: String?
     public var video: Bool
     public var startedAtMs: Int64?
+    /// 结束/失败原因（内核 reason/message，idle 时可能带；
+    /// 拨打失败/被拒/超时靠它给用户明确提示，不猜）。
+    public var reason: String?
 
     public static let idle = CallStateInfo(
         state: "idle", peerId: nil, video: false, startedAtMs: nil)
 
     public init(state: String, peerId: String?,
-                video: Bool, startedAtMs: Int64?) {
+                video: Bool, startedAtMs: Int64?,
+                reason: String? = nil) {
         self.state = state
         self.peerId = peerId
         self.video = video
         self.startedAtMs = startedAtMs
+        self.reason = reason
     }
 
     public init(raw: JSONValue) {
@@ -1040,6 +1135,8 @@ public struct CallStateInfo: Equatable, Sendable {
         peerId = raw["peerId"]?.stringValue
         video = raw["video"]?.boolValue ?? false
         startedAtMs = raw["startedAtMs"]?.intValue.map { Int64($0) }
+        reason = raw["reason"]?.stringValue
+            ?? raw["message"]?.stringValue
     }
 }
 
@@ -1124,5 +1221,20 @@ extension LittleLawEngine {
         _ = try await call(
             method: "remote.frameStop",
             params: ["peerId": .string(peerId)])
+    }
+
+    /// 远控画面画质/帧率（remote.mediaConfigure{width,height,
+    /// maxFps}，内核媒体管线据此编码/限帧）。旧内核无此方法
+    /// 时抛错，调用方如实提示，不假装已生效。
+    public func remoteMediaConfigure(
+        width: Int, height: Int, maxFps: Int
+    ) async throws {
+        _ = try await call(
+            method: "remote.mediaConfigure",
+            params: [
+                "width": .number(Double(width)),
+                "height": .number(Double(height)),
+                "maxFps": .number(Double(maxFps)),
+            ])
     }
 }

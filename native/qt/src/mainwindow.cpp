@@ -59,14 +59,19 @@ QPushButton *primaryBtn(const QString &text) {
   return b;
 }
 
+// 连接模式徽标:lan 局域网直连/p2p P2P 直连/relay 中继/
 QWidget *linkChip(const Device &d) {
-  if (!d.online)
-    return chip(QStringLiteral("离线"), pal::kMuted, QColor("#edf1ef"));
-  if (d.link == QStringLiteral("直连"))
-    return chip(QStringLiteral("在线 · 直连"), QColor("#1e7a4c"),
-                QColor("#e2f2e7"));
-  return chip(QStringLiteral("在线 · 中继"), QColor("#8a6a2b"),
-              QColor("#f5eedd"));
+  const QString text = d.routeText();
+  if (d.route == QStringLiteral("lan") ||
+      (d.route.isEmpty() && d.link == QStringLiteral("直连")))
+    return chip(text, QColor("#1e7a4c"), QColor("#e2f2e7"));
+  if (d.route == QStringLiteral("p2p"))
+    return chip(text, QColor("#1d5fa8"), QColor("#e1edf9"));
+  if (d.route == QStringLiteral("relay") ||
+      (d.route.isEmpty() && d.link == QStringLiteral("中继")))
+    return chip(text, QColor("#8a6a2b"), QColor("#f5eedd"));
+  return chip(text.isEmpty() ? QStringLiteral("离线") : text, pal::kMuted,
+              QColor("#edf1ef"));
 }
 
 // 中列列表行:头像/图标 + 标题 + 副题 + 右侧小字
@@ -426,98 +431,138 @@ void MainWindow::pollEvents() {
       notifyDesktop(QStringLiteral("LittleLaw 配对请求"),
                     QStringLiteral("有人请求与你配对,请核对安全码"),
                     QStringLiteral("pair"));
-    // 通话事件(约定 call.*;内核未提供时无此事件)。
+    // 通话事件:来电非模态弹窗(此前 QMessageBox::question
+    // 模态阻塞 poll 循环,后续事件/进度全被堵住);结束带
+    // reason 明示失败原因。状态回放见 syncCallRemoteState。
     if (type.startsWith(QStringLiteral("call"))) {
       const QString peerId = e.value("peerId").toString();
+      const QString reason = e.value("reason").toString();
       if (type == QStringLiteral("callRequested")) {
-        const bool video = e.value("video").toBool();
-        const auto choice = QMessageBox::question(
-            this, QStringLiteral("来电"),
-            QStringLiteral("%1 发起%2通话,接听吗?")
-                .arg(peerName(peerId),
-                     video ? QStringLiteral("视频") : QStringLiteral("语音")),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        QString cerr;
-        engine_->call(QStringLiteral("call.respond"),
-                      QJsonObject{{"peerId", peerId},
-                                  {"accept", choice == QMessageBox::Yes}},
-                      &cerr);
-        if (!cerr.isEmpty())
-          note = QStringLiteral("接听回应未发出:%1").arg(cerr);
-        else if (choice == QMessageBox::Yes)
-          showCallDialog(peerId, peerName(peerId));
-      } else {
-        note = type == QStringLiteral("callAccepted")
-                   ? QStringLiteral("对方已接听")
-               : type == QStringLiteral("callRejected")
+        showIncomingCall(peerId, e.value("video").toBool());
+        notifyDesktop(QStringLiteral("LittleLaw 来电"),
+                      QStringLiteral("%1 请求与你通话").arg(peerName(peerId)),
+                      QStringLiteral("remote"));
+      } else if (type == QStringLiteral("callStateChanged") &&
+                 e.value("state").toString() == QStringLiteral("incoming")) {
+        showIncomingCall(peerId, e.value("video").toBool());
+      } else if (type == QStringLiteral("callAccepted")) {
+        note = QStringLiteral("对方已接听");
+        showCallDialog(peerId, peerName(peerId));
+      } else if (type == QStringLiteral("callRejected")) {
+        note = QStringLiteral("对方拒绝了通话");
+      } else if (type == QStringLiteral("callEnded")) {
+        note = reason == QStringLiteral("timeout") ||
+                       reason == QStringLiteral("noAnswer")
+                   ? QStringLiteral("对方未接听(响铃超时),通话已结束")
+               : reason == QStringLiteral("rejected") ||
+                       reason == QStringLiteral("busy")
                    ? QStringLiteral("对方拒绝了通话")
-               : type == QStringLiteral("callEnded")
+               : reason.isEmpty() || reason == QStringLiteral("hangup")
                    ? QStringLiteral("通话已结束")
-                   : QStringLiteral("通话状态变化:%1").arg(type);
+                   : QStringLiteral("通话已结束:%1").arg(reason);
+      } else if (type == QStringLiteral("callSignalUndelivered") ||
+                 type == QStringLiteral("callSignalDropped")) {
+        note = QStringLiteral("通话信令未送达:对方可能离线或中转未连接");
+      } else if (type == QStringLiteral("callIceRestarting")) {
+        note = QStringLiteral("通话连接中断,正在重连…");
+      } else if (type == QStringLiteral("callGlare")) {
+        note = QStringLiteral("双方同时拨打,已保留本机呼叫");
       }
       relevant = true;
     }
-    if (type == QStringLiteral("unpairCompleted"))
-      note = e.value("ok").toBool() ? QStringLiteral("已解除配对")
-                                    : QStringLiteral("解除配对失败:%1")
-                                          .arg(e.value("message").toString());
-    // 中转连接状态变化:设置页状态行随刷新更新。
-    if (e.value("module").toString() == QStringLiteral("rendezvous") &&
-        (type == QStringLiteral("connected") ||
-         type == QStringLiteral("disconnected")))
-      note = type == QStringLiteral("connected")
-                 ? QStringLiteral("中转已连接")
-                 : QStringLiteral("中转已断开,内核会自动重连");
-    // 远控信令事件(remote.* facade 落地后由内核推送;当前
-    // llcore.h 方法表尚无 remote 模块,此路暂无事件来源)。
+    // 远控信令事件:邀请非模态弹窗带权限勾选;接受后自动
+    // 打开独立远控窗口。
     if (e.value("module").toString() == QStringLiteral("remote") ||
-        type.startsWith(QStringLiteral("remote"))) {
+        type.startsWith(QStringLiteral("remote")) ||
+        type == QStringLiteral("publicRequested")) {
       const QString peerId = e.value("peerId").toString();
       if (type == QStringLiteral("remoteRequested") ||
           type == QStringLiteral("requested")) {
         remoteState_ = RemoteState::Incoming;
         remotePeerId_ = peerId;
-        remotePeerName_ = peerName(peerId);
+        remotePeerName_ = e.value("peerName").toString();
+        if (remotePeerName_.isEmpty())
+          remotePeerName_ = peerName(peerId);
         remoteLog(QStringLiteral("收到 %1 的协助请求,等待你授权")
                       .arg(remotePeerName_));
-        // 授权弹窗:接受/拒绝走 remote.respond。
-        const auto choice = QMessageBox::question(
-            this, QStringLiteral("协助请求"),
-            QStringLiteral("%1 请求%2你的屏幕。\n"
-                           "允许后对方可%3,你可随时在协助页断开。")
-                .arg(remotePeerName_,
-                     permInput_ ? QStringLiteral("查看并操作")
-                                : QStringLiteral("查看"),
-                     permInput_ ? QStringLiteral("操作鼠标键盘")
-                                : QStringLiteral("仅查看,不能操作")),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        remoteRespond(choice == QMessageBox::Yes);
+        notifyDesktop(QStringLiteral("LittleLaw 协助请求"),
+                      QStringLiteral("%1 请求查看你的屏幕")
+                          .arg(remotePeerName_),
+                      QStringLiteral("remote"));
+        showRemoteInvite(e);
+      } else if (type == QStringLiteral("publicRequested")) {
+        remoteLog(QStringLiteral("收到临时协助申请,等待你确认"));
+        note = QStringLiteral("有临时协助申请,请到协助页确认");
       } else if (type == QStringLiteral("remoteAccepted") ||
                  type == QStringLiteral("accepted")) {
         remoteState_ = RemoteState::Active;
-        remoteLog(QStringLiteral("对方已接受协助,会话进行中(画面媒体未接)"));
+        if (!peerId.isEmpty()) {
+          remotePeerId_ = peerId;
+          remotePeerName_ = peerName(peerId);
+        }
+        remoteLog(QStringLiteral("对方已接受协助,会话进行中"));
         note = QStringLiteral("协助会话已建立");
+        showRemoteWindow();
       } else if (type == QStringLiteral("remoteRejected") ||
                  type == QStringLiteral("rejected")) {
         remoteState_ = RemoteState::Idle;
-        remoteLog(QStringLiteral("对方拒绝了协助请求"));
+        const QString reason = e.value("message").toString().isEmpty()
+                                   ? e.value("reason").toString()
+                                   : e.value("message").toString();
+        remoteLog(QStringLiteral("对方拒绝了协助请求%1")
+                      .arg(reason.isEmpty()
+                               ? QString()
+                               : QStringLiteral(":%1").arg(reason)));
         note = QStringLiteral("对方拒绝了协助请求");
       } else if (type == QStringLiteral("remoteEnded") ||
-                 type == QStringLiteral("ended")) {
+                 type == QStringLiteral("ended") ||
+                 type == QStringLiteral("remoteRequestExpired") ||
+                 type == QStringLiteral("remoteRequestRejected")) {
         remoteState_ = RemoteState::Idle;
         remoteLog(QStringLiteral("协助会话已结束:%1")
                       .arg(e.value("message").toString()));
         note = QStringLiteral("协助会话已结束");
-      } else {
+      } else if (type != QStringLiteral("remoteInput") &&
+                 type != QStringLiteral("remoteMediaFrame")) {
         remoteLog(QStringLiteral("远控事件 %1").arg(type));
       }
       relevant = true;
+    }
+    // 传输进度:存表供文件页/聊天气泡显示;终态置 100% 并
+    // 触发刷新。此前 progress/serveFinished 完全不存,
+    // percent 恒 -1/旧值,多文件最后一个收完仍显示旧进度,
+    // 要发下一个触发全量刷新才变。
+    if (type == QStringLiteral("progress") ||
+        type == QStringLiteral("serveStarted") ||
+        type == QStringLiteral("serveFinished") ||
+        type == QStringLiteral("receiveFinished")) {
+      const QString fileId = e.value("fileId").toString();
+      const qint64 total = e.value("totalBytes").toVariant().toLongLong();
+      if (!fileId.isEmpty() && total > 0) {
+        qint64 done = e.value("doneBytes").toVariant().toLongLong();
+        const QString state = e.value("state").toString();
+        if (type == QStringLiteral("serveFinished") ||
+            type == QStringLiteral("receiveFinished") ||
+            state == QStringLiteral("done"))
+          done = total;
+        if (type == QStringLiteral("serveStarted"))
+          done = transferProgress_.value(fileId, {0, total}).first;
+        transferProgress_[fileId] = {qBound<qint64>(0LL, done, total), total};
+        if (done >= total || state == QStringLiteral("failed") ||
+            state == QStringLiteral("cancelled"))
+          relevant = true;
+        else if (pages_ && pages_->currentIndex() == 3)
+          relevant = true; // 文件页可见时进度即时上屏
+      }
     }
     // 发现宣告每 3s 一份,只在设备集合变化时才值得刷新;
     // 其余事件(消息/在线/配对/传输终态)直接刷新。
     if (type != QStringLiteral("deviceDiscovered"))
       relevant = true;
   }
+  // 状态回放兜底:事件错过时靠 call.state/remote.state
+  // 补来电/邀请弹窗并同步远控会话状态。
+  syncCallRemoteState();
   // 自测配对:发现到目标名字即发起(只发一次)。
   if (!selftestPairName_.isEmpty() && !selftestPairStarted_) {
     const QJsonObject disc =
@@ -791,6 +836,20 @@ void MainWindow::loadRealData() {
     d.link = kind == QStringLiteral("direct")    ? QStringLiteral("直连")
              : kind == QStringLiteral("mailbox") ? QStringLiteral("中继")
                                                  : QStringLiteral("离线");
+    // 连接模式契约:peer.route/routeLabel 优先,linkKind
+    // 结果带 route 时以更新的为准;都缺失才由 linkKind 推导。
+    d.route = p.value("route").toString();
+    d.routeLabel = p.value("routeLabel").toString();
+    if (!link.value("route").toString().isEmpty()) {
+      d.route = link.value("route").toString();
+      d.routeLabel = link.value("routeLabel").toString();
+    }
+    if (d.route.isEmpty())
+      d.route = kind == QStringLiteral("direct")    ? QStringLiteral("lan")
+                : kind == QStringLiteral("mailbox") ? QStringLiteral("relay")
+                                                    : QStringLiteral("offline");
+    if (d.route != QStringLiteral("offline"))
+      d.online = true;
     const QString fp = p.value("certFingerprint").toString();
     if (fp.size() == 64) {
       const QJsonObject pin = engine_->call(
@@ -903,7 +962,16 @@ void MainWindow::loadRealData() {
     const qint64 fs = m.value("fileState").toVariant().toLongLong();
     t.state = fileStateText(fs);
     t.done = (fs == 3);
-    t.percent = t.done ? 100 : -1; // 无实时进度来源,不编百分比
+    // 实时进度来自 progress/serveFinished 事件表;终态 100%。
+    const auto prog = transferProgress_.value(m.value("fileId").toString());
+    if (!t.done && prog.second > 0 && prog.first >= prog.second) {
+      t.done = true;
+      t.state = QStringLiteral("已完成");
+    }
+    t.percent = t.done ? 100
+                : prog.second > 0
+                    ? int(qBound<qint64>(0LL, prog.first * 100 / prog.second, 100LL))
+                    : -1;
     t.size = formatSize(m.value("fileSize").toVariant().toLongLong());
     t.time = formatTimeMs(m.value("createdAtMs").toVariant().toLongLong());
     t.filePath = m.value("filePath").toString();
@@ -1330,7 +1398,8 @@ QWidget *MainWindow::buildDevices() {
   for (int i = 0; i < devices_.size(); ++i) {
     const Device &d = devices_[i];
     auto *row = listRow(new Avatar(d.name, 40), d.name,
-                        QStringLiteral("%1 · %2").arg(d.platform, d.link),
+                        QStringLiteral("%1 · %2")
+                            .arg(d.platform, d.routeText()),
                         d.online ? QString() : d.lastSeen);
     list->insertWidget(list->count() - 1, row);
     deviceRows_.push_back(row);
@@ -1519,9 +1588,9 @@ void MainWindow::refreshDeviceDetail() {
       } else if (page == -2) {
         QMessageBox::information(
             this, QStringLiteral("连接详情"),
-            QStringLiteral("%1\n链路:%2\n地址:%3\n最近在线:%4\n"
+            QStringLiteral("%1\n连接模式:%2\n地址:%3\n最近在线:%4\n"
                            "安全码:%5\n证书指纹:%6\n配对时间:%7")
-                .arg(dev.name, dev.link, dev.address, dev.lastSeen,
+                .arg(dev.name, dev.routeText(), dev.address, dev.lastSeen,
                      dev.safetyCode, dev.fingerprint, dev.pairedAt));
       } else {
         showPage(page);
@@ -1539,15 +1608,14 @@ void MainWindow::refreshDeviceDetail() {
   cl->addWidget(sectionTitle(QStringLiteral("连接详情")));
   QString linkText;
   if (d.online) {
-    linkText = d.link == QStringLiteral("直连")
-                   ? QStringLiteral("局域网直连")
-                   : QStringLiteral("中继转发");
+    linkText = d.routeText();
   } else if (realMode()) {
     // 桌面壳传输层(UDP 发现/gRPC/中继 WS)尚未启动,链路状态如实标注
     linkText = QStringLiteral("未连接(对方离线或不在同一网络)");
   } else {
     linkText = QStringLiteral("离线");
   }
+  cl->addWidget(kvRow(QStringLiteral("连接模式"), d.routeText()));
   cl->addWidget(kvRow(QStringLiteral("链路"), linkText));
   cl->addWidget(kvRow(QStringLiteral("地址"), d.address));
   cl->addWidget(kvRow(QStringLiteral("最近在线"), d.lastSeen));
@@ -1723,6 +1791,9 @@ QWidget *MainWindow::buildMessages() {
   hl->setContentsMargins(24, 16, 24, 12);
   chatTitle_ = label(QString(), 16, QFont::DemiBold);
   hl->addWidget(chatTitle_);
+  chatRouteChip_ = chip(QString(), pal::kMuted, QColor("#edf1ef"));
+  chatRouteChip_->hide();
+  hl->addWidget(chatRouteChip_);
   hl->addWidget(chip(QStringLiteral("端到端加密"), QColor("#1e7a4c"),
                      QColor("#e2f2e7")));
   hl->addStretch();
@@ -2025,6 +2096,19 @@ void MainWindow::refreshChat() {
   const Conversation &conv = conversations_[selConversation_];
   if (chatTitle_)
     chatTitle_->setText(conv.name);
+  if (chatRouteChip_) {
+    const Device *peerDev = nullptr;
+    for (const auto &d : devices_)
+      if (!conv.group && !conv.peerId.isEmpty() &&
+          d.deviceId == conv.peerId)
+        peerDev = &d;
+    if (peerDev) {
+      chatRouteChip_->setText(peerDev->routeText());
+      chatRouteChip_->show();
+    } else {
+      chatRouteChip_->hide();
+    }
+  }
   chatLayout_->addWidget(
       muted(QStringLiteral("消息端到端加密,只有你们能看"), 11), 0,
       Qt::AlignCenter);
@@ -2129,6 +2213,8 @@ void MainWindow::refreshChat() {
       cm.sendState = m.value("sendState").toVariant().toLongLong();
       cm.fileId = m.value("fileId").toString();
       cm.filePath = m.value("filePath").toString();
+      cm.fileSize = m.value("fileSize").toVariant().toLongLong();
+      cm.fileState = m.value("fileState").toVariant().toLongLong();
       const qint64 kind = m.value("kind").toVariant().toLongLong();
       cm.kind = kind;
       cm.system = (kind == 5);
@@ -2145,6 +2231,12 @@ void MainWindow::refreshChat() {
                           .arg(formatSize(
                                    m.value("fileSize").toVariant().toLongLong()),
                                fileStateText(fs));
+        const auto prog = transferProgress_.value(cm.fileId);
+        if (fs == 3 || (prog.second > 0 && prog.first >= prog.second))
+          cm.fileMeta += QStringLiteral(" · 100%");
+        else if (prog.second > 0)
+          cm.fileMeta += QStringLiteral(" · %1%")
+                             .arg(qBound<qint64>(0LL, prog.first * 100 / prog.second, 100LL));
         if (kind == 4 && m.value("durationMs").toVariant().toLongLong() > 0)
           cm.fileMeta += QStringLiteral(" · %1 秒")
                              .arg(m.value("durationMs").toVariant().toLongLong() / 1000);
@@ -2186,11 +2278,51 @@ void MainWindow::refreshChat() {
 
     QWidget *bubble = nullptr;
     if (!m.fileName.isEmpty()) {
-      auto *f = card();
+      auto *f = new ClickableFrame;
+      f->setObjectName(QStringLiteral("card"));
       f->setFixedWidth(330);
       auto *fl = hbox(f, 0, 11);
       fl->setContentsMargins(14, 11, 14, 11);
-      fl->addWidget(new IconWidget(Icon::File, 24));
+      if (m.isMedia() && !m.filePath.isEmpty() &&
+          QFileInfo::exists(m.filePath) && !m.isVideo()) {
+        auto *thumb = new QLabel;
+        QPixmap pix(m.filePath);
+        if (!pix.isNull()) {
+          thumb->setPixmap(pix.scaled(120, 84, Qt::KeepAspectRatioByExpanding,
+                                      Qt::SmoothTransformation));
+          thumb->setFixedSize(120, 84);
+          thumb->setScaledContents(true);
+        } else {
+          thumb->setText(QStringLiteral("图片"));
+        }
+        fl->addWidget(thumb);
+      } else if (m.isVideo()) {
+        auto *thumb = label(QStringLiteral("▶"), 22, QFont::DemiBold,
+                            pal::kMuted);
+        thumb->setFixedSize(52, 52);
+        thumb->setAlignment(Qt::AlignCenter);
+        fl->addWidget(thumb);
+      } else {
+        fl->addWidget(new IconWidget(Icon::File, 24));
+      }
+      if (m.isMedia()) {
+        // 图片/视频点击直接全屏预览,不弹信息参数。
+        QVector<MediaItem> media;
+        int mediaIndex = 0;
+        for (const ChatMsg &mm : msgs) {
+          if (!mm.isMedia())
+            continue;
+          if (mm.msgId == m.msgId)
+            mediaIndex = int(media.size());
+          media.push_back({mm.fileName, mm.filePath, conv.name, mm.time,
+                           fileStateText(mm.fileState), mm.msgId, mm.fileId,
+                           mm.senderId, mm.kind, mm.fileSize, !mm.mine,
+                           mm.fileState == 3});
+        }
+        connect(f, &ClickableFrame::clicked, this, [this, media, mediaIndex] {
+          showMediaPreview(media, mediaIndex);
+        });
+      }
       auto *ft = new QVBoxLayout;
       ft->setSpacing(1);
       auto *fn = label(m.fileName, 13, QFont::Medium);
@@ -2229,6 +2361,30 @@ void MainWindow::refreshChat() {
                   menu.addAction(QStringLiteral("复制文本"), this, [msg] {
                     QApplication::clipboard()->setText(msg.text);
                   });
+                menu.addAction(QStringLiteral("转发到其他会话/设备"), this,
+                               [this, msg] {
+                                 if (!msg.fileName.isEmpty())
+                                   forwardFile(msg.filePath, msg.text);
+                                 else
+                                   forwardText(msg.text);
+                               });
+                if (!msg.filePath.isEmpty() &&
+                    QFileInfo::exists(msg.filePath)) {
+                  if (msg.filePath.endsWith(QStringLiteral(".llenc"))) {
+                    menu.addAction(
+                        QStringLiteral("一键解密导出并打开"), this,
+                        [this, msg] {
+                          decryptExportFile(msg.filePath, msg.fileName);
+                        });
+                  } else {
+                    menu.addAction(
+                        QStringLiteral("打开文件(明文原名)"), this,
+                        [msg] {
+                          QDesktopServices::openUrl(
+                              QUrl::fromLocalFile(msg.filePath));
+                        });
+                  }
+                }
                 for (const QString &emoji :
                      {QStringLiteral("👍"), QStringLiteral("❤️"),
                       QStringLiteral("😂"), QStringLiteral("🎉")})
@@ -2359,6 +2515,37 @@ QWidget *MainWindow::buildFiles() {
       selTransfer_ = i;
       setSelectedRows(fileRows_, i);
       refreshFileDetail();
+      // 图片/视频点击直接全屏预览(详情参数在预览感叹号里)。
+      const Transfer &tr = transfers_[i];
+      const QString ext =
+          QFileInfo(tr.fileName).suffix().toLower();
+      const bool isImage = QStringList{"jpg", "jpeg", "png", "gif", "webp",
+                                       "bmp", "heic"}
+                               .contains(ext);
+      const bool isVideo = QStringList{"mp4", "mov", "mkv", "webm", "avi",
+                                       "m4v"}
+                               .contains(ext);
+      if (isImage || isVideo) {
+        QVector<MediaItem> media;
+        int mediaIndex = 0;
+        for (const Transfer &tt : transfers_) {
+          const QString e = QFileInfo(tt.fileName).suffix().toLower();
+          const bool img = QStringList{"jpg", "jpeg", "png", "gif", "webp",
+                                       "bmp", "heic"}
+                               .contains(e);
+          const bool vid = QStringList{"mp4", "mov", "mkv", "webm", "avi",
+                                       "m4v"}
+                               .contains(e);
+          if (!img && !vid)
+            continue;
+          if (tt.msgId == tr.msgId)
+            mediaIndex = int(media.size());
+          media.push_back({tt.fileName, tt.filePath, tt.peer, tt.time,
+                           tt.state, tt.msgId, tt.fileId, tt.peerId,
+                           vid ? 3 : 1, -1, tt.received, tt.done});
+        }
+        showMediaPreview(media, mediaIndex);
+      }
     });
   }
 
@@ -2410,8 +2597,8 @@ void MainWindow::refreshFileDetail() {
     QString meta = t.speed.isEmpty()
                        ? t.time
                        : QStringLiteral("%1 · %2").arg(t.speed, t.time);
-    if (realMode() && !t.done)
-      meta += QStringLiteral(" · 暂无实时进度");
+    if (t.percent >= 0)
+      meta += QStringLiteral(" · %1%").arg(t.percent);
     hl->addWidget(muted(meta, 12));
     auto *ops = new QWidget;
     auto *ol = hbox(ops, 0, 9);
@@ -2426,7 +2613,21 @@ void MainWindow::refreshFileDetail() {
       }
     } else {
       const Transfer transfer = t;
-      if (!t.filePath.isEmpty() && QFileInfo::exists(t.filePath)) {
+      if (!t.filePath.isEmpty() && QFileInfo::exists(t.filePath) &&
+          t.filePath.endsWith(QStringLiteral(".llenc"))) {
+        auto *decrypt = primaryBtn(QStringLiteral("一键解密导出并打开"));
+        connect(decrypt, &QPushButton::clicked, this, [this, transfer] {
+          decryptExportFile(transfer.filePath, transfer.fileName);
+        });
+        ol->addWidget(decrypt);
+        auto *forward = ghostBtn(QStringLiteral("转发"));
+        connect(forward, &QPushButton::clicked, this, [this, transfer] {
+          forwardFile(transfer.filePath, QString());
+        });
+        ol->addWidget(forward);
+        ol->addWidget(muted(
+            QStringLiteral("旧保险库加密文件 · %1").arg(t.filePath), 11));
+      } else if (!t.filePath.isEmpty() && QFileInfo::exists(t.filePath)) {
         auto *openFile = ghostBtn(QStringLiteral("打开文件"));
         connect(openFile, &QPushButton::clicked, this, [this, transfer] {
           if (!QDesktopServices::openUrl(
@@ -2442,7 +2643,13 @@ void MainWindow::refreshFileDetail() {
             hint(QStringLiteral("无法打开文件夹:%1").arg(dir));
         });
         ol->addWidget(open);
-        ol->addWidget(muted(t.filePath, 11));
+        auto *forward = ghostBtn(QStringLiteral("转发"));
+        connect(forward, &QPushButton::clicked, this, [this, transfer] {
+          forwardFile(transfer.filePath, QString());
+        });
+        ol->addWidget(forward);
+        ol->addWidget(muted(
+            QStringLiteral("明文原名 · %1").arg(t.filePath), 11));
       } else if (t.received && !t.done && !t.msgId.isEmpty()) {
         auto *receive = primaryBtn(QStringLiteral("接收文件"));
         connect(receive, &QPushButton::clicked, this, [this, transfer] {
@@ -2839,6 +3046,12 @@ QWidget *MainWindow::buildAssist() {
     shl->addWidget(accept);
     shl->addWidget(reject);
   }
+  if (remoteState_ == RemoteState::Active) {
+    auto *open = primaryBtn(QStringLiteral("进入远控界面"));
+    connect(open, &QPushButton::clicked, this,
+            [this] { showRemoteWindow(); });
+    shl->addWidget(open);
+  }
   if (remoteState_ != RemoteState::Idle) {
     auto *end = ghostBtn(remoteState_ == RemoteState::Requesting
                              ? QStringLiteral("取消申请")
@@ -3226,10 +3439,12 @@ void MainWindow::remoteRequest(const Device &d) {
     return;
   }
   remoteState_ = RemoteState::Requesting;
+  remoteRole_ = QStringLiteral("controller");
   remoteLog(QStringLiteral("申请已发出,等待对方授权"));
   refreshAll();
   showPage(4);
   hint(QStringLiteral("已向 %1 发出协助申请,等待对方授权").arg(d.name));
+  showRemoteWindow();
 }
 
 void MainWindow::remoteRespond(bool accept) {
@@ -3252,10 +3467,18 @@ void MainWindow::remoteRespond(bool accept) {
     return;
   }
   remoteState_ = accept ? RemoteState::Active : RemoteState::Idle;
+  if (accept) {
+    remoteRole_ = QStringLiteral("host");
+    grantedInput_ = permInput_;
+    grantedClipboard_ = permClipboard_;
+    grantedFile_ = permFile_;
+  }
   remoteLog(accept ? QStringLiteral("已接受 %1 的协助请求").arg(remotePeerName_)
                    : QStringLiteral("已拒绝 %1 的协助请求").arg(remotePeerName_));
   refreshAll();
   showPage(4);
+  if (accept)
+    showRemoteWindow();
 }
 
 void MainWindow::remoteEnd() {
@@ -3477,10 +3700,40 @@ QWidget *MainWindow::buildSettings() {
                             info.value("fingerprint").toString())));
     il->addWidget(kvRow(QStringLiteral("数据目录"),
                         info.value("dataDir").toString()));
-    il->addWidget(kvRow(QStringLiteral("文件保险库"),
-                        info.value("vaultEnabled").toBool()
-                            ? QStringLiteral("已开启")
-                            : QStringLiteral("未开启")));
+    il->addWidget(kvRow(
+        QStringLiteral("文件保险库"),
+        info.value("vaultEnabled").toBool()
+            ? QStringLiteral("已开启(新接收文件加密存放)")
+            : QStringLiteral("未开启(接收文件明文原名,可直接打开)")));
+    {
+      auto *row = new QWidget;
+      auto *rowL = hbox(row, 0, 12);
+      auto *texts = new QVBoxLayout;
+      texts->setSpacing(1);
+      texts->addWidget(label(QStringLiteral("接收文件加密存放"), 13,
+                             QFont::Medium));
+      texts->addWidget(muted(
+          QStringLiteral("默认关;显式开启后新接收文件加密为 .llenc,"
+                         "重启应用生效。旧加密文件可在文件详情"
+                         "一键解密导出"),
+          11));
+      rowL->addLayout(texts, 1);
+      auto *sw = new ToggleSwitch(
+          QSettings()
+              .value(QStringLiteral("vault/encryptFilesAtRest"), false)
+              .toBool());
+      toggles_.push_back(sw);
+      connect(sw, &ToggleSwitch::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("vault/encryptFilesAtRest"),
+                             on);
+        hint(on ? QStringLiteral("保险库已开启,重启应用后新接收文件"
+                                 "将加密存放")
+                : QStringLiteral("保险库已关闭,重启应用后接收文件"
+                                 "以明文原名存放"));
+      });
+      rowL->addWidget(sw);
+      il->addWidget(row);
+    }
     il->addWidget(kvRow(QStringLiteral("内核 ABI"),
                         QStringLiteral("v%1").arg(engine_->abiVersion())));
     il->addWidget(kvRow(QStringLiteral("已配对设备"),

@@ -16,6 +16,23 @@ struct Device {
   QString lastSeen, address, safetyCode, fingerprint;
   QString deviceId;  // 真数据:peer.deviceId
   QString pairedAt;  // 真数据:peer.pairedAtMs 格式化
+  // 内核契约连接模式:route=lan|p2p|relay|offline,
+  // routeLabel 为内核文案(优先原样展示);旧内核缺失时由
+  // linkKind 兜底推导,见 loadRealData。
+  QString route, routeLabel;
+  QString routeText() const {
+    if (!routeLabel.isEmpty())
+      return routeLabel;
+    if (route == QStringLiteral("lan"))
+      return QStringLiteral("局域网直连");
+    if (route == QStringLiteral("p2p"))
+      return QStringLiteral("P2P直连");
+    if (route == QStringLiteral("relay"))
+      return QStringLiteral("中继");
+    if (route == QStringLiteral("offline"))
+      return QStringLiteral("离线排队");
+    return link;
+  }
 };
 
 struct Conversation {
@@ -41,6 +58,20 @@ struct ChatMsg {
   QString fileId, filePath;
   QString stateText;  // 我方发送状态:已送达/发送中/已排队待投递/发送失败
   bool system = false; // kind=5 本地系统提示,居中弱化显示
+  qint64 fileSize = -1;
+  qint64 fileState = 0;
+  bool isMedia() const { return kind == 1 || kind == 3; }
+  bool isVideo() const { return kind == 3; }
+};
+
+// 全屏媒体预览项(聊天/文件页共用)。
+struct MediaItem {
+  QString name, path, peer, time, state, msgId, fileId, peerId;
+  qint64 kind = 0; // 1 图片 3 视频
+  qint64 size = -1;
+  bool received = false;
+  bool done = false;
+  bool isVideo() const { return kind == 3; }
 };
 
 struct Transfer {
@@ -68,15 +99,15 @@ struct PendingPairing {
 inline QVector<Device> demoDevices() {
   return {
       {"我的 iPhone", "iOS", "iPhone 18 Pro Max", "直连", true, true, 82, 61,
-       "刚刚", "192.168.1.23", "483 920 175", "9f2c…a41b"},
+       "刚刚", "192.168.1.23", "483 920 175", "9f2c…a41b", "demo-iphone", "", "lan", "局域网直连"},
       {"书房台式机", "Windows", "DESKTOP-7K2", "直连", true, true, -1, 44,
-       "刚刚", "192.168.1.40", "716 204 893", "51de…08c7"},
+       "刚刚", "192.168.1.40", "716 204 893", "51de…08c7", "demo-desktop", "", "lan", "局域网直连"},
       {"MacBook Air", "macOS", "M3 · 13 寸", "中继", true, true, 67, 73,
-       "2 分钟前", "经中继节点", "208 661 540", "c8a0…3f19"},
+       "2 分钟前", "经中继节点", "208 661 540", "c8a0…3f19", "demo-mac", "", "relay", "中继"},
       {"林澈的手机", "Android", "Pixel 9", "中继", true, false, 54, -1,
-       "5 分钟前", "经中继节点", "935 118 266", "77b4…e902"},
+       "5 分钟前", "经中继节点", "935 118 266", "77b4…e902", "demo-pixel", "", "p2p", "P2P直连"},
       {"旧安卓机", "Android", "Redmi Note 11", "离线", false, true, 31, 88,
-       "昨天 22:14", "—", "640 387 921", "2d6f…b558"},
+       "昨天 22:14", "—", "640 387 921", "2d6f…b558", "demo-old", "", "offline", "离线排队"},
   };
 }
 

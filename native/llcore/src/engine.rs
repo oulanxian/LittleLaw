@@ -363,12 +363,36 @@ impl LinkSender {
     }
 }
 
+/// 私网/回环/链路本地/ULA/CGNAT 地址判定(route lan/p2p)。
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                // CGNAT 100.64.0.0/10:运营商内网,非公网直连。
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // ULA fc00::/7 与链路本地 fe80::/10。
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 struct Link {
     id: u64,
     sender: LinkSender,
     /// 连出(true)/连入(false),诊断用。
     #[allow(dead_code)]
     outgoing: bool,
+    /// 对端地址(连出为拨号 host 解析结果,连入为 TCP 对端):
+    /// route 判定 lan/p2p 的依据;域名未解析时为 None。
+    remote_ip: Option<IpAddr>,
     last_recv_ms: Arc<AtomicI64>,
 }
 
@@ -676,7 +700,7 @@ impl Inner {
                 }
             }
         }
-        for event in outcome.events {
+        for mut event in outcome.events {
             if let TransferEvent::FileStateChanged {
                 msg_id,
                 state,
@@ -686,6 +710,22 @@ impl Inner {
                 let _ = self
                     .store
                     .update_file_state(msg_id, *state, file_path.as_deref());
+            }
+            // 信封供源进度不带 msg_id/file_name(transfer 状态
+            // 机只认 file_id):按 file_id 反查补齐,壳按
+            // msgId/fileId 任一键都能对上进度条。
+            if let TransferEvent::Progress(progress) = &mut event {
+                if progress.msg_id.is_empty() {
+                    if let Ok(Some(msg)) = self
+                        .store
+                        .find_message_by_file_id(&progress.file_id, Some(&self.device_id()))
+                    {
+                        progress.msg_id = msg.msg_id;
+                        if progress.file_name.is_empty() {
+                            progress.file_name = msg.file_name.unwrap_or_default();
+                        }
+                    }
+                }
             }
             self.emit(EngineEvent::Transfer(event));
         }
@@ -796,6 +836,7 @@ impl Inner {
         peer_id: &str,
         sender: LinkSender,
         outgoing: bool,
+        remote_ip: Option<IpAddr>,
     ) -> (u64, Arc<AtomicI64>) {
         let id = self.next_link_id.fetch_add(1, Ordering::Relaxed) + 1;
         let last_recv = Arc::new(AtomicI64::new(now_ms()));
@@ -805,6 +846,7 @@ impl Inner {
                 id,
                 sender,
                 outgoing,
+                remote_ip,
                 last_recv_ms: last_recv.clone(),
             });
         }
@@ -1100,8 +1142,12 @@ impl Inner {
             }
         };
         let sender = call.sender();
-        let (link_id, last_recv) =
-            self.register_link(peer_id, LinkSender::Client(sender.clone()), true);
+        let (link_id, last_recv) = self.register_link(
+            peer_id,
+            LinkSender::Client(sender.clone()),
+            true,
+            host.parse::<IpAddr>().ok(),
+        );
         let mut got_data = false;
         let mut fatal = false;
         let mut last_heartbeat = now_ms();
@@ -1231,9 +1277,14 @@ impl Inner {
             return;
         };
         let peer_id = peer.device_id.clone();
+        let remote_ip = call.peer_addr.map(|a| a.ip());
         let call = Arc::new(call);
-        let (link_id, last_recv) =
-            self.register_link(&peer_id, LinkSender::Server(call.clone()), false);
+        let (link_id, last_recv) = self.register_link(
+            &peer_id,
+            LinkSender::Server(call.clone()),
+            false,
+            remote_ip,
+        );
         while let Some(bytes) = call.recv() {
             last_recv.store(now_ms(), Ordering::Relaxed);
             self.handle_incoming_bytes(&peer_id, &bytes);
@@ -1419,13 +1470,59 @@ impl Inner {
         call.finish(GrpcStatus::ok());
     }
 
+    /// 发送侧供源进度上报(gRPC FetchFile 路径):此前该路径
+    /// 零进度事件,发送方 UI 只能靠提交期 Done 事件,事件
+    /// 被壳错过/清掉后最后一个文件长期显示 0%,发下一个
+    /// 文件刷新列表才恢复。现逐帧 running + 终态 done/
+    /// failed,与信封供源(ACK 进度)同口径。
+    fn emit_serve_progress(
+        &self,
+        peer_id: &str,
+        file_id: &str,
+        total: u64,
+        done: u64,
+        state: crate::transfer::ProgressState,
+        error: Option<String>,
+    ) {
+        let msg = self
+            .store
+            .find_message_by_file_id(file_id, Some(&self.device_id()))
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.store
+                    .find_message_by_file_id(file_id, None)
+                    .ok()
+                    .flatten()
+            });
+        self.emit(EngineEvent::Transfer(TransferEvent::Progress(
+            crate::transfer::TransferProgress {
+                file_id: file_id.to_string(),
+                msg_id: msg.as_ref().map(|m| m.msg_id.clone()).unwrap_or_default(),
+                peer_id: peer_id.to_string(),
+                file_name: msg
+                    .as_ref()
+                    .and_then(|m| m.file_name.clone())
+                    .unwrap_or_default(),
+                total_bytes: total,
+                done_bytes: done.min(total.max(done)),
+                direction: crate::transfer::Direction::Send,
+                state,
+                error,
+                via: "grpc",
+                bytes_per_sec: 0,
+            },
+        )));
+    }
+
     /// TransferService.FetchFile 服务端:鉴权后按 offset 流式
     /// 回 FileChunk(data) 1MiB 分帧(对应 Dart `fetchFile`)。
     fn serve_fetch_file(self: &Arc<Self>, call: IncomingCall) {
-        if self.verify_auth(&call.metadata).is_none() {
+        let Some(peer) = self.verify_auth(&call.metadata) else {
             call.finish(GrpcStatus::new(code::UNAUTHENTICATED, "invalid token"));
             return;
-        }
+        };
+        let peer_id = peer.device_id.clone();
         let Some(bytes) = call.recv() else {
             call.finish(GrpcStatus::new(code::INVALID_ARGUMENT, "missing request"));
             return;
@@ -1463,21 +1560,83 @@ impl Inner {
             call.finish(GrpcStatus::new(code::INTERNAL, "seek failed"));
             return;
         }
+        let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = (request.offset.max(0) as u64).min(total);
+        self.emit(EngineEvent::Transfer(TransferEvent::ServeStarted {
+            peer_id: peer_id.clone(),
+            file_id: request.file_id.clone(),
+            offset: start,
+            total_bytes: total,
+        }));
+        self.emit_serve_progress(
+            &peer_id,
+            &request.file_id,
+            total,
+            start,
+            crate::transfer::ProgressState::Running,
+            None,
+        );
+        let mut sent = start;
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if call.send(&encode_file_chunk_data(&buf[..n])).is_err() {
+                        self.emit_serve_progress(
+                            &peer_id,
+                            &request.file_id,
+                            total,
+                            sent,
+                            crate::transfer::ProgressState::Failed,
+                            Some("peer disconnected during fetch".to_string()),
+                        );
+                        self.emit(EngineEvent::Transfer(TransferEvent::ServeAborted {
+                            peer_id: peer_id.clone(),
+                            file_id: request.file_id.clone(),
+                            reason: crate::transfer::TransferFailReason::Undelivered,
+                        }));
                         return;
                     }
+                    sent += n as u64;
+                    self.emit_serve_progress(
+                        &peer_id,
+                        &request.file_id,
+                        total,
+                        sent,
+                        crate::transfer::ProgressState::Running,
+                        None,
+                    );
                 }
                 Err(e) => {
+                    self.emit_serve_progress(
+                        &peer_id,
+                        &request.file_id,
+                        total,
+                        sent,
+                        crate::transfer::ProgressState::Failed,
+                        Some(e.to_string()),
+                    );
                     call.finish(GrpcStatus::new(code::INTERNAL, e.to_string()));
                     return;
                 }
             }
         }
+        // 终态完成事件:doneBytes=total(100%),壳据此收尾
+        // 进度条,不依赖下一次发送/列表刷新。空文件同样发。
+        self.emit_serve_progress(
+            &peer_id,
+            &request.file_id,
+            total,
+            total,
+            crate::transfer::ProgressState::Done,
+            None,
+        );
+        self.emit(EngineEvent::Transfer(TransferEvent::ServeFinished {
+            peer_id: peer_id.clone(),
+            file_id: request.file_id.clone(),
+            total_bytes: total,
+        }));
         call.finish(GrpcStatus::ok());
     }
 
@@ -1520,8 +1679,18 @@ impl Inner {
         if !is_enc {
             return Ok(path.to_path_buf());
         }
-        let Some(vault) = &self.vault else {
-            return Ok(path.to_path_buf());
+        // 旧 .llenc 文件即使当前未开落盘加密也要能解密供源:
+        // vault.key 存在即打开,不把密文当明文发出。
+        let vault = match &self.vault {
+            Some(vault) => vault.clone(),
+            None => {
+                if !self.data_dir.join("vault.key").exists() {
+                    return Err(Error::Arg(
+                        "vault key missing for encrypted file",
+                    ));
+                }
+                Arc::new(crate::crypto::FileVault::open(&self.data_dir)?)
+            }
         };
         let cache_dir = self.data_dir.join("vault-cache");
         fs::create_dir_all(&cache_dir)?;
@@ -1536,7 +1705,27 @@ impl Inner {
         // 缓存名带源路径哈希防同名串文件(Dart srv-<hash>-<base>)。
         let hash = hex_encode(&llcrypto::sha256(path.to_string_lossy().as_bytes()));
         let cache = cache_dir.join(format!("srv-{}-{}", &hash[..12], base));
-        vault.decrypt_file(path, &cache)?;
+        // 缓存复用:此前每次 FetchFile 都整文件重新解密
+        // (大文件 CPU+IO 全量重做,断点续传/多端拉取尤甚)。
+        // 缓存不旧于密文且大小与 v2 头明文长一致才复用;
+        // v1 无总长时以 mtime 为准。
+        let enc_meta = fs::metadata(path).ok();
+        let cache_fresh = match (enc_meta.as_ref(), fs::metadata(&cache).ok()) {
+            (Some(enc), Some(cached)) => {
+                let not_older = match (enc.modified().ok(), cached.modified().ok()) {
+                    (Some(enc_mtime), Some(cache_mtime)) => cache_mtime >= enc_mtime,
+                    _ => false,
+                };
+                not_older
+                    && crate::crypto::vault_plaintext_len(path)
+                        .map(|total| cached.len() == total)
+                        .unwrap_or(true)
+            }
+            _ => false,
+        };
+        if !cache_fresh {
+            vault.decrypt_file(path, &cache)?;
+        }
         Ok(cache)
     }
 
@@ -1713,15 +1902,22 @@ impl Inner {
         state: &str,
         error: Option<String>,
     ) {
-        let done = msg
-            .file_id
-            .as_ref()
-            .map(|fid| {
-                fs::metadata(self.part_path_for(fid))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
+        let total = msg.file_size.unwrap_or(0).max(0) as u64;
+        let done = if state == "done" {
+            // 完成落盘后 .part 已改名为最终文件,按 .part
+            // 大小算会得 0(done 却 0%);终态直接报满。
+            total
+        } else {
+            msg.file_id
+                .as_ref()
+                .map(|fid| {
+                    fs::metadata(self.part_path_for(fid))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        };
+        let done = if total > 0 { done.min(total) } else { done };
         self.emit(EngineEvent::Transfer(TransferEvent::Progress(
             crate::transfer::TransferProgress {
                 file_id: msg.file_id.clone().unwrap_or_default(),
@@ -3768,6 +3964,61 @@ impl Engine {
     /// "direct" / "mailbox" / "offline"。
     pub fn link_kind(&self, peer_id: &str) -> &'static str {
         self.inner.sync.link_kind(peer_id)
+    }
+
+    /// 连接模式(壳 peer 列表/详情 route 字段):
+    /// - "lan":有活直连链路且对端为私网/回环/链路本地地址
+    ///   (地址未知时按局域网发现口径归 lan);
+    /// - "p2p":有活直连链路且对端为公网地址(经中转
+    ///   presence 端点直拨成功);
+    /// - "relay":无直连但中转已连接,信令/邮箱经中转;
+    /// - "offline":无直连且中转未连,消息落库排队待投。
+    pub fn peer_route(&self, peer_id: &str) -> &'static str {
+        let links = self.inner.links.lock().unwrap();
+        if let Some(list) = links.get(peer_id).filter(|l| !l.is_empty()) {
+            // 任一链路为公网直连即 p2p;全私网/未知为 lan。
+            let public = list
+                .iter()
+                .filter_map(|l| l.remote_ip)
+                .any(|ip| !is_private_ip(ip));
+            return if public { "p2p" } else { "lan" };
+        }
+        drop(links);
+        if self.rendezvous_connected() {
+            "relay"
+        } else {
+            "offline"
+        }
+    }
+
+    /// 是否有到对端的活直连链路(局域网/P2P)。
+    pub fn has_direct_link(&self, peer_id: &str) -> bool {
+        self.inner.has_link(peer_id)
+    }
+
+    /// 经活直连链路发送 signal JSON 载荷(与中转 signal
+    /// 同形状,如 {kind:"remote",messageBase64}),载体为
+    /// Envelope DirectSignal(字段 25)。返回是否投出;
+    /// false = 无活链路,调用方应改走中转或排队,不得
+    /// 假装已发出。入站经 EngineEvent::Sync 的
+    /// DirectSignalReceived 上报,门面拦截转状态机。
+    pub fn send_direct_signal(&self, peer_id: &str, payload: &Value) -> bool {
+        self.inner.deliver_one(&Outgoing {
+            peer_id: peer_id.to_string(),
+            envelope: crate::proto::Envelope {
+                id: uuid_v4().unwrap_or_default(),
+                payload: Some(crate::proto::Payload::DirectSignal(
+                    crate::proto::DirectSignal {
+                        data: payload.to_json().into_bytes(),
+                        present: 0,
+                        unknown: Vec::new(),
+                    },
+                )),
+                present: 0,
+                unknown: Vec::new(),
+            },
+            mailbox_safe: false,
+        })
     }
 
     /// 经活链路直投通话信令信封(CallOffer/Answer/Candidate/End,

@@ -7,6 +7,18 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QFileInfo>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QStandardPaths>
+#include <QSlider>
+#include <QWheelEvent>
 #include <QClipboard>
 #include <QDateTime>
 #include <QDialog>
@@ -26,12 +38,18 @@
 
 #include "qrcode.h"
 
+#include <functional>
+#include <memory>
+
 #ifdef LL_HAVE_QT_MULTIMEDIA
 #include <QCamera>
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
 #include <QVideoFrame>
 #include <QVideoSink>
+#include <QAudioOutput>
+#include <QMediaPlayer>
+#include <QVideoWidget>
 #endif
 
 namespace {
@@ -645,81 +663,1374 @@ void MainWindow::showScanPair(bool myCodeFirst) {
     regenerate();
   dialog->show();
 }
+// ----------------------------------------------------------------
+// 通话/远控/媒体预览(非模态,不阻塞 pollEvents 轮询)
+namespace {
+
+QPushButton *dlgBtn(const QString &text, bool primary = false) {
+  auto *b = new QPushButton(text);
+  b->setObjectName(primary ? QStringLiteral("primary")
+                           : QStringLiteral("ghost"));
+  b->setCursor(Qt::PointingHandCursor);
+  return b;
+}
+
+QString callReasonText(const QString &reason) {
+  if (reason.isEmpty() || reason == QStringLiteral("hangup") ||
+      reason == QStringLiteral("ended") ||
+      reason == QStringLiteral("normal"))
+    return QStringLiteral("通话已结束");
+  if (reason == QStringLiteral("rejected") ||
+      reason == QStringLiteral("declined") ||
+      reason == QStringLiteral("busy"))
+    return QStringLiteral("对方拒绝了通话");
+  if (reason == QStringLiteral("timeout") ||
+      reason == QStringLiteral("noAnswer") ||
+      reason == QStringLiteral("ringTimeout"))
+    return QStringLiteral("对方未接听(响铃超时)");
+  if (reason == QStringLiteral("cancelled") ||
+      reason == QStringLiteral("canceled"))
+    return QStringLiteral("通话已取消");
+  if (reason == QStringLiteral("offline") ||
+      reason == QStringLiteral("peerOffline") ||
+      reason == QStringLiteral("undelivered"))
+    return QStringLiteral("对方离线或信令未送达");
+  if (reason == QStringLiteral("iceFailed") ||
+      reason == QStringLiteral("connectionFailed") ||
+      reason == QStringLiteral("failed"))
+    return QStringLiteral("连接失败(网络/ICE)");
+  return reason;
+}
+
+// 远控画布:letterbox 显示帧,键鼠坐标按画面矩形归一化。
+class RemoteCanvas : public QWidget {
+public:
+  explicit RemoteCanvas(QWidget *parent = nullptr) : QWidget(parent) {
+    setMinimumSize(640, 400);
+    setFocusPolicy(Qt::StrongFocus);
+    setMouseTracking(true);
+    setStyleSheet(QStringLiteral("background:#101613;border-radius:12px;"));
+  }
+  std::function<void(const QJsonObject &)> onInput;
+  bool inputEnabled = true;
+  void setFrame(const QPixmap &pix) {
+    frame_ = pix;
+    update();
+  }
+  void setNote(const QString &note) {
+    note_ = note;
+    update();
+  }
+  QSize frameSize() const { return frame_.size(); }
+
+protected:
+  QRectF imageRect() const {
+    if (frame_.isNull())
+      return rect();
+    const QSize scaled =
+        frame_.size().scaled(size(), Qt::KeepAspectRatio);
+    return QRectF((width() - scaled.width()) / 2.0,
+                  (height() - scaled.height()) / 2.0, scaled.width(),
+                  scaled.height());
+  }
+  bool normalize(const QPointF &pos, double *x, double *y) const {
+    const QRectF r = imageRect();
+    if (r.width() <= 0 || r.height() <= 0 || !r.contains(pos))
+      return false;
+    *x = (pos.x() - r.left()) / r.width();
+    *y = (pos.y() - r.top()) / r.height();
+    return true;
+  }
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    p.fillRect(rect(), QColor("#101613"));
+    if (!frame_.isNull()) {
+      p.drawPixmap(imageRect().toRect(), frame_);
+    } else {
+      p.setPen(Qt::white);
+      p.drawText(rect().adjusted(24, 24, -24, -24),
+                 Qt::AlignCenter | Qt::TextWordWrap,
+                 note_.isEmpty() ? QStringLiteral("等待对方第一帧画面…")
+                                 : note_);
+    }
+  }
+  void sendPointer(const QString &kind, QMouseEvent *e) {
+    double x = 0, y = 0;
+    if (!inputEnabled || !onInput || !normalize(e->position(), &x, &y))
+      return;
+    onInput(QJsonObject{{"kind", kind},
+                        {"x", x},
+                        {"y", y},
+                        {"button", int(e->button())},
+                        {"modifiers", int(e->modifiers())}});
+  }
+  void mousePressEvent(QMouseEvent *e) override {
+    setFocus();
+    sendPointer(QStringLiteral("pointerDown"), e);
+  }
+  void mouseReleaseEvent(QMouseEvent *e) override {
+    sendPointer(QStringLiteral("pointerUp"), e);
+  }
+  void mouseMoveEvent(QMouseEvent *e) override {
+    if (e->buttons() != Qt::NoButton)
+      sendPointer(QStringLiteral("pointerMove"), e);
+  }
+  void wheelEvent(QWheelEvent *e) override {
+    double x = 0.5, y = 0.5;
+    normalize(e->position(), &x, &y);
+    if (inputEnabled && onInput)
+      onInput(QJsonObject{{"kind", QStringLiteral("wheel")},
+                          {"x", x},
+                          {"y", y},
+                          {"deltaX", e->angleDelta().x() / 120.0},
+                          {"deltaY", e->angleDelta().y() / 120.0}});
+  }
+  void keyPressEvent(QKeyEvent *e) override { sendKey(e, true); }
+  void keyReleaseEvent(QKeyEvent *e) override { sendKey(e, false); }
+  void sendKey(QKeyEvent *e, bool down) {
+    if (inputEnabled && onInput)
+      onInput(QJsonObject{
+          {"kind", down ? QStringLiteral("keyDown")
+                        : QStringLiteral("keyUp")},
+          {"key", e->key()},
+          {"text", e->text()},
+          {"modifiers", int(e->modifiers())}});
+  }
+
+private:
+  QPixmap frame_;
+  QString note_;
+};
+
+// 媒体预览画布:图片缩放(滚轮/双击)/拖动平移;未放大时
+// 水平拖动切换上一张/下一张。
+class MediaCanvas : public QWidget {
+public:
+  explicit MediaCanvas(QWidget *parent = nullptr) : QWidget(parent) {
+    setFocusPolicy(Qt::StrongFocus);
+    setStyleSheet(QStringLiteral("background:#000000;"));
+  }
+  std::function<void(int)> onSwipe; // -1 上一张 +1 下一张
+  void setPixmap(const QPixmap &pix) {
+    pix_ = pix;
+    scale_ = 1.0;
+    offset_ = {};
+    update();
+  }
+  void zoomBy(double factor) {
+    scale_ = qBound(1.0, scale_ * factor, 8.0);
+    if (scale_ <= 1.0)
+      offset_ = {};
+    update();
+  }
+  void resetZoom() {
+    scale_ = 1.0;
+    offset_ = {};
+    update();
+  }
+
+protected:
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    p.fillRect(rect(), Qt::black);
+    if (pix_.isNull()) {
+      p.setPen(Qt::white);
+      p.drawText(rect(), Qt::AlignCenter, QStringLiteral("图片加载失败"));
+      return;
+    }
+    const QSize fit = pix_.size().scaled(size(), Qt::KeepAspectRatio);
+    const QSize shown(int(fit.width() * scale_), int(fit.height() * scale_));
+    const QRect target((width() - shown.width()) / 2 + int(offset_.x()),
+                       (height() - shown.height()) / 2 + int(offset_.y()),
+                       shown.width(), shown.height());
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.drawPixmap(target, pix_);
+  }
+  void wheelEvent(QWheelEvent *e) override {
+    zoomBy(e->angleDelta().y() > 0 ? 1.15 : 1.0 / 1.15);
+  }
+  void mouseDoubleClickEvent(QMouseEvent *) override {
+    if (scale_ > 1.0)
+      resetZoom();
+    else
+      zoomBy(2.5);
+  }
+  void mousePressEvent(QMouseEvent *e) override {
+    dragStart_ = e->position();
+    offsetStart_ = offset_;
+    dragging_ = true;
+  }
+  void mouseMoveEvent(QMouseEvent *e) override {
+    if (!dragging_ || scale_ <= 1.0)
+      return;
+    offset_ = offsetStart_ + (e->position() - dragStart_);
+    update();
+  }
+  void mouseReleaseEvent(QMouseEvent *e) override {
+    if (!dragging_)
+      return;
+    dragging_ = false;
+    const double dx = e->position().x() - dragStart_.x();
+    if (scale_ <= 1.0 && qAbs(dx) > 60 && onSwipe)
+      onSwipe(dx < 0 ? 1 : -1);
+  }
+
+private:
+  QPixmap pix_;
+  double scale_ = 1.0;
+  QPointF offset_, dragStart_, offsetStart_;
+  bool dragging_ = false;
+};
+
+QString formatBytesQt(qint64 bytes) {
+  if (bytes < 0)
+    return QStringLiteral("未知大小");
+  if (bytes < 1024)
+    return QStringLiteral("%1 B").arg(bytes);
+  if (bytes < 1024 * 1024)
+    return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
+  if (bytes < 1024LL * 1024 * 1024)
+    return QStringLiteral("%1 MB").arg(bytes / 1048576.0, 0, 'f', 1);
+  return QStringLiteral("%1 GB").arg(bytes / 1073741824.0, 0, 'f', 2);
+}
+
+} // namespace
+
+void MainWindow::showIncomingCall(const QString &peerId, bool video) {
+  if (incomingCallDialog_ && incomingCallPeerId_ == peerId) {
+    incomingCallDialog_->raise();
+    incomingCallDialog_->activateWindow();
+    return;
+  }
+  if (incomingCallDialog_)
+    incomingCallDialog_->close();
+  incomingCallPeerId_ = peerId;
+  auto *dialog = new QDialog(this);
+  incomingCallDialog_ = dialog;
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(video ? QStringLiteral("视频来电")
+                               : QStringLiteral("语音来电"));
+  dialog->resize(380, 240);
+  auto *lay = new QVBoxLayout(dialog);
+  QString routeText;
+  for (const auto &d : devices_)
+    if (d.deviceId == peerId)
+      routeText = d.routeText();
+  auto *title = label(
+      QStringLiteral("「%1」请求与你%2通话")
+          .arg(peerName(peerId),
+               video ? QStringLiteral("视频") : QStringLiteral("语音")),
+      16, QFont::DemiBold);
+  title->setAlignment(Qt::AlignCenter);
+  title->setWordWrap(true);
+  lay->addWidget(title, 1);
+  if (!routeText.isEmpty()) {
+    auto *route = muted(QStringLiteral("连接模式:%1").arg(routeText), 12);
+    route->setAlignment(Qt::AlignCenter);
+    lay->addWidget(route);
+  }
+  auto *ops = new QHBoxLayout;
+  auto *accept = dlgBtn(QStringLiteral("接听"), true);
+  auto *reject = dlgBtn(QStringLiteral("拒绝"));
+  ops->addWidget(accept);
+  ops->addWidget(reject);
+  lay->addLayout(ops);
+  auto responded = std::make_shared<bool>(false);
+  connect(accept, &QPushButton::clicked, this,
+          [this, dialog, peerId, responded] {
+            *responded = true;
+            QString err;
+            engine_->call(QStringLiteral("call.respond"),
+                          QJsonObject{{"peerId", peerId}, {"accept", true}},
+                          &err);
+            if (!err.isEmpty()) {
+              hint(QStringLiteral("接听未发出:%1").arg(err));
+              *responded = false;
+              return;
+            }
+            dialog->close();
+            showCallDialog(peerId, peerName(peerId));
+          });
+  connect(reject, &QPushButton::clicked, this,
+          [this, dialog, peerId, responded] {
+            *responded = true;
+            QString err;
+            engine_->call(QStringLiteral("call.respond"),
+                          QJsonObject{{"peerId", peerId}, {"accept", false}},
+                          &err);
+            if (!err.isEmpty())
+              hint(QStringLiteral("拒绝未发出:%1").arg(err));
+            dialog->close();
+          });
+  // 关窗等同拒绝,不让对方一直响铃无回应。
+  connect(dialog, &QDialog::finished, this,
+          [this, dialog, peerId, responded] {
+            if (incomingCallDialog_ == dialog) {
+              incomingCallDialog_ = nullptr;
+              incomingCallPeerId_.clear();
+            }
+            if (!*responded && realMode()) {
+              QString err;
+              engine_->call(QStringLiteral("call.respond"),
+                            QJsonObject{{"peerId", peerId},
+                                        {"accept", false}},
+                            &err);
+            }
+          });
+  dialog->show();
+  dialog->raise();
+  dialog->activateWindow();
+}
+
+void MainWindow::showRemoteInvite(const QJsonObject &event) {
+  const QString peerId = event.value("peerId").toString();
+  if (remoteInviteDialog_ && remoteInvitePeerId_ == peerId) {
+    remoteInviteDialog_->raise();
+    remoteInviteDialog_->activateWindow();
+    return;
+  }
+  if (remoteInviteDialog_)
+    remoteInviteDialog_->close();
+  remoteInvitePeerId_ = peerId;
+  remotePeerId_ = peerId;
+  remotePeerName_ = event.value("peerName").toString();
+  if (remotePeerName_.isEmpty())
+    remotePeerName_ = peerName(peerId);
+  remoteState_ = RemoteState::Incoming;
+
+  QJsonObject requested =
+      event.value("requestedPermissions").toObject();
+  bool requestedKnown = !requested.isEmpty();
+  if (!requestedKnown)
+    requested = event.value("permissions").toObject();
+  if (event.contains("requestedKnown"))
+    requestedKnown = event.value("requestedKnown").toBool();
+  const bool reqInput = requestedKnown
+                            ? requested.value("input").toBool()
+                            : permInput_;
+  const bool reqClipboard = requestedKnown
+                                ? requested.value("clipboard").toBool()
+                                : permClipboard_;
+  const bool reqFile =
+      requestedKnown ? requested.value("file").toBool() : permFile_;
+
+  auto *dialog = new QDialog(this);
+  remoteInviteDialog_ = dialog;
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QStringLiteral("远程协助邀请"));
+  dialog->resize(420, 380);
+  auto *lay = new QVBoxLayout(dialog);
+  QString routeText;
+  for (const auto &d : devices_)
+    if (d.deviceId == peerId)
+      routeText = d.routeText();
+  auto *title = label(
+      QStringLiteral("「%1」请求查看你的屏幕%2")
+          .arg(remotePeerName_,
+               reqInput ? QStringLiteral("并进行操作") : QString()),
+      15, QFont::DemiBold);
+  title->setWordWrap(true);
+  lay->addWidget(title);
+  if (!routeText.isEmpty())
+    lay->addWidget(muted(QStringLiteral("连接模式:%1").arg(routeText), 12));
+  const QString safety = event.value("safetyCode").toString();
+  if (!safety.isEmpty())
+    lay->addWidget(muted(
+        QStringLiteral("安全码 %1,请与对方核对一致后再允许").arg(safety),
+        12));
+  const QString reason = event.value("reason").toString();
+  if (!reason.isEmpty())
+    lay->addWidget(muted(QStringLiteral("对方说明:%1").arg(reason), 12));
+  if (!requestedKnown)
+    lay->addWidget(muted(
+        QStringLiteral("对方申请权限明细未随邀请到达,以下按本机默认"
+                       "预选,请确认后再允许"),
+        12));
+  lay->addWidget(label(QStringLiteral("允许的权限(可收紧):"), 13,
+                       QFont::Medium));
+  auto *viewBox = new QCheckBox(QStringLiteral("查看屏幕"));
+  viewBox->setChecked(true);
+  viewBox->setEnabled(false);
+  auto *inputBox = new QCheckBox(QStringLiteral("操作(鼠标/键盘)"));
+  inputBox->setChecked(reqInput);
+  inputBox->setEnabled(!requestedKnown || reqInput);
+  if (requestedKnown && !reqInput)
+    inputBox->setText(QStringLiteral("操作(对方未申请)"));
+  auto *clipBox = new QCheckBox(QStringLiteral("同步剪贴板"));
+  clipBox->setChecked(reqClipboard);
+  clipBox->setEnabled(!requestedKnown || reqClipboard);
+  if (requestedKnown && !reqClipboard)
+    clipBox->setText(QStringLiteral("同步剪贴板(对方未申请)"));
+  auto *fileBox = new QCheckBox(QStringLiteral("传输文件"));
+  fileBox->setChecked(reqFile);
+  fileBox->setEnabled(!requestedKnown || reqFile);
+  if (requestedKnown && !reqFile)
+    fileBox->setText(QStringLiteral("传输文件(对方未申请)"));
+  lay->addWidget(viewBox);
+  lay->addWidget(inputBox);
+  lay->addWidget(clipBox);
+  lay->addWidget(fileBox);
+  lay->addWidget(muted(QStringLiteral("允许后你可随时在被控界面一键断开"), 12));
+  lay->addStretch();
+  auto *ops = new QHBoxLayout;
+  auto *accept = dlgBtn(QStringLiteral("允许"), true);
+  auto *reject = dlgBtn(QStringLiteral("拒绝"));
+  ops->addWidget(accept);
+  ops->addWidget(reject);
+  lay->addLayout(ops);
+  auto responded = std::make_shared<bool>(false);
+  connect(accept, &QPushButton::clicked, this,
+          [this, dialog, inputBox, clipBox, fileBox, responded] {
+            *responded = true;
+            permInput_ = inputBox->isChecked();
+            permClipboard_ = clipBox->isChecked();
+            permFile_ = fileBox->isChecked();
+            dialog->close();
+            remoteRespond(true);
+          });
+  connect(reject, &QPushButton::clicked, this,
+          [this, dialog, responded] {
+            *responded = true;
+            dialog->close();
+            remoteRespond(false);
+          });
+  connect(dialog, &QDialog::finished, this,
+          [this, dialog, responded] {
+            if (remoteInviteDialog_ == dialog) {
+              remoteInviteDialog_ = nullptr;
+              remoteInvitePeerId_.clear();
+            }
+            if (!*responded && remoteState_ == RemoteState::Incoming)
+              remoteRespond(false);
+          });
+  dialog->show();
+  dialog->raise();
+  dialog->activateWindow();
+}
+
+void MainWindow::syncCallRemoteState() {
+  if (!realMode())
+    return;
+  QString err;
+  const QJsonObject callOut =
+      engine_->call(QStringLiteral("call.state"), {}, &err);
+  if (err.isEmpty()) {
+    const QJsonObject call = callOut.value("call").toObject();
+    const QString state = call.value("state").toString();
+    const QString peerId = call.value("peerId").toString();
+    if (state == QStringLiteral("incoming") && !peerId.isEmpty()) {
+      showIncomingCall(peerId, call.value("video").toBool());
+    } else if (state == QStringLiteral("outgoing") ||
+               state == QStringLiteral("connecting") ||
+               state == QStringLiteral("active")) {
+      if (!callDialog_ &&
+          property("callAutoOpenedFor").toString() != peerId) {
+        setProperty("callAutoOpenedFor", peerId);
+        showCallDialog(peerId, peerName(peerId));
+      }
+    } else if (state == QStringLiteral("idle")) {
+      setProperty("callAutoOpenedFor", QString());
+    }
+  }
+  err.clear();
+  const QJsonObject remoteOut =
+      engine_->call(QStringLiteral("remote.state"), {}, &err);
+  if (!err.isEmpty())
+    return;
+  const QJsonObject remote = remoteOut.value("remote").toObject();
+  const QString state = remote.value("state").toString();
+  const QString peerId = remote.value("peerId").toString();
+  remoteRole_ = remote.value("role").toString();
+  const QJsonObject session =
+      remote.contains("hostSession") &&
+              !remote.value("hostSession").isNull()
+          ? remote.value("hostSession").toObject()
+          : remote.value("controllerSession").toObject();
+  const QJsonObject perms = session.value("permissions").toObject();
+  if (!perms.isEmpty()) {
+    grantedInput_ = perms.value("input").toBool();
+    grantedClipboard_ = perms.value("clipboard").toBool();
+    grantedFile_ = perms.value("file").toBool();
+  }
+  if (state == QStringLiteral("incoming") && !peerId.isEmpty()) {
+    remoteState_ = RemoteState::Incoming;
+    const QJsonObject pending =
+        remote.value("pendingRequest").toObject();
+    QJsonObject event{{"peerId", peerId},
+                      {"peerName", pending.value("peerName").toString()},
+                      {"safetyCode",
+                       pending.value("safetyCode").toString()},
+                      {"requestedKnown", false}};
+    showRemoteInvite(event);
+  } else if (state == QStringLiteral("active")) {
+    remoteState_ = RemoteState::Active;
+    if (!peerId.isEmpty()) {
+      remotePeerId_ = peerId;
+      if (remotePeerName_.isEmpty())
+        remotePeerName_ = peerName(peerId);
+    }
+    if (!remoteWindow_ &&
+        property("remoteAutoOpenedFor").toString() != peerId) {
+      setProperty("remoteAutoOpenedFor", peerId);
+      showRemoteWindow();
+    }
+  } else if (state == QStringLiteral("requesting")) {
+    remoteState_ = RemoteState::Requesting;
+    if (!peerId.isEmpty())
+      remotePeerId_ = peerId;
+  } else if (state == QStringLiteral("idle")) {
+    if (remoteState_ != RemoteState::Incoming)
+      remoteState_ = RemoteState::Idle;
+    setProperty("remoteAutoOpenedFor", QString());
+  }
+}
+
+void MainWindow::showRemoteWindow() {
+  if (remoteWindow_) {
+    remoteWindow_->raise();
+    remoteWindow_->activateWindow();
+    return;
+  }
+  auto *dialog = new QDialog(this);
+  remoteWindow_ = dialog;
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  const bool isController = remoteRole_ != QStringLiteral("host");
+  dialog->setWindowTitle(
+      QStringLiteral("%1 · %2")
+          .arg(isController ? QStringLiteral("远控")
+                            : QStringLiteral("被控"),
+               remotePeerName_.isEmpty() ? peerName(remotePeerId_)
+                                         : remotePeerName_));
+  dialog->resize(980, 720);
+  auto *lay = new QVBoxLayout(dialog);
+
+  QString routeText;
+  for (const auto &d : devices_)
+    if (d.deviceId == remotePeerId_)
+      routeText = d.routeText();
+  auto *head = new QHBoxLayout;
+  auto *status = label(QString(), 14, QFont::DemiBold);
+  head->addWidget(status, 1);
+  if (!routeText.isEmpty())
+    head->addWidget(chip(routeText, pal::kMuted, QColor("#edf1ef")));
+  lay->addLayout(head);
+
+  auto *canvas = new RemoteCanvas(dialog);
+  canvas->inputEnabled = grantedInput_ || permInput_;
+  canvas->onInput = [this](const QJsonObject &event) {
+    remoteSendInput(event);
+  };
+  lay->addWidget(canvas, 1);
+  auto *frameInfo = muted(QString(), 12);
+  lay->addWidget(frameInfo);
+
+  // 工具栏:画质/帧率/剪贴板/文件/断开
+  auto *tools = new QHBoxLayout;
+  auto *quality = new QComboBox;
+  quality->addItems({QStringLiteral("流畅 640×360"),
+                     QStringLiteral("均衡 1280×720"),
+                     QStringLiteral("高清 1920×1080")});
+  quality->setCurrentIndex(1);
+  auto *fpsBox = new QComboBox;
+  fpsBox->addItems({QStringLiteral("15fps"), QStringLiteral("30fps"),
+                    QStringLiteral("60fps")});
+  fpsBox->setCurrentIndex(1);
+  auto applyMedia = [this, quality, fpsBox] {
+    const int fps = fpsBox->currentIndex() == 0   ? 15
+                    : fpsBox->currentIndex() == 2 ? 60
+                                                  : 30;
+    const QSize size = quality->currentIndex() == 0   ? QSize(640, 360)
+                       : quality->currentIndex() == 2 ? QSize(1920, 1080)
+                                                      : QSize(1280, 720);
+    QString err;
+    engine_->call(QStringLiteral("remote.mediaConfigure"),
+                  QJsonObject{{"codec", QStringLiteral("vp8")},
+                              {"allowRawFallback", true},
+                              {"maxFps", fps},
+                              {"width", size.width()},
+                              {"height", size.height()}},
+                  &err);
+    hint(err.isEmpty()
+             ? QStringLiteral("画质/帧率已更新:%1×%2 · %3fps")
+                   .arg(size.width())
+                   .arg(size.height())
+                   .arg(fps)
+             : QStringLiteral("画质设置未生效:%1").arg(err));
+  };
+  connect(quality, &QComboBox::currentIndexChanged, dialog,
+          [applyMedia](int) { applyMedia(); });
+  connect(fpsBox, &QComboBox::currentIndexChanged, dialog,
+          [applyMedia](int) { applyMedia(); });
+  tools->addWidget(quality);
+  tools->addWidget(fpsBox);
+  auto *clipBtn = dlgBtn(QStringLiteral("同步剪贴板"));
+  connect(clipBtn, &QPushButton::clicked, this, [this] {
+    const QString text = QApplication::clipboard()->text();
+    if (text.isEmpty()) {
+      hint(QStringLiteral("本机剪贴板没有文本,未同步"));
+      return;
+    }
+    remoteSendInput(QJsonObject{
+        {"kind", QStringLiteral("clipboard")},
+        {"text", text},
+        {"dataBase64",
+         QString::fromLatin1(text.toUtf8().toBase64())}});
+    hint(QStringLiteral("剪贴板已发送到对方"));
+  });
+  tools->addWidget(clipBtn);
+  auto *fileBtn = dlgBtn(QStringLiteral("发送文件"));
+  connect(fileBtn, &QPushButton::clicked, this, [this, dialog] {
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        dialog, QStringLiteral("发送文件到对方"));
+    for (const QString &path : paths) {
+      QString err;
+      engine_->call(QStringLiteral("transfer.sendFile"),
+                    QJsonObject{{"peerId", remotePeerId_},
+                                {"path", path}},
+                    &err);
+      hint(err.isEmpty()
+               ? QStringLiteral("已发送 %1").arg(QFileInfo(path).fileName())
+               : QStringLiteral("发送失败:%1").arg(err));
+    }
+    if (!paths.isEmpty())
+      refreshAll();
+  });
+  tools->addWidget(fileBtn);
+  tools->addStretch();
+  auto *endBtn = dlgBtn(QStringLiteral("断开"), true);
+  connect(endBtn, &QPushButton::clicked, this, [this, dialog] {
+    remoteEnd();
+    dialog->close();
+  });
+  tools->addWidget(endBtn);
+  lay->addLayout(tools);
+
+  // 权限开关(本机侧门控;授权上限以会话权限为准)
+  auto *perms = new QHBoxLayout;
+  perms->addWidget(label(QStringLiteral("权限:"), 13, QFont::Medium));
+  auto *inputBox = new QCheckBox(QStringLiteral("操作"));
+  inputBox->setChecked(canvas->inputEnabled);
+  auto *clipBox = new QCheckBox(QStringLiteral("剪贴板"));
+  clipBox->setChecked(grantedClipboard_ || permClipboard_);
+  auto *fileBox = new QCheckBox(QStringLiteral("文件"));
+  fileBox->setChecked(grantedFile_ || permFile_);
+  connect(inputBox, &QCheckBox::toggled, this,
+          [this, canvas](bool on) {
+            permInput_ = on;
+            canvas->inputEnabled = on;
+            hint(on ? QStringLiteral("操作已开启(以对方授权为准)")
+                    : QStringLiteral("操作已关闭,仅可查看"));
+          });
+  connect(clipBox, &QCheckBox::toggled, this, [this, clipBtn](bool on) {
+    permClipboard_ = on;
+    clipBtn->setEnabled(on);
+  });
+  connect(fileBox, &QCheckBox::toggled, this, [this, fileBtn](bool on) {
+    permFile_ = on;
+    fileBtn->setEnabled(on);
+  });
+  clipBtn->setEnabled(clipBox->isChecked());
+  fileBtn->setEnabled(fileBox->isChecked());
+  perms->addWidget(inputBox);
+  perms->addWidget(clipBox);
+  perms->addWidget(fileBox);
+  perms->addStretch();
+  perms->addWidget(muted(
+      QStringLiteral("操作:点击/拖动画面 · 滚轮 · 键盘(先点画面聚焦)"),
+      11));
+  lay->addLayout(perms);
+
+  auto refreshStatus = [this, status, canvas, frameInfo, isController] {
+    const QString name = remotePeerName_.isEmpty()
+                             ? peerName(remotePeerId_)
+                             : remotePeerName_;
+    status->setText(
+        remoteState_ == RemoteState::Requesting
+            ? QStringLiteral("等待 %1 授权…(对方会收到邀请弹窗)").arg(name)
+        : remoteState_ == RemoteState::Incoming
+            ? QStringLiteral("%1 请求协助,待你授权").arg(name)
+        : remoteState_ == RemoteState::Active
+            ? (isController
+                   ? QStringLiteral("协助中 · %1").arg(name)
+                   : QStringLiteral("被控中 · %1 正在查看你的屏幕")
+                         .arg(name))
+            : QStringLiteral("未连接"));
+    if (remoteState_ == RemoteState::Active && !isController)
+      canvas->setNote(
+          QStringLiteral("%1 正在查看你的屏幕\n你可随时点「断开」结束")
+              .arg(name));
+    else if (remoteState_ == RemoteState::Requesting)
+      canvas->setNote(QStringLiteral("等待对方授权…"));
+    else if (remoteState_ == RemoteState::Idle)
+      canvas->setNote(QStringLiteral("会话已结束"));
+    if (!canvas->frameSize().isEmpty())
+      frameInfo->setText(QStringLiteral("画面 %1×%2")
+                             .arg(canvas->frameSize().width())
+                             .arg(canvas->frameSize().height()));
+  };
+  refreshStatus();
+
+  // 画面拉帧(主控):间隔随帧率选择,失败原因显示在画布上。
+  auto *timer = new QTimer(dialog);
+  connect(timer, &QTimer::timeout, dialog,
+          [this, canvas, frameInfo, fpsBox, refreshStatus] {
+            refreshStatus();
+            if (remoteState_ != RemoteState::Active ||
+                remoteRole_ == QStringLiteral("host"))
+              return;
+            QString err;
+            const QJsonObject out = engine_->call(
+                QStringLiteral("remote.frameLatest"),
+                QJsonObject{{"peerId", remotePeerId_}}, &err);
+            if (!err.isEmpty()) {
+              canvas->setNote(
+                  QStringLiteral("画面暂不可用:%1\n键鼠事件仍可发出")
+                      .arg(err));
+              return;
+            }
+            const QJsonObject frame = out.value("frame").toObject();
+            if (frame.isEmpty()) {
+              canvas->setNote(QStringLiteral("等待对方第一帧画面…"));
+              return;
+            }
+            const QByteArray bytes = QByteArray::fromBase64(
+                frame.value("dataBase64").toString().toLatin1());
+            const QString format = frame.value("format").toString();
+            const int fw = frame.value("width").toInt();
+            const int fh = frame.value("height").toInt();
+            QPixmap pixmap;
+            if ((format == QStringLiteral("raw") ||
+                 format == QStringLiteral("bgra")) &&
+                fw > 0 && fh > 0 && bytes.size() >= fw * fh * 4) {
+              const QImage image(
+                  reinterpret_cast<const uchar *>(bytes.constData()), fw,
+                  fh, fw * 4, QImage::Format_ARGB32);
+              pixmap = QPixmap::fromImage(image.copy());
+            } else if (!pixmap.loadFromData(bytes)) {
+              canvas->setNote(
+                  QStringLiteral("收到帧但暂不可解码(format=%1,%2 字节);"
+                                 "键鼠事件仍可发出")
+                      .arg(format)
+                      .arg(bytes.size()));
+              return;
+            }
+            canvas->setFrame(pixmap);
+            frameInfo->setText(QStringLiteral("画面 %1×%2 · %3")
+                                   .arg(fw)
+                                   .arg(fh)
+                                   .arg(format));
+          });
+  timer->start(100);
+  connect(dialog, &QDialog::finished, this, [this, dialog] {
+    if (remoteWindow_ == dialog)
+      remoteWindow_ = nullptr;
+    QString err;
+    engine_->call(QStringLiteral("remote.frameStop"),
+                  QJsonObject{{"peerId", remotePeerId_}}, &err);
+  });
+  dialog->show();
+  dialog->raise();
+  dialog->activateWindow();
+  canvas->setFocus();
+}
+
+void MainWindow::showMediaPreview(const QVector<MediaItem> &items,
+                                  int index) {
+  if (items.isEmpty())
+    return;
+  auto *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(QStringLiteral("预览"));
+  dialog->setStyleSheet(QStringLiteral("background:#000000;color:#ffffff;"));
+  auto *lay = new QVBoxLayout(dialog);
+  lay->setContentsMargins(0, 0, 0, 0);
+  lay->setSpacing(0);
+
+  // 顶栏:左关闭,中计数,右感叹号(点开才显示信息参数)
+  auto *top = new QHBoxLayout;
+  top->setContentsMargins(10, 8, 10, 8);
+  auto *closeBtn = new QPushButton(QStringLiteral("✕"));
+  closeBtn->setStyleSheet(
+      QStringLiteral("background:transparent;border:none;color:#ffffff;"
+                     "font-size:18px;padding:4px 10px;"));
+  auto *counter = new QLabel;
+  counter->setStyleSheet(QStringLiteral("color:#ffffff;"));
+  counter->setAlignment(Qt::AlignCenter);
+  auto *infoBtn = new QPushButton(QStringLiteral("!"));
+  infoBtn->setToolTip(QStringLiteral("查看信息参数"));
+  infoBtn->setFixedSize(34, 34);
+  infoBtn->setStyleSheet(
+      QStringLiteral("background:rgba(255,255,255,0.18);color:#ffffff;"
+                     "border:1px solid rgba(255,255,255,0.55);"
+                     "border-radius:17px;font-size:18px;font-weight:700;"));
+  top->addWidget(closeBtn);
+  top->addWidget(counter, 1);
+  top->addWidget(infoBtn);
+  lay->addLayout(top);
+  connect(closeBtn, &QPushButton::clicked, dialog, &QDialog::close);
+
+  auto *stackHost = new QWidget;
+  auto *stackLay = new QVBoxLayout(stackHost);
+  stackLay->setContentsMargins(0, 0, 0, 0);
+  lay->addWidget(stackHost, 1);
+
+  auto *nav = new QHBoxLayout;
+  nav->setContentsMargins(12, 8, 12, 12);
+  auto *prevBtn = dlgBtn(QStringLiteral("‹ 上一张"));
+  auto *nextBtn = dlgBtn(QStringLiteral("下一张 ›"));
+  nav->addWidget(prevBtn);
+  nav->addStretch();
+  nav->addWidget(nextBtn);
+  if (items.size() > 1)
+    lay->addLayout(nav);
+
+  // 信息参数面板(默认隐藏,感叹号点开才显示)
+  auto *infoPanel = new QWidget;
+  infoPanel->setStyleSheet(
+      QStringLiteral("background:rgba(20,20,20,0.92);color:#ffffff;"));
+  auto *infoLay = new QVBoxLayout(infoPanel);
+  auto *infoText = new QLabel;
+  infoText->setStyleSheet(QStringLiteral("color:#ffffff;"));
+  infoText->setWordWrap(true);
+  infoText->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  infoLay->addWidget(infoText);
+  auto *infoOps = new QHBoxLayout;
+  auto *forwardBtn = dlgBtn(QStringLiteral("转发"), true);
+  auto *decryptBtn = dlgBtn(QStringLiteral("解密导出"));
+  infoOps->addWidget(forwardBtn);
+  infoOps->addWidget(decryptBtn);
+  infoOps->addStretch();
+  infoLay->addLayout(infoOps);
+  infoPanel->hide();
+  lay->addWidget(infoPanel);
+  connect(infoBtn, &QPushButton::clicked, dialog,
+          [infoPanel] { infoPanel->setVisible(!infoPanel->isVisible()); });
+
+  auto current = std::make_shared<int>(
+      qBound(0, index, int(items.size()) - 1));
+  auto showItem = std::make_shared<std::function<void(int)>>();
+  *showItem = [this, dialog, stackLay, counter, infoText, items, current,
+               showItem](int idx) {
+    *current = qBound(0, idx, int(items.size()) - 1);
+    const MediaItem &item = items[*current];
+    counter->setText(items.size() > 1
+                         ? QStringLiteral("%1 / %2")
+                               .arg(*current + 1)
+                               .arg(items.size())
+                         : QString());
+    while (QLayoutItem *child = stackLay->takeAt(0)) {
+      if (QWidget *w = child->widget())
+        w->deleteLater();
+      delete child;
+    }
+    const bool exists =
+        !item.path.isEmpty() && QFileInfo::exists(item.path) &&
+        !item.path.endsWith(QStringLiteral(".llenc"));
+    QString dims;
+    if (!exists) {
+      auto *box = new QWidget;
+      auto *bl = new QVBoxLayout(box);
+      bl->setAlignment(Qt::AlignCenter);
+      auto *msg = new QLabel(
+          item.path.endsWith(QStringLiteral(".llenc"))
+              ? QStringLiteral("该文件为旧保险库加密文件,点右上角 ! "
+                               "解密导出后查看")
+              : item.isVideo()
+                    ? QStringLiteral("视频尚未下载到本机")
+                    : QStringLiteral("图片尚未下载到本机"));
+      msg->setStyleSheet(QStringLiteral("color:#ffffff;font-size:16px;"));
+      msg->setAlignment(Qt::AlignCenter);
+      bl->addWidget(msg);
+      auto *sub = new QLabel(
+          QStringLiteral("%1 · %2").arg(item.name, item.state));
+      sub->setStyleSheet(QStringLiteral("color:#bbbbbb;"));
+      sub->setAlignment(Qt::AlignCenter);
+      bl->addWidget(sub);
+      if (item.received && !item.done && !item.msgId.isEmpty()) {
+        auto *receive = dlgBtn(QStringLiteral("接收文件"), true);
+        connect(receive, &QPushButton::clicked, this,
+                [this, item] {
+                  QString err;
+                  engine_->call(
+                      QStringLiteral("transfer.receiveFile"),
+                      QJsonObject{{"peerId", item.peerId},
+                                  {"msgId", item.msgId}},
+                      &err);
+                  hint(err.isEmpty()
+                           ? QStringLiteral("已开始接收,收完后重新打开预览")
+                           : QStringLiteral("接收失败:%1").arg(err));
+                  refreshAll();
+                });
+        bl->addWidget(receive, 0, Qt::AlignCenter);
+      }
+      stackLay->addWidget(box);
+    } else if (item.isVideo()) {
+#ifdef LL_HAVE_QT_MULTIMEDIA
+      auto *box = new QWidget;
+      auto *bl = new QVBoxLayout(box);
+      auto *videoWidget = new QVideoWidget(box);
+      auto *player = new QMediaPlayer(box);
+      player->setVideoOutput(videoWidget);
+      player->setAudioOutput(new QAudioOutput(player));
+      player->setSource(QUrl::fromLocalFile(item.path));
+      bl->addWidget(videoWidget, 1);
+      auto *controls = new QHBoxLayout;
+      auto *playBtn = dlgBtn(QStringLiteral("暂停"));
+      auto *slider = new QSlider(Qt::Horizontal);
+      slider->setRange(0, 0);
+      connect(playBtn, &QPushButton::clicked, player,
+              [player, playBtn] {
+                if (player->playbackState() ==
+                    QMediaPlayer::PlayingState) {
+                  player->pause();
+                  playBtn->setText(QStringLiteral("播放"));
+                } else {
+                  player->play();
+                  playBtn->setText(QStringLiteral("暂停"));
+                }
+              });
+      connect(player, &QMediaPlayer::durationChanged, slider,
+              [slider](qint64 dur) { slider->setRange(0, int(dur)); });
+      connect(player, &QMediaPlayer::positionChanged, slider,
+              [slider](qint64 pos) {
+                if (!slider->isSliderDown())
+                  slider->setValue(int(pos));
+              });
+      connect(slider, &QSlider::sliderMoved, player,
+              [player](int pos) { player->setPosition(pos); });
+      controls->addWidget(playBtn);
+      controls->addWidget(slider, 1);
+      bl->addLayout(controls);
+      stackLay->addWidget(box);
+      player->play();
+      dims = QStringLiteral("%1×%2")
+                 .arg(videoWidget->width())
+                 .arg(videoWidget->height());
+#else
+      auto *box = new QWidget;
+      auto *bl = new QVBoxLayout(box);
+      bl->setAlignment(Qt::AlignCenter);
+      auto *msg = new QLabel(QStringLiteral(
+          "当前构建未带 Qt Multimedia,无法内嵌播放视频"));
+      msg->setStyleSheet(QStringLiteral("color:#ffffff;font-size:15px;"));
+      msg->setAlignment(Qt::AlignCenter);
+      bl->addWidget(msg);
+      auto *open = dlgBtn(QStringLiteral("用系统播放器打开"), true);
+      connect(open, &QPushButton::clicked, this, [item] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(item.path));
+      });
+      bl->addWidget(open, 0, Qt::AlignCenter);
+      stackLay->addWidget(box);
+#endif
+    } else {
+      auto *canvas = new MediaCanvas;
+      const QPixmap pix(item.path);
+      canvas->setPixmap(pix);
+      if (!pix.isNull())
+        dims = QStringLiteral("%1×%2").arg(pix.width()).arg(pix.height());
+      canvas->onSwipe = [showItem, current](int dir) {
+        (*showItem)(*current + dir);
+      };
+      stackLay->addWidget(canvas);
+      canvas->setFocus();
+    }
+    const qint64 size = item.size >= 0
+                            ? item.size
+                            : (exists ? QFileInfo(item.path).size() : -1);
+    infoText->setText(
+        QStringLiteral("%1\n类型:%2\n大小:%3\n尺寸:%4\n状态:%5\n"
+                       "对方:%6\n时间:%7\n本机路径:%8")
+            .arg(item.name,
+                 item.isVideo() ? QStringLiteral("视频")
+                                : QStringLiteral("图片"),
+                 formatBytesQt(size),
+                 dims.isEmpty() ? QStringLiteral("—") : dims, item.state,
+                 item.peer, item.time,
+                 exists ? item.path : QStringLiteral("未下载到本机")));
+  };
+  connect(forwardBtn, &QPushButton::clicked, this,
+          [this, items, current] {
+            forwardFile(items[*current].path, QString());
+          });
+  connect(decryptBtn, &QPushButton::clicked, this,
+          [this, items, current] {
+            const MediaItem &item = items[*current];
+            if (item.path.endsWith(QStringLiteral(".llenc")))
+              decryptExportFile(item.path, item.name);
+            else
+              hint(QStringLiteral("该文件为明文原名,可直接打开"));
+          });
+  connect(prevBtn, &QPushButton::clicked, dialog,
+          [showItem, current] { (*showItem)(*current - 1); });
+  connect(nextBtn, &QPushButton::clicked, dialog,
+          [showItem, current] { (*showItem)(*current + 1); });
+  auto *leftKey = new QShortcut(QKeySequence(Qt::Key_Left), dialog);
+  connect(leftKey, &QShortcut::activated, dialog,
+          [showItem, current] { (*showItem)(*current - 1); });
+  auto *rightKey = new QShortcut(QKeySequence(Qt::Key_Right), dialog);
+  connect(rightKey, &QShortcut::activated, dialog,
+          [showItem, current] { (*showItem)(*current + 1); });
+  (*showItem)(*current);
+  dialog->showFullScreen();
+}
 
 void MainWindow::showCallDialog(const QString &peerId,
                                 const QString &peerName) {
+  if (callDialog_) {
+    callDialog_->raise();
+    callDialog_->activateWindow();
+    return;
+  }
   auto *dialog = new QDialog(this);
+  callDialog_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowTitle(QStringLiteral("通话 · %1").arg(peerName));
-  dialog->resize(380, 300);
+  dialog->resize(420, 380);
   auto *lay = new QVBoxLayout(dialog);
+  auto *nameLabel = label(peerName, 20, QFont::DemiBold);
+  nameLabel->setAlignment(Qt::AlignCenter);
+  lay->addWidget(nameLabel);
+  QString routeText;
+  for (const auto &d : devices_)
+    if (d.deviceId == peerId)
+      routeText = d.routeText();
+  if (!routeText.isEmpty()) {
+    auto *route = muted(QStringLiteral("连接模式:%1").arg(routeText), 12);
+    route->setAlignment(Qt::AlignCenter);
+    lay->addWidget(route);
+  }
   auto *stateLabel = new QLabel(QStringLiteral("未通话"));
   stateLabel->setAlignment(Qt::AlignCenter);
   stateLabel->setWordWrap(true);
   lay->addWidget(stateLabel, 1);
-  auto refreshState = [this, stateLabel, peerId] {
+
+  auto *ops = new QHBoxLayout;
+  auto *voice = dlgBtn(QStringLiteral("语音通话"), true);
+  auto *video = dlgBtn(QStringLiteral("视频通话"));
+  auto *accept = dlgBtn(QStringLiteral("接听"), true);
+  auto *reject = dlgBtn(QStringLiteral("拒绝"));
+  auto *mute = dlgBtn(QStringLiteral("静音"));
+  auto *camera = dlgBtn(QStringLiteral("关闭摄像头"));
+  auto *hangup = dlgBtn(QStringLiteral("挂断"));
+  ops->addWidget(voice);
+  ops->addWidget(video);
+  ops->addWidget(accept);
+  ops->addWidget(reject);
+  ops->addWidget(mute);
+  ops->addWidget(camera);
+  ops->addWidget(hangup);
+  lay->addLayout(ops);
+
+  auto refreshState = [this, stateLabel, voice, video, accept, reject,
+                       mute, camera, hangup, peerId] {
     if (!realMode()) {
       stateLabel->setText(QStringLiteral("内核未连接,无法通话"));
+      voice->setEnabled(false);
+      video->setEnabled(false);
+      accept->hide();
+      reject->hide();
+      mute->hide();
+      camera->hide();
+      hangup->hide();
       return;
     }
     QString err;
     const QJsonObject out =
         engine_->call(QStringLiteral("call.state"), {}, &err);
     if (!err.isEmpty()) {
-      stateLabel->setText(
-          QStringLiteral("通话暂不可用:%1\n"
-                         "(约定 call.* facade,内核接入后自动可用)")
-              .arg(err));
+      stateLabel->setText(QStringLiteral("通话暂不可用:%1").arg(err));
       return;
     }
     const QJsonObject call = out.value(QStringLiteral("call")).toObject();
     const QString state =
         call.value("state").toString(QStringLiteral("idle"));
-    stateLabel->setText(
-        state == QStringLiteral("idle")      ? QStringLiteral("未通话")
-        : state == QStringLiteral("calling") ? QStringLiteral("呼叫中…")
-        : state == QStringLiteral("ringing") ? QStringLiteral("对方来电…")
-        : state == QStringLiteral("active")  ? QStringLiteral("通话中")
-                                             : QStringLiteral("状态:%1")
-                                                   .arg(state));
+    const bool isVideo = call.value("video").toBool();
+    const bool muted = call.value("muted").toBool();
+    const bool cameraOff = call.value("cameraOff").toBool();
+    const QString reason = call.value("lastReason").toString();
+    QString text;
+    if (state == QStringLiteral("idle"))
+      text = reason.isEmpty()
+                 ? QStringLiteral("选择语音或视频通话")
+                 : callReasonText(reason);
+    else if (state == QStringLiteral("outgoing"))
+      text = QStringLiteral("正在呼叫,等待对方接听…");
+    else if (state == QStringLiteral("incoming"))
+      text = isVideo ? QStringLiteral("对方请求视频通话")
+                     : QStringLiteral("对方请求语音通话");
+    else if (state == QStringLiteral("connecting"))
+      text = QStringLiteral("对方已接听,正在建立连接…");
+    else if (state == QStringLiteral("active")) {
+      const qint64 since =
+          call.value("startedAtMs").toVariant().toLongLong();
+      if (since > 0) {
+        const qint64 sec =
+            qMax<qint64>(0, (QDateTime::currentMSecsSinceEpoch() - since) /
+                                1000);
+        text = QStringLiteral("通话中 %1:%2")
+                   .arg(sec / 60, 2, 10, QLatin1Char('0'))
+                   .arg(sec % 60, 2, 10, QLatin1Char('0'));
+      } else {
+        text = QStringLiteral("通话中");
+      }
+      if (muted)
+        text += QStringLiteral(" · 已静音");
+      if (isVideo && cameraOff)
+        text += QStringLiteral(" · 摄像头已关");
+    } else {
+      text = QStringLiteral("状态:%1").arg(state);
+    }
+    stateLabel->setText(text);
+    const bool idle = state == QStringLiteral("idle");
+    const bool incoming = state == QStringLiteral("incoming");
+    voice->setVisible(idle);
+    video->setVisible(idle);
+    accept->setVisible(incoming);
+    reject->setVisible(incoming);
+    mute->setVisible(!idle && !incoming);
+    camera->setVisible(!idle && !incoming);
+    hangup->setVisible(!idle && !incoming);
+    mute->setText(muted ? QStringLiteral("取消静音")
+                        : QStringLiteral("静音"));
+    camera->setText(cameraOff ? QStringLiteral("打开摄像头")
+                              : QStringLiteral("关闭摄像头"));
+    Q_UNUSED(peerId);
   };
   refreshState();
   auto *timer = new QTimer(dialog);
   connect(timer, &QTimer::timeout, dialog, refreshState);
   timer->start(1000);
-  auto *ops = new QHBoxLayout;
-  auto *voice = new QPushButton(QStringLiteral("语音通话"));
-  auto *video = new QPushButton(QStringLiteral("视频通话"));
-  auto *hangup = new QPushButton(QStringLiteral("挂断"));
+
   auto dial = [this, peerId, stateLabel, refreshState](bool withVideo) {
     if (!realMode()) {
       stateLabel->setText(QStringLiteral("内核未连接,无法通话"));
       return;
     }
     QString err;
-    engine_->call(QStringLiteral("call.request"),
-                  QJsonObject{{"peerId", peerId}, {"video", withVideo}},
-                  &err);
-    if (!err.isEmpty())
+    const QJsonObject out = engine_->call(
+        QStringLiteral("call.request"),
+        QJsonObject{{"peerId", peerId}, {"video", withVideo}}, &err);
+    if (!err.isEmpty()) {
       stateLabel->setText(QStringLiteral("拨打失败:%1").arg(err));
+      return;
+    }
+    if (!out.value("transportRouted").toBool(true))
+      stateLabel->setText(
+          QStringLiteral("呼叫信令已排队:中转未连接,对方可能收不到"));
     refreshState();
   };
   connect(voice, &QPushButton::clicked, dialog,
           [dial] { dial(false); });
   connect(video, &QPushButton::clicked, dialog,
           [dial] { dial(true); });
-  connect(hangup, &QPushButton::clicked, dialog,
+  connect(accept, &QPushButton::clicked, this,
+          [this, peerId, stateLabel, refreshState] {
+            QString err;
+            engine_->call(QStringLiteral("call.respond"),
+                          QJsonObject{{"peerId", peerId},
+                                      {"accept", true}},
+                          &err);
+            if (!err.isEmpty())
+              stateLabel->setText(
+                  QStringLiteral("接听未发出:%1").arg(err));
+            refreshState();
+          });
+  connect(reject, &QPushButton::clicked, this,
+          [this, peerId, stateLabel, refreshState] {
+            QString err;
+            engine_->call(QStringLiteral("call.respond"),
+                          QJsonObject{{"peerId", peerId},
+                                      {"accept", false}},
+                          &err);
+            if (!err.isEmpty())
+              stateLabel->setText(
+                  QStringLiteral("拒绝未发出:%1").arg(err));
+            refreshState();
+          });
+  connect(mute, &QPushButton::clicked, this,
+          [this, stateLabel, refreshState] {
+            QString err;
+            const QJsonObject out =
+                engine_->call(QStringLiteral("call.state"), {}, &err);
+            const bool muted = out.value("call")
+                                   .toObject()
+                                   .value("muted")
+                                   .toBool();
+            engine_->call(QStringLiteral("call.setMuted"),
+                          QJsonObject{{"muted", !muted}}, &err);
+            if (!err.isEmpty())
+              stateLabel->setText(
+                  QStringLiteral("静音切换未生效:%1").arg(err));
+            refreshState();
+          });
+  connect(camera, &QPushButton::clicked, this,
+          [this, stateLabel, refreshState] {
+            QString err;
+            const QJsonObject out =
+                engine_->call(QStringLiteral("call.state"), {}, &err);
+            const bool off = out.value("call")
+                                 .toObject()
+                                 .value("cameraOff")
+                                 .toBool();
+            engine_->call(QStringLiteral("call.setCameraOff"),
+                          QJsonObject{{"cameraOff", !off}}, &err);
+            if (!err.isEmpty())
+              stateLabel->setText(
+                  QStringLiteral("摄像头切换未生效:%1").arg(err));
+            refreshState();
+          });
+  connect(hangup, &QPushButton::clicked, this,
           [this, peerId, stateLabel, refreshState] {
             QString err;
             engine_->call(QStringLiteral("call.end"),
                           QJsonObject{{"peerId", peerId}}, &err);
             if (!err.isEmpty())
-              stateLabel->setText(QStringLiteral("挂断失败:%1").arg(err));
+              stateLabel->setText(
+                  QStringLiteral("挂断信令未发出:%1(本地状态以内核为准)")
+                      .arg(err));
             refreshState();
           });
-  ops->addWidget(voice);
-  ops->addWidget(video);
-  ops->addWidget(hangup);
-  lay->addLayout(ops);
+  connect(dialog, &QDialog::finished, this, [this, dialog] {
+    if (callDialog_ == dialog)
+      callDialog_ = nullptr;
+  });
   dialog->show();
+  dialog->raise();
+  dialog->activateWindow();
+}
+
+void MainWindow::showForwardPicker(
+    const QString &title,
+    const std::function<void(const Conversation &)> &onPick) {
+  if (!realMode()) {
+    hint(QStringLiteral("内核未连接,无法转发"));
+    return;
+  }
+  if (conversations_.isEmpty()) {
+    hint(QStringLiteral("暂无其他会话,先配对设备或建群"));
+    return;
+  }
+  auto *dialog = new QDialog(this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  dialog->setWindowTitle(title);
+  dialog->resize(380, 420);
+  auto *lay = new QVBoxLayout(dialog);
+  lay->addWidget(label(QStringLiteral("转发到其他会话/设备:"), 14,
+                       QFont::DemiBold));
+  auto *scroll = new QScrollArea;
+  scroll->setWidgetResizable(true);
+  auto *host = new QWidget;
+  auto *hl = new QVBoxLayout(host);
+  for (const Conversation &conv : conversations_) {
+    auto *row = new ClickableFrame;
+    row->setObjectName(QStringLiteral("row"));
+    auto *rl = hbox(row, 0, 10);
+    rl->setContentsMargins(10, 9, 10, 9);
+    rl->addWidget(new Avatar(conv.name, 36));
+    auto *texts = new QVBoxLayout;
+    texts->setSpacing(1);
+    texts->addWidget(label(conv.name, 13, QFont::DemiBold));
+    QString sub = conv.group ? QStringLiteral("群聊") : QString();
+    if (!conv.group) {
+      for (const auto &d : devices_)
+        if (d.deviceId == conv.peerId)
+          sub = d.routeText();
+    }
+    texts->addWidget(muted(sub, 11));
+    rl->addLayout(texts, 1);
+    hl->addWidget(row);
+    const Conversation target = conv;
+    connect(row, &ClickableFrame::clicked, this,
+            [this, dialog, target, onPick] {
+              dialog->close();
+              onPick(target);
+            });
+  }
+  hl->addStretch();
+  scroll->setWidget(host);
+  lay->addWidget(scroll, 1);
+  auto *cancel = dlgBtn(QStringLiteral("取消"));
+  connect(cancel, &QPushButton::clicked, dialog, &QDialog::close);
+  lay->addWidget(cancel, 0, Qt::AlignRight);
+  dialog->show();
+}
+
+void MainWindow::forwardText(const QString &text) {
+  if (text.isEmpty()) {
+    hint(QStringLiteral("空消息无法转发"));
+    return;
+  }
+  showForwardPicker(QStringLiteral("转发消息"),
+                    [this, text](const Conversation &target) {
+                      QString err;
+                      if (target.group) {
+                        engine_->call(
+                            QStringLiteral("sync.sendGroupText"),
+                            QJsonObject{{"groupId", target.groupId},
+                                        {"text", text}},
+                            &err);
+                      } else {
+                        engine_->call(
+                            QStringLiteral("sync.sendText"),
+                            QJsonObject{{"peerId", target.peerId},
+                                        {"text", text}},
+                            &err);
+                      }
+                      hint(err.isEmpty()
+                               ? QStringLiteral("已转发到「%1」")
+                                     .arg(target.name)
+                               : QStringLiteral("转发失败:%1").arg(err));
+                      refreshAll();
+                    });
+}
+
+void MainWindow::forwardFile(const QString &path, const QString &caption) {
+  if (path.isEmpty() || !QFileInfo::exists(path)) {
+    hint(QStringLiteral("文件尚未下载到本机,先接收完成再转发"));
+    return;
+  }
+  showForwardPicker(
+      QStringLiteral("转发文件"),
+      [this, path, caption](const Conversation &target) {
+        QJsonObject fields{{"path", path}};
+        if (target.group)
+          fields.insert(QStringLiteral("groupId"), target.groupId);
+        else
+          fields.insert(QStringLiteral("peerId"), target.peerId);
+        if (!caption.isEmpty())
+          fields.insert(QStringLiteral("caption"), caption);
+        QString err;
+        engine_->call(QStringLiteral("transfer.sendFile"), fields, &err);
+        hint(err.isEmpty()
+                 ? QStringLiteral("已转发到「%1」").arg(target.name)
+                 : QStringLiteral("转发失败:%1").arg(err));
+        refreshAll();
+      });
+}
+
+void MainWindow::decryptExportFile(const QString &encPath,
+                                   const QString &originalName) {
+  if (!engine_->isOpen()) {
+    hint(QStringLiteral("内核未连接,无法解密导出"));
+    return;
+  }
+  QString name = originalName;
+  if (name.isEmpty())
+    name = QFileInfo(encPath).fileName();
+  if (name.endsWith(QStringLiteral(".llenc")))
+    name.chop(6);
+  const QString path = QFileDialog::getSaveFileName(
+      this, QStringLiteral("解密导出为明文原名"),
+      QDir(QStandardPaths::writableLocation(
+               QStandardPaths::DocumentsLocation))
+          .filePath(name));
+  if (path.isEmpty())
+    return;
+  QString err;
+  if (!engine_->vaultDecryptFile(encPath, path, &err)) {
+    QMessageBox::warning(this, QStringLiteral("解密导出"), err);
+    return;
+  }
+  hint(QStringLiteral("已解密导出:%1").arg(path));
+  QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }

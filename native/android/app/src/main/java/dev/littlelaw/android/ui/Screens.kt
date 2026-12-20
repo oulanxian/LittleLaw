@@ -8,6 +8,8 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -407,6 +410,11 @@ private fun ConversationRow(
             )
         }
         Column(horizontalAlignment = Alignment.End) {
+            if (!item.isGroup) {
+                RouteBadge(
+                    state.peers.firstOrNull { it.deviceId == item.peerId },
+                )
+            }
             if (item.atMs > 0) {
                 Text(
                     formatTimeMs(item.atMs),
@@ -554,15 +562,7 @@ private fun PeerRow(peer: PeerInfo, onClick: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Text(
-            peer.linkText,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (peer.online) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        )
+        RouteBadge(peer)
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
 }
@@ -591,7 +591,9 @@ fun DeviceDetailScreen(
                 .padding(end = 12.dp),
                 color = MaterialTheme.colorScheme.primary)
             Text(current.displayName, style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold)
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f))
+            RouteBadge(current)
         }
 
         SectionTitle("协作")
@@ -606,16 +608,33 @@ fun DeviceDetailScreen(
         }
         ListRow("远程协助", "申请查看/控制") { onOpenAssist(current) }
         var showCall by remember { mutableStateOf(false) }
-        ListRow("语音/视频通话", "端到端加密通话") { showCall = true }
+        ListRow("语音/视频通话", "端到端加密通话 · ${current.routeText}") {
+            showCall = true
+        }
         if (showCall) {
-            CallDialog(
-                peer = current,
-                repository = repository,
-                onDismiss = { showCall = false },
-            )
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { showCall = false },
+                properties = androidx.compose.ui.window.DialogProperties(
+                    usePlatformDefaultWidth = false,
+                ),
+            ) {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        MaterialTheme.colorScheme.background,
+                    ),
+                ) {
+                    CallScreen(
+                        peer = current,
+                        ready = state as? EngineState.Ready,
+                        repository = repository,
+                        onClose = { showCall = false },
+                    )
+                }
+            }
         }
 
         SectionTitle("连接详情")
+        ListRow("连接模式", current.routeText)
         ListRow("链路", current.linkText)
         ListRow("平台", current.platform.ifEmpty { "未知" })
         if (current.deviceModel.isNotEmpty()) {
@@ -663,93 +682,6 @@ fun DeviceDetailScreen(
             },
         )
     }
-}
-
-/**
- * 通话弹层:语音/视频发起(call.request)、状态(call.state)、
- * 挂断(call.end)。内核尚未提供 call.* 时如实展示内核报错,
- * 不假装已拨通;麦克风权限拨打前运行时申请。
- */
-@Composable
-private fun CallDialog(
-    peer: PeerInfo,
-    repository: EngineRepository,
-    onDismiss: () -> Unit,
-) {
-    val context = LocalContext.current
-    val callState by repository.callState.collectAsState()
-    var pendingVideo by remember { mutableStateOf<Boolean?>(null) }
-    val micLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        val video = pendingVideo
-        pendingVideo = null
-        if (granted && video != null) {
-            repository.callRequest(peer, video)
-        } else if (!granted) {
-            repository.refreshCallState()
-        }
-    }
-    LaunchedEffect(Unit) { repository.refreshCallState() }
-    fun startCall(video: Boolean) {
-        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
-            context, android.Manifest.permission.RECORD_AUDIO,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            repository.callRequest(peer, video)
-        } else {
-            pendingVideo = video
-            micLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-        }
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("与 ${peer.displayName} 通话") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    when (callState.state) {
-                        "requesting" -> "正在呼叫,等待对方接听…"
-                        "incoming" -> "对方请求通话"
-                        "active" -> "通话中"
-                        else -> if (callState.unavailable != null) {
-                            "通话暂不可用:${callState.unavailable}"
-                        } else {
-                            "选择语音或视频通话"
-                        }
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (!peer.online) {
-                    Text(
-                        "对方当前离线,呼叫可能无法接通",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            if (callState.state == "idle") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { startCall(false) }) {
-                        Text("语音通话")
-                    }
-                    TextButton(onClick = { startCall(true) }) {
-                        Text("视频通话")
-                    }
-                }
-            } else {
-                TextButton(onClick = {
-                    repository.callEnd(peer.deviceId)
-                    onDismiss()
-                }) { Text("挂断") }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        },
-    )
 }
 
 // ---------------------------------------------------------------- 消息
@@ -949,9 +881,19 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val ready = state as? EngineState.Ready
     // 会话摘要变化(新消息事件驱动 refresh)时重拉记录。
-    val summaryStamp = ready?.conversations
+    // 摘要变化或本会话文件状态变化(传输终态)时重拉记录:
+    // 此前只看摘要,最后一个文件收完 fileState 已变但摘要不变,
+    // 气泡停在旧状态/0%,要发下一个才被带刷新。
+    val fileStateStamp = ready?.fileMessages
+        ?.filter { it.convId == conversation.convId }
+        ?.joinToString(",") { "${it.msgId}:${it.fileState}" } ?: ""
+    val summaryStamp = (ready?.conversations
         ?.firstOrNull { it.convId == conversation.convId }
-        ?.let { "${it.atMs}-${it.unread}-${it.preview}" } ?: ""
+        ?.let { "${it.atMs}-${it.unread}-${it.preview}" } ?: "") +
+        "|" + fileStateStamp
+    var previewIndex by remember(conversation.convId) {
+        mutableStateOf<Int?>(null)
+    }
 
     fun reload() {
         repository.loadMessages(conversation) { loaded, error ->
@@ -994,6 +936,13 @@ fun ChatScreen(
                 color = MaterialTheme.colorScheme.primary)
             Text(conversation.name, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold)
+            if (!conversation.isGroup) {
+                Spacer(Modifier.width(8.dp))
+                RouteBadge(
+                    ready?.peers
+                        ?.firstOrNull { it.deviceId == conversation.peerId },
+                )
+            }
             Spacer(Modifier.weight(1f))
             var showCall by remember { mutableStateOf(false) }
             var showGroupActions by remember { mutableStateOf(false) }
@@ -1020,11 +969,26 @@ fun ChatScreen(
             Text("端到端加密", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (showCall && peer != null) {
-                CallDialog(
-                    peer = peer,
-                    repository = repository,
-                    onDismiss = { showCall = false },
-                )
+                androidx.compose.ui.window.Dialog(
+                    onDismissRequest = { showCall = false },
+                    properties =
+                        androidx.compose.ui.window.DialogProperties(
+                            usePlatformDefaultWidth = false,
+                        ),
+                ) {
+                    Box(
+                        Modifier.fillMaxSize().background(
+                            MaterialTheme.colorScheme.background,
+                        ),
+                    ) {
+                        CallScreen(
+                            peer = peer,
+                            ready = ready,
+                            repository = repository,
+                            onClose = { showCall = false },
+                        )
+                    }
+                }
             }
             if (showGroupActions && conversation.groupId != null) {
                 GroupActionsDialog(
@@ -1059,9 +1023,16 @@ fun ChatScreen(
                 item { EmptyState("还没有消息,发一条消息开始协作") }
             }
             items(messages, key = { it.msgId }) { message ->
-                MessageBubble(message, conversation, ready) {
-                    actionMessage = message
-                }
+                MessageBubble(
+                    message, conversation, ready,
+                    onClick = { actionMessage = message },
+                    onMediaClick = {
+                        val media = messages.filter { it.isMedia() }
+                        previewIndex = media.indexOfFirst {
+                            it.msgId == message.msgId
+                        }.takeIf { it >= 0 }
+                    },
+                )
             }
         }
 
@@ -1103,12 +1074,24 @@ fun ChatScreen(
             ) { Text(if (sending) "发送中" else "发送") }
         }
     }
+    previewIndex?.let { index ->
+        MediaPreviewDialog(
+            media = messages.filter { it.isMedia() },
+            initialIndex = index,
+            ready = ready,
+            repository = repository,
+            onDismiss = { previewIndex = null },
+            onNotice = onNotice,
+        )
+    }
     actionMessage?.let { message ->
         MessageActionsDialog(
             message = message,
             conversation = conversation,
             mine = ready != null && message.senderId == ready.self.deviceId,
+            ready = ready,
             repository = repository,
+            onNotice = onNotice,
             onDismiss = { actionMessage = null },
             onChanged = {
                 actionMessage = null
@@ -1123,11 +1106,15 @@ private fun MessageActionsDialog(
     message: ChatMessage,
     conversation: ConversationItem,
     mine: Boolean,
+    ready: EngineState.Ready?,
     repository: EngineRepository,
+    onNotice: (String) -> Unit,
     onDismiss: () -> Unit,
     onChanged: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var showForward by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     var editText by remember { mutableStateOf(message.text) }
     AlertDialog(
@@ -1170,6 +1157,31 @@ private fun MessageActionsDialog(
                             Text("编辑")
                         }
                     }
+                    TextButton(onClick = { showForward = true }) {
+                        Text("转发到其他会话/设备")
+                    }
+                    if (message.isFileLike &&
+                        message.filePath.isNotEmpty() &&
+                        !message.isVaultEncrypted()
+                    ) {
+                        TextButton(onClick = {
+                            openLocalFile(context, message.filePath, onNotice)
+                            onDismiss()
+                        }) { Text("打开文件(明文原名)") }
+                    }
+                    if (message.isVaultEncrypted()) {
+                        TextButton(onClick = {
+                            repository.decryptExport(message) { path, error ->
+                                if (path != null) {
+                                    onNotice("已解密导出:$path")
+                                    openLocalFile(context, path, onNotice)
+                                } else {
+                                    onNotice(error ?: "解密导出失败")
+                                }
+                            }
+                            onDismiss()
+                        }) { Text("一键解密导出并打开") }
+                    }
                     if (mine && message.sendState == 2) {
                         TextButton(onClick = {
                             repository.resendMessage(message.msgId)
@@ -1190,6 +1202,15 @@ private fun MessageActionsDialog(
             TextButton(onClick = onDismiss) { Text("关闭") }
         },
     )
+    if (showForward) {
+        ForwardDialog(
+            message = message,
+            ready = ready,
+            repository = repository,
+            onDismiss = { showForward = false },
+            onNotice = onNotice,
+        )
+    }
 }
 
 @Composable
@@ -1258,12 +1279,14 @@ private fun GroupActionsDialog(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
     conversation: ConversationItem,
     ready: EngineState.Ready?,
     onClick: () -> Unit = {},
+    onMediaClick: () -> Unit = {},
 ) {
     val ambience = LocalSkinAmbience.current
     val mine = ready != null && message.senderId == ready.self.deviceId
@@ -1289,7 +1312,13 @@ private fun MessageBubble(
         }
         Box(
             modifier = Modifier
-                .clickable(onClick = onClick)
+                .combinedClickable(
+                    // 图片/视频点击直接全屏预览;长按出消息操作。
+                    onClick = {
+                        if (message.isMedia()) onMediaClick() else onClick()
+                    },
+                    onLongClick = onClick,
+                )
                 .widthIn(max = 320.dp)
                 .background(
                     if (mine) {
@@ -1302,7 +1331,13 @@ private fun MessageBubble(
                 .padding(horizontal = 12.dp, vertical = 9.dp),
         ) {
             if (message.isFileLike) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (message.isMedia()) {
+                        MediaThumbnail(
+                            message,
+                            Modifier.width(220.dp).height(150.dp),
+                        )
+                    }
                     Text(
                         message.fileName.ifEmpty {
                             EngineRepository.kindTag(message.kind)
@@ -1359,10 +1394,11 @@ private fun fileMetaText(message: ChatMessage, ready: EngineState.Ready?): Strin
         meta += " · ${message.durationMs / 1000} 秒"
     }
     val progress = ready?.transferProgress?.get(message.fileId)
-    if (progress != null && progress.size == 2 && progress[1] > 0 &&
-        message.fileState != 3
-    ) {
-        meta += " · ${progress[0] * 100 / progress[1]}%"
+    meta += when {
+        message.fileState == 3 -> " · 100%"
+        progress != null && progress.size == 2 && progress[1] > 0 ->
+            " · ${(progress[0] * 100 / progress[1]).coerceIn(0, 100)}%"
+        else -> ""
     }
     return meta
 }
@@ -1376,6 +1412,7 @@ fun FilesScreen(
     onNotice: (String) -> Unit,
 ) {
     var selected by remember { mutableStateOf<ChatMessage?>(null) }
+    var previewIndex by remember { mutableStateOf<Int?>(null) }
     val current = selected?.let { sel ->
         (state as? EngineState.Ready)?.fileMessages
             ?.firstOrNull { it.msgId == sel.msgId } ?: sel
@@ -1398,7 +1435,16 @@ fun FilesScreen(
                     EmptyState("没有进行中的传输")
                 } else {
                     active.forEach { message ->
-                        FileRow(message, state) { selected = message }
+                        FileRow(message, state) {
+                            if (message.isMedia()) {
+                                previewIndex = state.fileMessages
+                                    .filter { it.isMedia() }
+                                    .indexOfFirst { it.msgId == message.msgId }
+                                    .takeIf { it >= 0 }
+                            } else {
+                                selected = message
+                            }
+                        }
                     }
                 }
                 SectionTitle("文件往来")
@@ -1406,7 +1452,16 @@ fun FilesScreen(
                     EmptyState("还没有文件往来,在会话里发送或接收文件后显示在这里")
                 } else {
                     state.fileMessages.forEach { message ->
-                        FileRow(message, state) { selected = message }
+                        FileRow(message, state) {
+                            if (message.isMedia()) {
+                                previewIndex = state.fileMessages
+                                    .filter { it.isMedia() }
+                                    .indexOfFirst { it.msgId == message.msgId }
+                                    .takeIf { it >= 0 }
+                            } else {
+                                selected = message
+                            }
+                        }
                     }
                 }
                 ListRow(
@@ -1418,7 +1473,16 @@ fun FilesScreen(
                     EmptyState("暂无已收文件")
                 } else {
                     receivedDone.take(5).forEach { message ->
-                        FileRow(message, state) { selected = message }
+                        FileRow(message, state) {
+                            if (message.isMedia()) {
+                                previewIndex = state.fileMessages
+                                    .filter { it.isMedia() }
+                                    .indexOfFirst { it.msgId == message.msgId }
+                                    .takeIf { it >= 0 }
+                            } else {
+                                selected = message
+                            }
+                        }
                     }
                 }
             }
@@ -1427,6 +1491,19 @@ fun FilesScreen(
         }
         SectionTitle("剪贴板历史")
         EmptyState("暂无剪贴板记录,本机未保存剪贴板历史;剪贴板只在已配对设备间加密同步")
+    }
+    previewIndex?.let { index ->
+        val readyState = state as? EngineState.Ready
+        if (readyState != null) {
+            MediaPreviewDialog(
+                media = readyState.fileMessages.filter { it.isMedia() },
+                initialIndex = index,
+                ready = readyState,
+                repository = repository,
+                onDismiss = { previewIndex = null },
+                onNotice = onNotice,
+            )
+        }
     }
 }
 
@@ -1455,7 +1532,11 @@ private fun FileRow(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (message.isMedia()) {
+            MediaThumbnail(message, Modifier.size(52.dp))
+        }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 message.fileName.ifEmpty { EngineRepository.kindTag(message.kind) },
@@ -1472,12 +1553,11 @@ private fun FileRow(
         }
         val progress = state.transferProgress[message.fileId]
         Text(
-            if (progress != null && progress.size == 2 && progress[1] > 0 &&
-                message.fileState != 3
-            ) {
-                "${progress[0] * 100 / progress[1]}%"
-            } else {
-                formatTimeMs(message.createdAtMs)
+            when {
+                message.fileState == 3 -> "100%"
+                progress != null && progress.size == 2 && progress[1] > 0 ->
+                    "${(progress[0] * 100 / progress[1]).coerceIn(0, 100)}%"
+                else -> formatTimeMs(message.createdAtMs)
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1513,14 +1593,74 @@ private fun FileDetailScreen(
         ListRow("状态", EngineRepository.fileStateText(message.fileState))
         ListRow("时间", formatTimeMs(message.createdAtMs))
         val progress = state.transferProgress[message.fileId]
-        if (progress != null && progress.size == 2 && progress[1] > 0) {
-            ListRow("进度", "${formatSize(progress[0])} / ${formatSize(progress[1])}")
+        when {
+            message.fileState == 3 -> ListRow(
+                "进度", "${formatSize(message.fileSize)} / " +
+                    "${formatSize(message.fileSize)} · 100%",
+            )
+            progress != null && progress.size == 2 && progress[1] > 0 ->
+                ListRow(
+                    "进度",
+                    "${formatSize(progress[0])} / " +
+                        "${formatSize(progress[1])} · " +
+                        "${(progress[0] * 100 / progress[1]).coerceIn(0, 100)}%",
+                )
+        }
+        if (message.isMedia()) {
+            var showPreview by remember { mutableStateOf(false) }
+            Button(onClick = { showPreview = true }) { Text("全屏预览") }
+            if (showPreview) {
+                MediaPreviewDialog(
+                    media = listOf(message),
+                    initialIndex = 0,
+                    ready = state,
+                    repository = repository,
+                    onDismiss = { showPreview = false },
+                    onNotice = onNotice,
+                )
+            }
         }
         if (message.filePath.isNotEmpty()) {
-            ListRow("本机路径", message.filePath)
-            OutlinedButton(onClick = {
-                openLocalFile(context, message.filePath, onNotice)
-            }) { Text("打开文件") }
+            ListRow(
+                "本机路径",
+                message.filePath +
+                    if (message.isVaultEncrypted()) {
+                        "(旧保险库加密文件)"
+                    } else {
+                        "(明文原名)"
+                    },
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (message.isVaultEncrypted()) {
+                    Button(onClick = {
+                        repository.decryptExport(message) { path, error ->
+                            if (path != null) {
+                                onNotice("已解密导出:$path")
+                                openLocalFile(context, path, onNotice)
+                            } else {
+                                onNotice(error ?: "解密导出失败")
+                            }
+                        }
+                    }) { Text("一键解密导出并打开") }
+                } else {
+                    Button(onClick = {
+                        openLocalFile(context, message.filePath, onNotice)
+                    }) { Text("打开文件") }
+                }
+                var showForward by remember { mutableStateOf(false) }
+                OutlinedButton(onClick = { showForward = true }) {
+                    Text("转发")
+                }
+                if (showForward) {
+                    ForwardDialog(
+                        message = message,
+                        ready = state,
+                        repository = repository,
+                        onDismiss = { showForward = false },
+                        onNotice = onNotice,
+                    )
+                }
+            }
         } else {
             ListRow("本机路径", "文件本体不在本机(未下载或已清理)")
         }
@@ -1573,6 +1713,8 @@ fun AssistScreen(
     repository: EngineRepository,
     targetPeer: PeerInfo?,
     onBack: () -> Unit,
+    onOpenRemote: () -> Unit = {},
+    onNotice: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val gateState by RemoteSessionController.state.collectAsState()
@@ -1735,7 +1877,12 @@ fun AssistScreen(
             if (remote.state == "incoming" && remote.peerId.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = {
-                        repository.remoteRespond(remote.peerId, accept = true)
+                        repository.remoteRespond(
+                            remote.peerId, accept = true,
+                            input = permInput,
+                            clipboard = permClipboard,
+                            file = permFile,
+                        )
                     }) { Text("接受") }
                     OutlinedButton(onClick = {
                         repository.remoteRespond(remote.peerId, accept = false)
@@ -1748,10 +1895,15 @@ fun AssistScreen(
                 }
             }
             if (remote.state == "active" && remote.peerId.isNotEmpty()) {
-                RemoteFrameView(
-                    peerId = remote.peerId,
-                    repository = repository,
-                )
+                Button(onClick = onOpenRemote) {
+                    Text(
+                        if (remote.role == "controller") {
+                            "进入远控界面(画面/操作/工具栏)"
+                        } else {
+                            "进入被控界面(共享状态/断开)"
+                        },
+                    )
+                }
             } else {
                 Text(
                     "信令经中转加密通道真路由;会话建立后画面帧经 " +
@@ -1898,81 +2050,6 @@ fun AssistScreen(
     }
 }
 
-/**
- * 远控画面:会话 active 时每 500ms 拉 remote.frameLatest 显示
- * 最新帧(jpeg/png base64)。内核未提供帧管线时如实显示报错,
- * 不放假画面;离开页面发 remote.frameStop。
- */
-@Composable
-private fun RemoteFrameView(peerId: String, repository: EngineRepository) {
-    var bitmap by remember(peerId) {
-        mutableStateOf<android.graphics.Bitmap?>(null)
-    }
-    var frameError by remember(peerId) { mutableStateOf<String?>(null) }
-    var frameAtMs by remember(peerId) { mutableStateOf(0L) }
-    LaunchedEffect(peerId) {
-        while (true) {
-            runCatching { repository.remoteFrameLatest(peerId) }
-                .onSuccess { frame ->
-                    if (frame != null && frame.atMs != frameAtMs) {
-                        frameAtMs = frame.atMs
-                        val bytes = android.util.Base64.decode(
-                            frame.dataBase64, android.util.Base64.DEFAULT,
-                        )
-                        bitmap = if (frame.format == "raw" &&
-                            frame.width > 0 && frame.height > 0 &&
-                            bytes.size >= frame.width * frame.height * 4
-                        ) {
-                            // 内核原始帧为 BGRA,逐像素转 ARGB。
-                            val pixels = IntArray(frame.width * frame.height)
-                            for (i in pixels.indices) {
-                                val o = i * 4
-                                pixels[i] = (0xFF shl 24) or
-                                    ((bytes[o + 2].toInt() and 0xFF) shl 16) or
-                                    ((bytes[o + 1].toInt() and 0xFF) shl 8) or
-                                    (bytes[o].toInt() and 0xFF)
-                            }
-                            android.graphics.Bitmap.createBitmap(
-                                pixels, frame.width, frame.height,
-                                android.graphics.Bitmap.Config.ARGB_8888,
-                            )
-                        } else {
-                            android.graphics.BitmapFactory
-                                .decodeByteArray(bytes, 0, bytes.size)
-                        }
-                        frameError = if (bitmap == null) {
-                            "画面帧解码失败(format=${frame.format})"
-                        } else {
-                            null
-                        }
-                    }
-                }
-                .onFailure {
-                    frameError = "画面暂不可用:${it.message}"
-                }
-            kotlinx.coroutines.delay(500)
-        }
-    }
-    DisposableEffect(peerId) {
-        onDispose { repository.remoteFrameStop(peerId) }
-    }
-    val current = bitmap
-    if (current != null) {
-        androidx.compose.foundation.Image(
-            bitmap = current.asImageBitmap(),
-            contentDescription = "对方屏幕画面",
-            modifier = Modifier.fillMaxWidth().height(240.dp),
-            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-        )
-    } else {
-        Text(
-            frameError ?: "等待画面帧…",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
 /** 公网临时协助区:开启发码/刷新验证码/关闭 + 用 ID+码申请。 */
 @Composable
 private fun PublicAssistSection(
@@ -2104,7 +2181,14 @@ fun SettingsScreen(
                 if (state.self.dataDir.isNotEmpty()) {
                     ListRow("数据目录", state.self.dataDir)
                 }
-                ListRow("文件保险库", if (state.self.vaultEnabled) "已开启" else "未开启")
+                ListRow(
+                    "文件保险库",
+                    if (state.self.vaultEnabled) {
+                        "已开启(新接收文件加密存放)"
+                    } else {
+                        "未开启(接收文件明文原名,可直接打开)"
+                    },
+                )
                 ListRow("已配对设备", "${state.peers.size} 台")
                 ListRow("内核 ABI", "v${state.self.abiVersion}")
                 Text(
@@ -2172,6 +2256,14 @@ fun SettingsScreen(
             "中转 URL 留空则只走局域网直连;填了之后不在同一网络时经中转送达与离线补投。保存后重启引擎生效。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SettingsSwitchRow(
+            title = "文件保险库(接收文件加密存放)",
+            subtitle = "默认关:接收文件以明文原名存放可直接打开;" +
+                "开启后新接收文件加密为 .llenc,旧加密文件可在" +
+                "文件详情一键解密导出。保存后重启引擎生效",
+            checked = draft.encryptFilesAtRest,
+            onCheckedChange = { draft = draft.copy(encryptFilesAtRest = it) },
         )
         SettingsSwitchRow(
             title = "后台保活",

@@ -82,7 +82,7 @@ use crate::remote_public::{
     self, AuditEvent, DeviceId, PublicController, PublicEvent, PublicHost, PublicOutcome,
 };
 use crate::rendezvous::{self, IceCandidate, RendezvousClient, RendezvousConfig};
-use crate::store::{now_ms, Store};
+use crate::store::{now_ms, Peer, Store};
 use crate::store_ffi::{group_to_json, message_to_json, peer_to_json};
 use crate::sync::{Outgoing, SyncEngine};
 use crate::transfer::{
@@ -140,6 +140,7 @@ struct LiveNode {
     synthetic: Mutex<Vec<Value>>,
     discovery_port: u16,
     discovery_enabled: bool,
+    encrypt_files_at_rest: bool,
 }
 
 struct Engine {
@@ -206,8 +207,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///   `rendezvousEndpoint` / `rendezvousHandshakeTimeoutMs`;
 /// - `transfer`:`{chunkSize,ackWindowBytes,maxFrameBytes,
 ///   stallTimeoutMs,maxRetries,retryDelayMs,ackTimeoutMs}` 覆盖项;
-/// - `useVault`:transfer 完成落盘是否 FileVault 加密,缺省有
-///   dataDir 时开、无则关;开时须有 dataDir。
+/// - `useVault`:transfer 完成落盘是否 FileVault 加密,缺省关
+///   (明文原格式原名落盘),显式 true 才加密且须有 dataDir;
+///   transport 模式对应 transport.encryptFilesAtRest,同样
+///   缺省关。旧 .llenc 文件经 transfer.vaultMigrate /
+///   transfer.vaultDecryptExport 解密导出。
 ///
 /// 成功时 *out_handle 写不透明句柄,须以 llcore_engine_close 释放。
 /// 构造即把 store 中已配对对端(令牌非空)种入 rendezvous。
@@ -444,9 +448,10 @@ fn build_engine(config: &str) -> Result<Engine> {
     let mut transfer = TransferManager::new(transfer_cfg);
     let use_vault = match cfg.get("useVault") {
         Some(Value::Bool(b)) => *b,
-        // transport 模式落盘加密由真节点 encryptFilesAtRest 决定,
-        // 门面 transfer 不再单独开 vault(避免双份 vault.key 语义)。
-        _ => data_dir.is_some() && !transport_enabled(&cfg),
+        // 默认明文落盘(原格式原名):保险库仅显式
+        // useVault=true / transport.encryptFilesAtRest=true
+        // 才加密,不再因有 dataDir 自动开启。
+        _ => false,
     };
     if use_vault {
         let dir = data_dir
@@ -663,7 +668,11 @@ fn dispatch(engine: &Engine, request: &str) -> Result<Value> {
         "call" => dispatch_call(engine, name, &v),
         "backup" => dispatch_backup(engine, name, &v),
         // 转发既有分发:剥前缀后方法名/字段/结果与独立句柄一致。
+        "sync" if name == "forwardMessage" => forward_message(engine, &v),
         "sync" => crate::sync_ffi::dispatch(&engine.sync, &rewritten(&v, name)),
+        "store" if matches!(name, "allPeers" | "getPeer") => {
+            Ok(peers_with_route(engine, name, &v))
+        }
         "store" => crate::store_ffi::dispatch(&engine.store, &rewritten(&v, name)),
         _ => Err(Error::Arg("unknown engine module")),
     }
@@ -800,6 +809,7 @@ fn start_live_node(
     .max(1_000);
     let discovery_port = config.discovery_port;
     let discovery_enabled = config.discovery_enabled;
+    let encrypt_files_at_rest = config.encrypt_files_at_rest;
     let node = Arc::new(crate::engine::Engine::start(config)?);
     if node.device_id() != identity.device_id {
         node.shutdown();
@@ -816,6 +826,7 @@ fn start_live_node(
         synthetic: Mutex::new(Vec::new()),
         discovery_port,
         discovery_enabled,
+        encrypt_files_at_rest,
     }))
 }
 
@@ -928,13 +939,32 @@ fn drain_live_events(engine: &Engine, live: &LiveNode) -> Vec<Value> {
             out.extend(handle_call_envelope(engine, &from, &envelope, now_ms()));
             continue;
         }
-        if let Some((from, payload)) = signal {
-            if is_remote_signal(payload) {
-                out.extend(handle_remote_signal(engine, from, payload, now_ms()));
+        // 直连信令(Envelope DirectSignal,载荷与中转 signal
+        // 同形状):kind=remote 喂远控状态机(无中转时局域网
+        // 直连也能收到 remote.request),kind=call 喂通话桥。
+        if let crate::engine::EngineEvent::Sync(crate::sync::Event::DirectSignalReceived {
+            peer_id,
+            data,
+        }) = event
+        {
+            if let Ok(payload) = std::str::from_utf8(data)
+                .map_err(|_| ())
+                .and_then(|text| json::parse(text).map_err(|_| ()))
+            {
+                out.extend(route_signal_payload(engine, peer_id, &payload));
                 continue;
             }
-            if remote_public::is_public_signal(payload) {
-                out.extend(handle_public_signal(engine, from, payload, now_ms()));
+            out.push(remote_event(vec![
+                ("type", sv("remoteMessageDropped")),
+                ("peerId", sv(peer_id)),
+                ("message", sv("bad direct signal payload")),
+            ]));
+            continue;
+        }
+        if let Some((from, payload)) = signal {
+            let routed = route_signal_payload(engine, from, payload);
+            if !routed.is_empty() {
+                out.extend(routed);
                 continue;
             }
         }
@@ -969,7 +999,10 @@ fn live_info_json(engine: &Engine, live: &LiveNode) -> Value {
                     .map(|d| d.to_string_lossy().into_owned()),
             ),
         ),
-        ("vaultEnabled", bv(*lock(&engine.vault_enabled))),
+        // transport 落盘加密以 encryptFilesAtRest 为准
+        // (缺省关=明文原名),不读门面 useVault。
+        ("vaultEnabled", bv(live.encrypt_files_at_rest)),
+        ("encryptFilesAtRest", bv(live.encrypt_files_at_rest)),
         (
             "restore",
             lock(&engine.restore_status)
@@ -983,6 +1016,67 @@ fn live_info_json(engine: &Engine, live: &LiveNode) -> Value {
         ("rendezvousConnected", bv(node.rendezvous_connected())),
         ("onlinePeerIds", strs(&online)),
     ])
+}
+
+/// peer 连接模式 route 与中文标签(壳直接展示 routeLabel):
+/// lan=局域网直连,p2p=P2P直连,relay=中继,
+/// offline=离线排队(无链路,消息落库待投)。
+fn route_label(route: &str) -> &'static str {
+    match route {
+        "lan" => "局域网直连",
+        "p2p" => "P2P直连",
+        "relay" => "中继",
+        _ => "离线排队",
+    }
+}
+
+fn peer_route(engine: &Engine, peer_id: &str) -> &'static str {
+    match &engine.live {
+        Some(live) => live.node.peer_route(peer_id),
+        // sans-IO:壳经 sync linkUp/setRendezvousConnected
+        // 告知链路状态,direct 按局域网口径标注。
+        None => match engine.sync.link_kind(peer_id) {
+            "direct" => "lan",
+            "mailbox" => "relay",
+            _ => "offline",
+        },
+    }
+}
+
+fn peer_json_with_route(engine: &Engine, peer: &Peer) -> Value {
+    let route = peer_route(engine, &peer.device_id);
+    let mut value = peer_to_json(peer);
+    if let Value::Object(pairs) = &mut value {
+        pairs.push(("route".to_string(), sv(route)));
+        pairs.push(("routeLabel".to_string(), sv(route_label(route))));
+        pairs.push((
+            "online".to_string(),
+            bv(matches!(route, "lan" | "p2p")),
+        ));
+    }
+    value
+}
+
+/// store.allPeers(裸数组)/store.getPeer(裸对象或 null)
+/// 保持既有形状,每条 peer 注入 route/routeLabel/online。
+fn peers_with_route(engine: &Engine, name: &str, v: &Value) -> Value {
+    let store = engine_store(engine);
+    if name == "allPeers" {
+        let peers = store.all_peers().unwrap_or_default();
+        Value::Array(
+            peers
+                .iter()
+                .map(|p| peer_json_with_route(engine, p))
+                .collect(),
+        )
+    } else {
+        match opt_str(v, "deviceId")
+            .and_then(|id| store.get_peer(id).ok().flatten())
+        {
+            Some(peer) => peer_json_with_route(engine, &peer),
+            None => Value::Null,
+        }
+    }
 }
 
 /// transport 模式分发:真节点为唯一数据源。阻塞型操作
@@ -1459,8 +1553,16 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
             node.cancel_receive(req_str(v, "fileId")?);
             Ok(empty_outcome(vec![("ok", bv(true))]))
         }
+        // 旧保险库文件解密导出/一键迁移(明文原名)。
+        ("transfer", "vaultDecryptExport") | ("transfer", "vaultMigrate") => {
+            dispatch_transfer(engine, name, v)
+        }
+        // 消息/文件转发到其他会话。
+        ("sync", "forwardMessage") => forward_message(engine, v),
         // store 直读真节点 store(与门面 store 同库,但以真
         // 节点连接为准,避免双连接读到未提交快照差异)。
+        // peer 列表/详情额外注入 route/routeLabel(实际链路)。
+        ("store", "allPeers") | ("store", "getPeer") => Ok(peers_with_route(engine, name, v)),
         ("store", _) => crate::store_ffi::dispatch(&node.store(), &rewritten(v, name)),
         // 纯函数/无状态方法放行既有 sans-IO 分发。
         ("discovery", "parseAnnounce")
@@ -2758,9 +2860,277 @@ fn envelope_payload(v: &Value) -> Result<Option<Payload>> {
     }
 }
 
+/// 旧保险库文件(.llenc)解密导出/迁移共用:打开 dataDir
+/// 保险库(须已有 vault.key;缺失时 FileVault::open 会新
+/// 生成,解密必认证失败并如实报错,不假装成功)。
+fn open_vault(engine: &Engine) -> Result<FileVault> {
+    let dir = engine
+        .data_dir
+        .as_deref()
+        .ok_or(Error::Arg("vault operation needs dataDir"))?;
+    FileVault::open(dir)
+}
+
+/// .llenc 路径 → 明文原名路径(去后缀);目标已存在时
+/// 加序号后缀不覆盖。
+fn vault_plain_target(enc_path: &Path) -> PathBuf {
+    let text = enc_path.to_string_lossy().into_owned();
+    let base = text
+        .strip_suffix(crate::transfer::VAULT_ENC_EXT)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{text}.decrypted"));
+    let mut candidate = PathBuf::from(&base);
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{base}.{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// transfer.vaultDecryptExport{path,outPath?}:单个旧加密
+/// 文件流式解密导出为明文(缺省去 .llenc 原名)。
+fn vault_decrypt_export(engine: &Engine, v: &Value) -> Result<Value> {
+    let path = PathBuf::from(req_str(v, "path")?);
+    if !path.exists() {
+        return Err(Error::Arg("vault file not found"));
+    }
+    let out_path = match opt_str(v, "outPath").filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => vault_plain_target(&path),
+    };
+    open_vault(engine)?.decrypt_file(&path, &out_path)?;
+    let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    Ok(empty_outcome(vec![
+        ("ok", bv(true)),
+        ("path", sv(&out_path.to_string_lossy())),
+        ("bytes", uv(bytes)),
+    ]))
+}
+
+/// transfer.vaultMigrate{deleteEncrypted?}:一键把 store 中
+/// 全部 .llenc 落盘文件解密迁移为明文原名并更新消息
+/// filePath;deleteEncrypted=true 时迁移成功后删密文
+/// (缺省保留,壳确认后再删)。逐文件流式解密,失败逐条
+/// 报告不中断其余文件。
+fn vault_migrate(engine: &Engine, v: &Value) -> Result<Value> {
+    let delete_encrypted = opt_bool(v, "deleteEncrypted");
+    let vault = open_vault(engine)?;
+    let store = engine_store(engine);
+    let mut migrated = Vec::new();
+    let mut failed = Vec::new();
+    let messages = store
+        .messages_with_file_state(crate::store::Message::FILE_STATE_DONE)
+        .unwrap_or_default();
+    for msg in messages {
+        let Some(file_path) = msg.file_path.clone() else {
+            continue;
+        };
+        if !file_path.ends_with(crate::transfer::VAULT_ENC_EXT) {
+            continue;
+        }
+        let enc_path = PathBuf::from(&file_path);
+        if !enc_path.exists() {
+            failed.push(obj(vec![
+                ("msgId", sv(&msg.msg_id)),
+                ("path", sv(&file_path)),
+                ("message", sv("encrypted file missing on disk")),
+            ]));
+            continue;
+        }
+        let out_path = vault_plain_target(&enc_path);
+        match vault.decrypt_file(&enc_path, &out_path) {
+            Ok(()) => {
+                let _ = store.update_file_state(
+                    &msg.msg_id,
+                    crate::store::Message::FILE_STATE_DONE,
+                    Some(&out_path.to_string_lossy()),
+                );
+                if delete_encrypted {
+                    let _ = std::fs::remove_file(&enc_path);
+                }
+                migrated.push(obj(vec![
+                    ("msgId", sv(&msg.msg_id)),
+                    ("from", sv(&file_path)),
+                    ("to", sv(&out_path.to_string_lossy())),
+                ]));
+            }
+            Err(e) => failed.push(obj(vec![
+                ("msgId", sv(&msg.msg_id)),
+                ("path", sv(&file_path)),
+                ("message", sv(&format!("{e}"))),
+            ])),
+        }
+    }
+    Ok(empty_outcome(vec![
+        ("ok", bv(true)),
+        ("migratedCount", iv(migrated.len() as i64)),
+        ("failedCount", iv(failed.len() as i64)),
+        ("migrated", Value::Array(migrated)),
+        ("failed", Value::Array(failed)),
+    ]))
+}
+
+/// sync.forwardMessage{msgId,peerId?|groupId?}:把已有
+/// 消息转发到其他会话。文本保留 entities/阅后即焚;文件
+/// 以本地明文副本重新发送(旧 .llenc 先解密到缓存),
+/// 保留 kind/caption/entities/spoiler/duration。目标
+/// 会话生成新 msgId/fileId(不复用原 ID 防串话)。
+fn forward_message(engine: &Engine, v: &Value) -> Result<Value> {
+    let msg_id = req_str(v, "msgId")?;
+    let peer_id = opt_str(v, "peerId").filter(|s| !s.is_empty());
+    let group_id = opt_str(v, "groupId").filter(|s| !s.is_empty());
+    if peer_id.is_none() && group_id.is_none() {
+        return Err(Error::Arg("forwardMessage needs peerId or groupId"));
+    }
+    let store = engine_store(engine);
+    let msg = store
+        .get_message(msg_id)?
+        .ok_or(Error::Arg("message not found"))?;
+    if msg.kind == crate::store::Message::KIND_SYSTEM {
+        return Err(Error::Arg("system message cannot be forwarded"));
+    }
+    let live = engine.live.as_ref();
+    if crate::store::Message::has_file_payload(msg.kind) {
+        let file_path = msg
+            .file_path
+            .clone()
+            .ok_or(Error::Arg("file not downloaded yet"))?;
+        let path = PathBuf::from(&file_path);
+        if !path.exists() {
+            return Err(Error::Arg("file missing on disk"));
+        }
+        // 旧保险库文件:解密到 dataDir/vault-cache 明文副本
+        // 再转发,不把 .llenc 当原文件发出。
+        let plain_path = if file_path.ends_with(crate::transfer::VAULT_ENC_EXT) {
+            let dir = engine
+                .data_dir
+                .as_deref()
+                .ok_or(Error::Arg("vault forward needs dataDir"))?;
+            let cache_dir = dir.join("vault-cache");
+            std::fs::create_dir_all(&cache_dir)?;
+            let base = msg
+                .file_name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "forwarded-file".to_string());
+            let out = cache_dir.join(base);
+            open_vault(engine)?.decrypt_file(&path, &out)?;
+            out
+        } else {
+            path
+        };
+        let options = crate::engine::SendFileOptions {
+            kind: Some(msg.kind),
+            duration_ms: msg.duration_ms,
+            caption: msg.text.clone(),
+            entities: msg.entities.clone(),
+            album_id: String::new(),
+            spoiler: msg.spoiler,
+            expire_after_sec: msg.expire_after_sec as i32,
+        };
+        let sent = match (live, peer_id, group_id) {
+            (Some(live), Some(peer), _) => live.node.send_file(peer, &plain_path, &options)?,
+            (Some(live), None, Some(group)) => {
+                live.node.send_group_file(group, &plain_path, &options)?
+            }
+            (None, _, _) => {
+                return Err(Error::Arg(
+                    "file forward needs transport mode (live node owns delivery)",
+                ))
+            }
+            _ => unreachable!(),
+        };
+        return Ok(empty_outcome(vec![
+            ("ok", bv(true)),
+            ("message", message_to_json(&sent)),
+            ("forwardedFromMsgId", sv(msg_id)),
+        ]));
+    }
+    // 文本转发。
+    if msg.text.is_empty() {
+        return Err(Error::Arg("message has no text to forward"));
+    }
+    let sent = match (live, peer_id, group_id) {
+        (Some(live), Some(peer), _) => live.node.send_text_with(
+            peer,
+            &msg.text,
+            &msg.entities,
+            msg.expire_after_sec as i32,
+        )?,
+        (Some(live), None, Some(group)) => live.node.send_group_text(group, &msg.text)?,
+        (None, Some(peer), _) => {
+            let out = engine.sync.send_text(
+                peer,
+                &msg.text,
+                &msg.entities,
+                msg.expire_after_sec as i32,
+                &crate::sync::SendOptions::default(),
+            )?;
+            return Ok(outcome(
+                outgoing_json(&out.outgoing),
+                Value::Array(
+                    out.events
+                        .iter()
+                        .map(|e| tagged("sync", crate::sync_ffi::event_to_json(e)))
+                        .collect(),
+                ),
+                vec![
+                    ("ok", bv(true)),
+                    (
+                        "message",
+                        out.message
+                            .as_ref()
+                            .map(message_to_json)
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("forwardedFromMsgId", sv(msg_id)),
+                ],
+            ));
+        }
+        (None, None, Some(group)) => {
+            let out = engine.sync.send_group_text(
+                group,
+                &msg.text,
+                &msg.entities,
+                msg.expire_after_sec as i32,
+                &crate::sync::SendOptions::default(),
+            )?;
+            return Ok(outcome(
+                outgoing_json(&out.outgoing),
+                Value::Array(
+                    out.events
+                        .iter()
+                        .map(|e| tagged("sync", crate::sync_ffi::event_to_json(e)))
+                        .collect(),
+                ),
+                vec![
+                    ("ok", bv(true)),
+                    (
+                        "message",
+                        out.message
+                            .as_ref()
+                            .map(message_to_json)
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("forwardedFromMsgId", sv(msg_id)),
+                ],
+            ));
+        }
+        _ => unreachable!(),
+    };
+    Ok(empty_outcome(vec![
+        ("ok", bv(true)),
+        ("message", message_to_json(&sent)),
+        ("forwardedFromMsgId", sv(msg_id)),
+    ]))
+}
+
 fn dispatch_transfer(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
     let now = now_of(v);
     match name {
+        "vaultDecryptExport" => vault_decrypt_export(engine, v),
+        "vaultMigrate" => vault_migrate(engine, v),
         "registerSource" => {
             let file_id = req_str(v, "fileId")?.to_string();
             let source: Arc<dyn crate::transfer::FileSource> =
@@ -3356,6 +3726,41 @@ fn is_remote_signal(payload: &Value) -> bool {
     payload.get("kind").and_then(|k| k.as_str()) == Some("remote")
 }
 
+fn is_call_signal(payload: &Value) -> bool {
+    payload.get("kind").and_then(|k| k.as_str()) == Some("call")
+}
+
+/// signal 载荷统一路由(中转 signal 与直连 DirectSignal
+/// 共用):kind=remote→远控状态机,kind=call→通话桥
+/// (envelopeBase64 为 Call* 信封,无直连时经中转响铃),
+/// kind=remote_public→公网远控。未识别返回空,调用方
+/// 按原始事件上报。
+fn route_signal_payload(engine: &Engine, from: &str, payload: &Value) -> Vec<Value> {
+    if is_remote_signal(payload) {
+        return handle_remote_signal(engine, from, payload, now_ms());
+    }
+    if is_call_signal(payload) {
+        let envelope = payload
+            .get("envelopeBase64")
+            .and_then(|x| x.as_str())
+            .and_then(|b64| base64_decode(b64).ok())
+            .and_then(|bytes| Envelope::decode(&bytes).ok());
+        return match envelope {
+            Some(envelope) => handle_call_envelope(engine, from, &envelope, now_ms()),
+            None => vec![obj(vec![
+                ("module", sv("call")),
+                ("type", sv("callSignalDropped")),
+                ("peerId", sv(from)),
+                ("message", sv("bad call signal envelope")),
+            ])],
+        };
+    }
+    if remote_public::is_public_signal(payload) {
+        return handle_public_signal(engine, from, payload, now_ms());
+    }
+    Vec::new()
+}
+
 fn remote_signal_payload(msg: &RemoteMessage) -> Result<Value> {
     Ok(obj(vec![
         ("kind", sv("remote")),
@@ -3668,7 +4073,13 @@ fn flush_outbox_locked(engine: &Engine, remote: &mut RemoteFacade) -> Vec<Vec<u8
     let queue = std::mem::take(&mut remote.outbox);
     for (to, payload, channel) in queue {
         let sent = match (&engine.live, channel) {
-            (Some(live), SignalChannel::Paired) => live.node.send_signal(&to, &payload).is_ok(),
+            // 已配对信令双通道:活直连链路优先(无中转/中转
+            // 未连时局域网内也能到达),失败再走中转 signal;
+            // 只投一条通道,避免对端收到重复 request。
+            (Some(live), SignalChannel::Paired) => {
+                live.node.send_direct_signal(&to, &payload)
+                    || live.node.send_signal(&to, &payload).is_ok()
+            }
             (Some(live), SignalChannel::PublicMain) => {
                 live.node.send_public_signal(&to, &payload).is_ok()
             }
@@ -4515,10 +4926,31 @@ fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
             match remote.host.pending_request() {
                 Some(p) => obj(vec![
                     ("requestId", uv(p.request.request_id)),
+                    (
+                        "peerId",
+                        remote
+                            .host_peer_id
+                            .as_ref()
+                            .map(|id| sv(id))
+                            .unwrap_or(Value::Null),
+                    ),
                     ("peerName", sv(&p.request.controller_name)),
+                    (
+                        "peerFingerprint",
+                        sv(&p.request.controller_fingerprint),
+                    ),
                     ("safetyCode", sv(&p.safety_code)),
                     ("shortFingerprint", sv(&p.short_fingerprint)),
                     ("deadlineMs", iv(p.deadline_ms)),
+                    (
+                        "requestedCapability",
+                        sv(capability_str(p.request.requested_capability)),
+                    ),
+                    (
+                        "requestedPermissions",
+                        permissions_json(p.request.requested_permissions),
+                    ),
+                    ("reason", sv(&p.request.reason)),
                 ]),
                 None => Value::Null,
             },
@@ -5662,7 +6094,17 @@ struct CallFacade {
     last_reason: Option<String>,
     media_seq: [u64; 2],
     media_recv_seq: [u64; 2],
+    /// 占位响铃 offer 截止(generation, due_ms):壳在宽限
+    /// 内回报真实 localOffer 则取消;到期仍无 SDP 时门面
+    /// 自发空 SDP offer 让对方响铃(现壳只调 call.request,
+    /// 从不回报 SDP,不发占位对方永远不响)。
+    ring_offer_due: Option<(u64, i64)>,
+    /// 占位接听 answer 截止,同上(call.respond accept)。
+    ring_answer_due: Option<(u64, i64)>,
 }
+
+/// 占位响铃宽限:给有 PC 的壳留出生成真实 SDP 的时间。
+const CALL_RING_GRACE_MS: i64 = 1_200;
 
 impl CallFacade {
     fn new(device_id: &str) -> CallFacade {
@@ -5678,6 +6120,8 @@ impl CallFacade {
             last_reason: None,
             media_seq: [0, 0],
             media_recv_seq: [0, 0],
+            ring_offer_due: None,
+            ring_answer_due: None,
         }
     }
 
@@ -5753,6 +6197,8 @@ impl CallFacade {
                         self.generation = None;
                         self.media_seq = [0, 0];
                         self.media_recv_seq = [0, 0];
+                        self.ring_offer_due = None;
+                        self.ring_answer_due = None;
                     }
                     CallState::Outgoing | CallState::Incoming => {
                         self.last_reason = None;
@@ -5974,10 +6420,40 @@ fn call_outcome(
     for item in &out.outgoing {
         match item {
             BridgeOutgoing::SyncEnvelope { peer_id, envelope } => {
+                // 双通道:活直连优先,无直连改走中转 signal
+                // {kind:"call",envelopeBase64}(对端 drain 拦截
+                // 喂桥);只投一条,避免重复响铃/重复 end。
                 let delivered = match &engine.live {
-                    Some(live) => live.node.send_call_envelope(peer_id, envelope),
+                    Some(live) => {
+                        live.node.send_call_envelope(peer_id, envelope)
+                            || live
+                                .node
+                                .send_signal(
+                                    peer_id,
+                                    &obj(vec![
+                                        ("kind", sv("call")),
+                                        ("v", iv(1)),
+                                        (
+                                            "envelopeBase64",
+                                            sv(&base64_encode(&envelope.encode())),
+                                        ),
+                                    ]),
+                                )
+                                .is_ok()
+                    }
                     None => false,
                 };
+                if engine.live.is_some() {
+                    if delivered {
+                        if call.last_reason.as_deref() == Some("signal_undelivered") {
+                            call.last_reason = None;
+                        }
+                    } else if call.last_reason.is_none() {
+                        // 失败原因明确:信令没投出去(无直连且
+                        // 中转未连),壳查 call.state 即知。
+                        call.last_reason = Some("signal_undelivered".to_string());
+                    }
+                }
                 if !delivered {
                     all_delivered = false;
                 }
@@ -6137,10 +6613,33 @@ fn handle_call_envelope(
 
 fn call_tick(engine: &Engine, now: i64) -> Vec<Value> {
     let mut call = lock(&engine.call);
-    let out = match call.bridge.tick(now) {
+    let mut out = match call.bridge.tick(now) {
         Ok(out) => out,
         Err(_) => return Vec::new(),
     };
+    // 占位响铃:宽限到期壳仍未回报真实 SDP,门面自发空
+    // SDP offer/answer,对方才响铃/主叫才知已接听;真实
+    // SDP 之后经 localOffer/localAnswer 替换重发(桥支持)。
+    if let Some((generation, due)) = call.ring_offer_due {
+        if now >= due {
+            call.ring_offer_due = None;
+            if call.bridge.call_state() == CallState::Outgoing {
+                if let Ok(ring) = call.bridge.local_call_offer_ready(generation, "", now) {
+                    out.extend(ring);
+                }
+            }
+        }
+    }
+    if let Some((generation, due)) = call.ring_answer_due {
+        if now >= due {
+            call.ring_answer_due = None;
+            if call.bridge.call_state() == CallState::Connecting {
+                if let Ok(ring) = call.bridge.local_call_answer_ready(generation, "") {
+                    out.extend(ring);
+                }
+            }
+        }
+    }
     if out.is_empty() {
         return Vec::new();
     }
@@ -6158,6 +6657,41 @@ fn call_tick(engine: &Engine, now: i64) -> Vec<Value> {
                 ("actions", Value::Array(actions.to_vec())),
             ]));
         }
+    }
+    // sans-IO:tick 产出的信封(占位响铃/超时 end 等)经
+    // callOutgoing 事件交壳投递,不丢。
+    if engine.live.is_none() {
+        if let Some(outgoing) = outcome.get("outgoing").and_then(|o| o.as_array()) {
+            if !outgoing.is_empty() {
+                events.push(obj(vec![
+                    ("module", sv("call")),
+                    ("type", sv("callOutgoing")),
+                    ("outgoing", Value::Array(outgoing.to_vec())),
+                ]));
+            }
+        }
+    }
+    if engine.live.is_some()
+        && matches!(outcome.get("transportRouted"), Some(Value::Bool(false)))
+        && outcome
+            .get("outgoing")
+            .and_then(|o| o.as_array())
+            .map(|o| !o.is_empty())
+            .unwrap_or(false)
+    {
+        events.push(obj(vec![
+            ("module", sv("call")),
+            ("type", sv("callSignalUndelivered")),
+            (
+                "peerId",
+                call.peer_id.as_ref().map(|id| sv(id)).unwrap_or(Value::Null),
+            ),
+            ("reason", sv("signal_undelivered")),
+            (
+                "message",
+                sv("call signaling could not be delivered (no direct link, rendezvous not connected)"),
+            ),
+        ]));
     }
     events
 }
@@ -6186,8 +6720,14 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         }
         "start" | "request" => {
             let peer_id = req_str(v, "peerId")?.to_string();
-            // 未配对不发起(与 remote.request 同口径)。
-            resolve_peer(engine, &peer_id)?;
+            // 未配对不发起(与 remote.request 同口径);失败
+            // 原因写入 lastReason,壳查 call.state 明确可见。
+            if let Err(e) = resolve_peer(engine, &peer_id) {
+                let mut call = lock(&engine.call);
+                call.peer_id = Some(peer_id.clone());
+                call.last_reason = Some("peer_not_paired".to_string());
+                return Err(e);
+            }
             let video = opt_bool(v, "video");
             let call_id = opt_str(v, "callId")
                 .filter(|s| !s.is_empty())
@@ -6198,7 +6738,10 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let peer_online = match v.get("peerOnline") {
                 Some(Value::Bool(b)) => *b,
                 _ => match &engine.live {
-                    Some(live) => live.node.is_online(&peer_id),
+                    // 直连或中转任一可达即可发起(信令双通道)。
+                    Some(live) => {
+                        live.node.is_online(&peer_id) || live.node.rendezvous_connected()
+                    }
                     // sans-IO 壳自备传输,默认按在线处理,
                     // 壳可用 peerOnline:false 提前失败。
                     None => true,
@@ -6206,14 +6749,58 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             };
             let mut call = lock(&engine.call);
             refresh_call_peers(engine, &mut call);
-            let out = call
+            let mut out = match call
                 .bridge
-                .start_call(&peer_id, video, &call_id, peer_online)?;
+                .start_call(&peer_id, video, &call_id, peer_online)
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    call.peer_id = Some(peer_id.clone());
+                    call.call_id = Some(call_id.clone());
+                    call.last_reason = Some(
+                        if !peer_online {
+                            "peer_offline"
+                        } else {
+                            "call_already_in_progress"
+                        }
+                        .to_string(),
+                    );
+                    return Err(e);
+                }
+            };
             call.call_id = Some(call_id.clone());
             call.peer_id = Some(peer_id.clone());
             call.video = video;
             call.muted = opt_bool(v, "muted");
             call.camera_off = !video || opt_bool(v, "cameraOff");
+            // 壳已备 SDP 时立即发 offer;否则宽限后占位响铃
+            // (call_tick),宽限内 localOffer 回报则取消占位。
+            match opt_str(v, "sdp").filter(|s| !s.is_empty()) {
+                Some(sdp) => {
+                    if let Some(generation) = out.actions.iter().find_map(|a| match a {
+                        BridgeAction::CreatePeerConnection { generation, .. } => {
+                            Some(*generation)
+                        }
+                        _ => None,
+                    }) {
+                        if let Ok(offer) =
+                            call.bridge.local_call_offer_ready(generation, sdp, now)
+                        {
+                            out.extend(offer);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(generation) = out.actions.iter().find_map(|a| match a {
+                        BridgeAction::CreatePeerConnection { generation, .. } => {
+                            Some(*generation)
+                        }
+                        _ => None,
+                    }) {
+                        call.ring_offer_due = Some((generation, now + CALL_RING_GRACE_MS));
+                    }
+                }
+            }
             Ok(call_outcome(
                 engine,
                 &mut call,
@@ -6225,9 +6812,31 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         "accept" | "answer" => {
             let mut call = lock(&engine.call);
             if call.bridge.call_state() != CallState::Incoming {
+                call.last_reason = Some("no_incoming_call".to_string());
                 return Err(Error::Arg("no incoming call to accept"));
             }
-            let out = call.bridge.accept_call(now);
+            let mut out = call.bridge.accept_call(now);
+            let generation = out.actions.iter().find_map(|a| match a {
+                BridgeAction::CreatePeerConnection { generation, .. } => Some(*generation),
+                _ => None,
+            });
+            match opt_str(v, "sdp").filter(|s| !s.is_empty()) {
+                Some(sdp) => {
+                    if let Some(generation) = generation {
+                        if let Ok(answer) =
+                            call.bridge.local_call_answer_ready(generation, sdp)
+                        {
+                            out.extend(answer);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(generation) = generation {
+                        call.ring_answer_due =
+                            Some((generation, now + CALL_RING_GRACE_MS));
+                    }
+                }
+            }
             Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
         }
         "reject" => {
@@ -6326,6 +6935,9 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let generation = req_i64(v, "generation")?.max(0) as u64;
             let sdp = req_str(v, "sdp")?;
             let mut call = lock(&engine.call);
+            if !sdp.is_empty() {
+                call.ring_offer_due = None;
+            }
             let out = call.bridge.local_call_offer_ready(generation, sdp, now)?;
             Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
         }
@@ -6333,6 +6945,9 @@ fn dispatch_call(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             let generation = req_i64(v, "generation")?.max(0) as u64;
             let sdp = req_str(v, "sdp")?;
             let mut call = lock(&engine.call);
+            if !sdp.is_empty() {
+                call.ring_answer_due = None;
+            }
             let out = call.bridge.local_call_answer_ready(generation, sdp)?;
             Ok(call_outcome(engine, &mut call, out, now, Vec::new()))
         }

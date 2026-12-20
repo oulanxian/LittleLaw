@@ -1,5 +1,8 @@
 #pragma once
+#include <QHash>
+#include <functional>
 #include <QJsonObject>
+#include <QPair>
 #include <QMainWindow>
 #include <QVector>
 
@@ -78,8 +81,28 @@ private:
   // 本机局域网地址 "IP:端口" 列表(多网卡列全;facade
   // pairing.localAddresses 与 QNetworkInterface 取并集)。
   QStringList localLanAddresses();
-  // 通话对话框(约定 call.*;内核未提供时如实报错)。
+  // 通话界面(call.*:拨打/接听/拒绝/挂断/静音/摄像头/失败原因)。
   void showCallDialog(const QString &peerId, const QString &peerName);
+  // 来电弹窗(事件触发 + call.state 回放兜底,非模态不阻塞轮询)。
+  void showIncomingCall(const QString &peerId, bool video);
+  // 被控邀请弹窗(权限勾选后 remote.respond,非模态)。
+  void showRemoteInvite(const QJsonObject &event);
+  // 独立远控窗口(画面拉帧/键鼠映射/工具栏/权限开关/断开)。
+  void showRemoteWindow();
+  // 状态回放:每轮 poll 后以 call.state/remote.state 为准补弹窗/
+  // 同步会话状态,事件错过也不丢邀请。
+  void syncCallRemoteState();
+  // 图片/视频全屏预览(缩放/滑动/播放;右上角感叹号看参数)。
+  void showMediaPreview(const QVector<MediaItem> &items, int index);
+  // 转发:选目标会话/设备后文本 sendText、文件 sendFile。
+  void showForwardPicker(const QString &title,
+                         const std::function<void(const Conversation &)>
+                             &onPick);
+  void forwardText(const QString &text);
+  void forwardFile(const QString &path, const QString &caption);
+  // 旧 .llenc 一键解密导出(保存对话框选明文原名位置)。
+  void decryptExportFile(const QString &encPath,
+                         const QString &originalName);
   // 定位并打开某设备的私聊会话;不存在返回 false。
   bool openConversationForPeer(const QString &peerId);
   void syncClipboardToPeer(const Device &d);
@@ -124,6 +147,7 @@ private:
   QVBoxLayout *deviceDetail_ = nullptr;
   QVBoxLayout *chatLayout_ = nullptr;
   QLabel *chatTitle_ = nullptr;
+  QLabel *chatRouteChip_ = nullptr;
   QLineEdit *chatInput_ = nullptr;
   QPushButton *sendBtn_ = nullptr;
   QVBoxLayout *fileDetail_ = nullptr;
@@ -145,4 +169,18 @@ private:
   bool permInput_ = false, permClipboard_ = true, permFile_ = true;
   bool remoteInputErrorLogged_ = false;
   QWidget *remoteCanvas_ = nullptr;
+  // 传输进度 fileId -> (doneBytes,totalBytes);progress/
+  // serveFinished/receiveFinished 事件维护,终态置 100%。
+  QHash<QString, QPair<qint64, qint64>> transferProgress_;
+  // 会话已授予权限(remote.state session.permissions)。
+  bool grantedInput_ = false, grantedClipboard_ = false,
+       grantedFile_ = false;
+  QString remoteRole_; // host/controller
+  // 非模态弹窗/窗口(防重复打开;关闭后置空)。
+  QDialog *incomingCallDialog_ = nullptr;
+  QDialog *remoteInviteDialog_ = nullptr;
+  QDialog *callDialog_ = nullptr;
+  QDialog *remoteWindow_ = nullptr;
+  QString incomingCallPeerId_;
+  QString remoteInvitePeerId_;
 };

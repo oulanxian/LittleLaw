@@ -321,11 +321,9 @@ struct DeviceRow: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(state.linkText(peerId: peer.deviceId))
-                    .font(.caption)
-                    .foregroundStyle(
-                        state.isOnline(peerId: peer.deviceId)
-                            ? Color.green : Color.secondary)
+                RouteBadge(
+                    route: state.routeInfo(peerId: peer.deviceId).route,
+                    label: state.routeInfo(peerId: peer.deviceId).label)
             }
         }
     }
@@ -342,7 +340,7 @@ struct DeviceRow: View {
 
     private var subtitle: String {
         var parts: [String] = []
-        if let model = peer.deviceModel, !model.isEmpty {
+        if let model = livePeer.deviceModel, !model.isEmpty {
             parts.append(model)
         } else if let platform = peer.platform, !platform.isEmpty {
             parts.append(platform)
@@ -651,6 +649,11 @@ struct DeviceDetailView: View {
         state.conversations.first { $0.peerId == peer.deviceId }
     }
 
+    /// 实时 peer（route/在线随刷新变，入参只是导航快照）。
+    private var livePeer: Peer {
+        state.peers.first { $0.deviceId == peer.deviceId } ?? peer
+    }
+
     var body: some View {
         List {
             Section {
@@ -705,14 +708,23 @@ struct DeviceDetailView: View {
                 }
             }
             Section("连接") {
-                LabeledContent("链路", value: state.linkText(peerId: peer.deviceId))
-                LabeledContent("平台", value: peer.platform ?? "未知")
-                if let model = peer.deviceModel, !model.isEmpty {
+                LabeledContent("当前连接模式") {
+                    RouteBadge(
+                        route: state.routeInfo(
+                            peerId: peer.deviceId).route,
+                        label: state.routeInfo(
+                            peerId: peer.deviceId).label)
+                }
+                Text(routeExplanation)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                LabeledContent("平台", value: livePeer.platform ?? "未知")
+                if let model = livePeer.deviceModel, !model.isEmpty {
                     LabeledContent("型号", value: model)
                 }
                 LabeledContent("地址", value: addressText)
                 LabeledContent(
-                    "最近在线", value: Format.relativeMs(peer.lastSeenMs))
+                    "最近在线", value: Format.relativeMs(livePeer.lastSeenMs))
                 LabeledContent(
                     "安全码", value: Format.pin(state.safetyCodes[peer.deviceId]))
                 LabeledContent("证书指纹") {
@@ -743,6 +755,19 @@ struct DeviceDetailView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("本机将删除该设备的配对记录并通知对方。")
+        }
+    }
+
+    private var routeExplanation: String {
+        switch state.routeInfo(peerId: peer.deviceId).route {
+        case "lan":
+            return "与对方在同一局域网，消息/文件/通话直连，不经服务器"
+        case "p2p":
+            return "已打通点对点直连，不经中继服务器"
+        case "relay", "mailbox":
+            return "经中继服务器转发（端到端加密，中继看不到内容）；通话/远控可用，延迟取决于中继"
+        default:
+            return "对方当前离线：消息与文件会排队，对方上线后自动补投；通话与远控需要对方在线"
         }
     }
 
