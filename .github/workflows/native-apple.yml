@@ -10,26 +10,23 @@
 # workflow_dispatch 的手动运行按钮通常要文件进入默认分支(main)后才在
 # Actions 页出现,届时可选择分支运行。无需任何 Secrets。
 #
-# 【产物与签名】只做未签名编译验证:swift build/test 产出的 macOS 可执行文件
-# 未签名、未公证、不是 .app;XCFramework 是静态库分片。iOS .app 需 Xcode
-# App target(仓库暂无 .xcodeproj),见下方条件步骤与 native/apple/README.md。
+# 【产物与签名】三个 artifact,全部未正式签名:
+#   - littlelaw-ios-unsigned-ipa:未签名 IPA,需 AltStore/Sideloadly 重签
+#     或 Xcode 选 Team 正式签名才能装真机(重签剥 App Group/组播权限);
+#   - littlelaw-macos-unsigned-app:macOS .app zip,仅 ad-hoc 签名、
+#     未公证,下载后首次打开需右键「打开」或去 quarantine;
+#   - llcore-xcframework-unsigned:静态库分片。
+# 工程由 native/apple/App/project.yml(XcodeGen spec)生成,不入库;
+# 打包逻辑在 native/apple/package.sh,CI 只调用它。
 #
-# 【未验证】本 workflow 编写时未真跑过 CI;首次运行大概率要在 Xcode 版本、
-# 链接框架清单、modulemap 路径等处按报错修正(与 README 未验证清单一致)。
+# 【未验证】swift build/test 已在远程跑通;XcodeGen 生成工程 +
+# xcodebuild 打 IPA/.app 尚未真跑,首次运行按报错修正(重点:本地
+# SPM 包引用、LIBRARY_SEARCH_PATHS、扩展 Info.plist 生成)。
 
 name: native-apple
 
 on:
   workflow_dispatch:
-    inputs:
-      build_ios:
-        description: "额外跑 iOS xcodebuild(需仓库已有 .xcodeproj 且 scheme 正确;未签名)"
-        type: boolean
-        default: false
-      ios_scheme:
-        description: "iOS 工程 scheme 名(build_ios=true 时用)"
-        type: string
-        default: "LittleLaw"
   push:
     branches: [feat/rust-core, main]
     paths:
@@ -57,7 +54,7 @@ concurrency:
 
 jobs:
   apple-macos:
-    name: llcore 交叉编译 + swift build/test(未签名)
+    name: llcore 交叉编译 + swift build/test + 未签名打包(IPA/.app)
     # macos-latest 取最新镜像:Xcode 需够新,代码里 .glassEffect 是
     # iOS 26/macOS 26 SDK API(#available 守卫不解决旧 SDK 无此符号的问题)。
     runs-on: macos-latest
@@ -127,30 +124,32 @@ jobs:
           esac
           LIBRARY_PATH="$PWD/Libs/$HOST_TRIPLE" swift test
 
-      # iOS 条件步骤:仅手动触发且勾选 build_ios 时跑。
-      # 前置:仓库里已有 Xcode App 工程(.xcodeproj,含 App target 依赖
-      # LittleLawUI + 嵌入 Libs/llcore.xcframework,建法见 README「iOS 真机步骤」)。
-      # 当前骨架无 .xcodeproj,勾选后会在此明确报错,不会假装成功。
-      # CODE_SIGNING_ALLOWED=NO:只验编译,不签名、不能装真机/TestFlight;
-      # 真机签名需开发者证书与 provisioning profile 走 Secrets 另行接入。
-      - name: iOS xcodebuild(条件步骤,未签名)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ios }}
-        env:
-          IOS_SCHEME: ${{ inputs.ios_scheme }}
-        run: |
-          PROJ="$(find native/apple -maxdepth 2 -name '*.xcodeproj' -print -quit)"
-          if [ -z "$PROJ" ]; then
-            echo "错误:native/apple 下没有 .xcodeproj,无法 xcodebuild iOS。" >&2
-            echo "先按 native/apple/README.md「iOS 真机步骤」在 Xcode 建 App 工程并入库," >&2
-            echo "再手动触发本 workflow 并勾选 build_ios、填对 scheme。" >&2
-            exit 1
-          fi
-          echo "工程:$PROJ  scheme:$IOS_SCHEME"
-          xcodebuild build \
-            -project "$PROJ" \
-            -scheme "$IOS_SCHEME" \
-            -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO
+      # 打包:iOS 未签名 IPA + macOS .app(ad-hoc 签名)zip。
+      # package.sh 内部:xcodegen generate(App/project.yml)-> xcodebuild
+      # Release CODE_SIGNING_ALLOWED=NO -> Payload 组装 IPA / ditto 打 zip,
+      # 并校验包内可执行文件。Libs/ 已由上面 xcframework 步骤生成,
+      # 脚本不会重复交叉编译。
+      - name: 安装 XcodeGen(缺失时)
+        run: command -v xcodegen || brew install xcodegen
+
+      - name: 打包 iOS 未签名 IPA + macOS .app
+        run: bash native/apple/package.sh all
+
+      - name: 上传 iOS 未签名 IPA(需重签才能装真机)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-ios-unsigned-ipa
+          path: native/apple/dist/LittleLaw-unsigned.ipa
+          if-no-files-found: error
+
+      - name: 上传 macOS .app(ad-hoc 签名,未公证)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-macos-unsigned-app
+          path: native/apple/dist/LittleLaw-macOS-unsigned.zip
+          if-no-files-found: error
 
       - name: 上传 llcore.xcframework(未签名静态库)
         if: success()
