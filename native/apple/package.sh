@@ -23,6 +23,7 @@
 # 未验证:编写环境无 Xcode/XcodeGen,本脚本只做过 bash -n 静态检查,
 # 未真跑。首次在 Mac/CI 上跑时逐段看报错修正。
 set -euo pipefail
+set -x
 
 cd "$(dirname "$0")"
 APPLE_DIR="$PWD"
@@ -63,7 +64,10 @@ build_ios() {
     -destination 'generic/platform=iOS' \
     -derivedDataPath "$BUILD_DIR/DerivedData-iOS" \
     CODE_SIGNING_ALLOWED=NO \
-    CODE_SIGNING_REQUIRED=NO
+    CODE_SIGNING_REQUIRED=NO \
+    CODE_SIGN_IDENTITY="" \
+    EXPANDED_CODE_SIGN_IDENTITY="" \
+    2>&1 | tee "$DIST_DIR/package-ios.log" || { tail -n 120 "$DIST_DIR/package-ios.log" >&2; exit 65; }
   local app="$BUILD_DIR/DerivedData-iOS/Build/Products/Release-iphoneos/LittleLaw.app"
   [ -d "$app" ] || die "找不到构建产物 $app"
   [ -x "$app/LittleLaw" ] || die "$app 里没有可执行文件 LittleLaw"
@@ -92,7 +96,10 @@ build_mac() {
     -destination 'generic/platform=macOS' \
     -derivedDataPath "$BUILD_DIR/DerivedData-mac" \
     CODE_SIGNING_ALLOWED=NO \
-    CODE_SIGNING_REQUIRED=NO
+    CODE_SIGNING_REQUIRED=NO \
+    CODE_SIGN_IDENTITY="" \
+    EXPANDED_CODE_SIGN_IDENTITY="" \
+    2>&1 | tee "$DIST_DIR/package-mac.log" || { tail -n 120 "$DIST_DIR/package-mac.log" >&2; exit 65; }
   local app="$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
   [ -d "$app" ] || die "找不到构建产物 $app"
   [ -x "$app/Contents/MacOS/LittleLaw" ] \
