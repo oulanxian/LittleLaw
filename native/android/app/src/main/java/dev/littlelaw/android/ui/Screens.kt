@@ -1716,6 +1716,10 @@ fun AssistScreen(
     onNotice: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    var notice by remember { mutableStateOf<String?>(null) }
+    var permInput by remember { mutableStateOf(repository.permInput) }
+    var permClipboard by remember { mutableStateOf(repository.permClipboard) }
+    var permFile by remember { mutableStateOf(repository.permFile) }
     PageColumn {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("‹ 返回", modifier = Modifier.clickable(onClick = onBack)
