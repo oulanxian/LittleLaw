@@ -50,10 +50,12 @@ targets:
     platform: iOS
     sources:
       - path: ../Sources/LittleLawApp
-    resources:
-      # AppIcon PNG 由 ../decode_icons.sh 从现版 base64 源
-      # 解码生成(生成物不入库),package.sh 打包前自动解码。
+      # AppIcon PNG 由 ../decode_icons.sh 从现版 base64 源解码生成
+      # (生成物不入库),package.sh 打包前自动解码。
+      # 注意:XcodeGen 无 target 级 resources 键(写了会被静默忽略,
+      # 图标不进包,CI 实证),必须挂 sources + buildPhase: resources。
       - path: Assets.xcassets
+        buildPhase: resources
     dependencies:
       - package: LittleLawApple
         product: LittleLawUI
@@ -117,8 +119,8 @@ targets:
     productName: LittleLaw
     sources:
       - path: ../Sources/LittleLawApp
-    resources:
       - path: Assets.xcassets
+        buildPhase: resources
     dependencies:
       - package: LittleLawApple
         product: LittleLawUI

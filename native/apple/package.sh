@@ -75,6 +75,11 @@ build_ios() {
   local app="$BUILD_DIR/DerivedData-iOS/Build/Products/Release-iphoneos/LittleLaw.app"
   [ -d "$app" ] || die "找不到构建产物 $app"
   [ -x "$app/LittleLaw" ] || die "$app 里没有可执行文件 LittleLaw"
+  # 图标必须进包:Assets.car 缺失即失败(防 XcodeGen resources 键
+  # 被静默忽略导致无图标包流出,真机实证)。
+  [ -f "$app/Assets.car" ] || die "$app 缺 Assets.car,AppIcon 未进包(查 project.yml sources buildPhase)"
+  /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$app/Info.plist" >/dev/null 2>&1 \
+    || die "$app/Info.plist 缺 CFBundleIcons,AppIcon 未生效"
   # IPA = zip(Payload/LittleLaw.app)。ditto --keepParent 保留 Payload 层。
   rm -rf "$BUILD_DIR/Payload" "$DIST_DIR/LittleLaw-unsigned.ipa"
   mkdir -p "$BUILD_DIR/Payload"
@@ -118,6 +123,8 @@ build_mac() {
   local exe
   exe=$(find "$app/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -1)
   [ -n "$exe" ] || die "$app 里没有可执行文件 Contents/MacOS/*"
+  [ -f "$app/Contents/Resources/Assets.car" ] || [ -f "$app/Contents/Resources/AppIconMac.icns" ] \
+    || die "$app 缺 Assets.car/AppIconMac.icns,mac 图标未进包"
   # ad-hoc 签名:Apple Silicon 执行的最低限度,不是开发者签名/公证。
   codesign --force --deep --sign - "$app"
   codesign --verify --deep --strict "$app"
