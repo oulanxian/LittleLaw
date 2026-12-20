@@ -435,7 +435,10 @@ typedef struct llcore_engine llcore_engine_t;
  *                "announceIntervalMs":3000,"scanIntervalMs":15000,
  *                "heartbeatIntervalMs":15000,
  *                "autoAcceptFiles":true,"encryptFilesAtRest":false,
- *                "rendezvousUrl":"wss://...","rendezvousEndpoint":"host:port"}}
+ *                "rendezvousUrl":"wss://...","rendezvousEndpoint":"host:port",
+ *                "rendezvousRootCertsPem":"-----BEGIN CERTIFICATE-----..."}}
+ *                wss 校验根 PEM 整包;缺省读系统 CA 文件,
+ *                无 CA 文件的平台(iOS/Android)壳必须注入
  * 构造即把 store 已配对对端令牌种入 rendezvous。 */
 int llcore_engine_create(const uint8_t *config, size_t config_len,
                          llcore_engine_t **out_handle);
@@ -495,6 +498,20 @@ void llcore_engine_close(llcore_engine_t *handle);
  *       answerDeliveryResult{host,ok,message})回传;
  *       邀请方收 answerDelivered{answerBlob} 事件后
  *       acceptRemoteAnswer 入账;
+ *     pairing.localAddresses->{addresses[],grpcPort}
+ *       本机局域网 IP:端口候选(多网卡列全,设备页展示
+ *       供手动配对核对;壳系统枚举可与之取并集);
+ *     pairing.makeLanPairCode{addresses?}
+ *       ->{kind:"lan",code,addresses[],expiresAtMs,ttlSec}
+ *       局域网二维码 LLT1.(IP:端口缺省 47520+指纹+一次性
+ *       tap 令牌,2 分钟有效;addresses 缺省内核枚举本机
+ *       IPv4,壳枚举更准时传入 host:port 或裸 IP);
+ *       pairing.revokeLanPairCode{} 已展示码立即失效;
+ *       pairing.acceptLanPairCode{code}
+ *       ->{kind:"lan",accepted,message,peerId,peerInfo}
+ *       扫码后直连对方 gRPC PairWithTap,不经中转(同步);
+ *       pairing.classifyPairCode{code}
+ *       ->{kind:"lan"|"remote"|"unknown"} 扫码自动分流;
  *     pairing.requestPair{deviceId}|{host,port,expectedFingerprint?}
  *       异步->{status:"started"},完成事件 pairCompleted
  *       {accepted,message,peerId,peerInfo};
@@ -557,6 +574,11 @@ void llcore_engine_close(llcore_engine_t *handle);
  *     pairing.onPairWithTap{requestBase64,host,nowMs?}->
  *       {response{accepted,responder,sessionToken,message},
  *        responseBase64}
+ *     pairing.makeLanPairCode{addresses?,nowMs?}
+ *       ->{kind:"lan",code,addresses[],expiresAtMs,ttlSec}
+ *       (sans-IO 可生成;acceptLanPairCode 须 transport)
+ *     pairing.revokeLanPairCode{}
+ *     pairing.classifyPairCode{code}->{kind}
  *     pairing.beginRemoteOffer{nowMs?}->{offerToken}
  *     pairing.cancelRemoteOffer{}
  *     pairing.pendingRemoteOfferToken->{offerToken}

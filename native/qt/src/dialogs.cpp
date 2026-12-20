@@ -1,7 +1,9 @@
 // 扫码配对与通话对话框(与 Android/Apple 壳同流程同约定)。
 // 扫码:摄像头(Qt Multimedia 可选,构建时有才启用)+ 图片导入 +
-// 粘贴引导码三路,LLQ3 分片收集重组;我的二维码:offer 引导码
-// 分片轮播。通话:约定 call.* facade,内核未提供时如实报错。
+// 粘贴配对码三路,LLQ3 分片收集重组,局域网码(LLT1.)/远程码
+// (LLB.)自动识别;我的二维码:局域网/远程可切换(局域网同网
+// 直连不走中转、2 分钟一次性;远程经中转、10 分钟分片轮播)。
+// 通话:约定 call.* facade,内核未提供时如实报错。
 #include "mainwindow.h"
 
 #include <QApplication>
@@ -88,6 +90,28 @@ struct ScanState {
 
 } // namespace
 
+QStringList MainWindow::localLanAddresses() {
+  QStringList out;
+  int port = 47520;
+  if (engine_->isOpen()) {
+    QString err;
+    const QJsonObject res = engine_->call(
+        QStringLiteral("pairing.localAddresses"), {}, &err);
+    port = res.value(QStringLiteral("grpcPort")).toInt(47520);
+    for (const QJsonValue &v : res.value("addresses").toArray()) {
+      const QString text = v.toString();
+      if (!text.isEmpty() && !out.contains(text))
+        out.push_back(text);
+    }
+  }
+  for (const QString &ip : localIPv4Addresses()) {
+    const QString text = QStringLiteral("%1:%2").arg(ip).arg(port);
+    if (!out.contains(text))
+      out.push_back(text);
+  }
+  return out;
+}
+
 void MainWindow::showScanPair(bool myCodeFirst) {
   if (demoMode_ || !engine_->isOpen()) {
     QMessageBox::information(
@@ -138,7 +162,33 @@ void MainWindow::showScanPair(bool myCodeFirst) {
             .remove(QLatin1Char('\n'))
             .remove(QLatin1Char('\t'));
         if (blob.isEmpty()) {
-          setStatus(QStringLiteral("引导码为空"));
+          setStatus(QStringLiteral("配对码为空"));
+          return;
+        }
+        // 局域网码(LLT1.)直连对方 gRPC 配对,不经中转;
+        // 远程引导码(LLB.)走下方 offer/answer 流程。
+        if (blob.startsWith(QStringLiteral("LLT1."))) {
+          QString lerr;
+          const QJsonObject out = engine_->call(
+              QStringLiteral("pairing.acceptLanPairCode"),
+              QJsonObject{{"code", blob}}, &lerr);
+          if (!lerr.isEmpty() || !out.value("accepted").toBool()) {
+            setStatus(QStringLiteral("局域网配对失败:%1")
+                          .arg(!lerr.isEmpty()
+                                   ? lerr
+                                   : out.value("message").toString()));
+            return;
+          }
+          refreshAll();
+          QString name = out.value("peerInfo")
+                             .toObject()
+                             .value("deviceName")
+                             .toString();
+          if (name.isEmpty())
+            name = QStringLiteral("对方设备");
+          setStatus(QStringLiteral("已通过局域网与「%1」配对成功"
+                                   "(直连,未走中转)")
+                        .arg(name));
           return;
         }
         QString err;
@@ -356,7 +406,7 @@ void MainWindow::showScanPair(bool myCodeFirst) {
 
   auto *paste = new QPlainTextEdit;
   paste->setPlaceholderText(
-      QStringLiteral("粘贴对方的引导码(整码或 LLQ3 分片逐帧粘贴)"));
+      QStringLiteral("粘贴对方的配对码(局域网/远程均可,整码或 LLQ3 分片逐帧粘贴)"));
   paste->setMaximumHeight(80);
   scanLay->addWidget(paste);
   auto *scanOps = new QHBoxLayout;
@@ -424,23 +474,78 @@ void MainWindow::showScanPair(bool myCodeFirst) {
   scanLay->addStretch();
   tabs->addTab(scanTab, QStringLiteral("扫一扫"));
 
-  // ---------- 我的二维码 ----------
+  // ---------- 我的二维码(局域网/远程可切换) ----------
   auto *myTab = new QWidget;
   auto *myLay = new QVBoxLayout(myTab);
+  auto *kindRow = new QHBoxLayout;
+  auto *lanBtn = new QPushButton(QStringLiteral("局域网"));
+  auto *remoteBtn = new QPushButton(QStringLiteral("远程"));
+  lanBtn->setCheckable(true);
+  remoteBtn->setCheckable(true);
+  lanBtn->setChecked(true); // 默认局域网:同网直连最快
+  kindRow->addWidget(lanBtn);
+  kindRow->addWidget(remoteBtn);
+  kindRow->addStretch();
+  myLay->addLayout(kindRow);
+  const QStringList localAddrs = localLanAddresses();
+  auto *localAddrLabel = new QLabel(
+      localAddrs.isEmpty()
+          ? QStringLiteral("本机局域网地址:未检测到(未连 Wi-Fi/局域网)")
+          : QStringLiteral("本机局域网地址:%1")
+                .arg(localAddrs.join(QStringLiteral("、"))));
+  localAddrLabel->setWordWrap(true);
+  localAddrLabel->setAlignment(Qt::AlignCenter);
+  myLay->addWidget(localAddrLabel);
   auto *myQr = new QLabel;
   myQr->setAlignment(Qt::AlignCenter);
   myQr->setMinimumHeight(340);
   myLay->addWidget(myQr);
-  auto *myInfo = new QLabel(
-      QStringLiteral("让对方扫这个码与你配对(10 分钟有效,"
-                     "重新生成会使上一份失效)"));
+  auto *myInfo = new QLabel;
   myInfo->setWordWrap(true);
   myInfo->setAlignment(Qt::AlignCenter);
   myLay->addWidget(myInfo);
   auto myBlob = std::make_shared<QString>();
   auto myTimer = new QTimer(dialog);
-  auto regenerate = [this, myQr, myInfo, myBlob, myTimer, setStatus] {
+  auto lanKind = std::make_shared<bool>(true);
+  std::function<void()> regenerate = [this, myQr, myInfo, myBlob,
+                                      myTimer, lanKind, setStatus] {
+    myTimer->stop();
+    disconnect(myTimer, nullptr, nullptr, nullptr);
     QString err;
+    QString blob;
+    if (*lanKind) {
+      // 局域网码:壳枚举地址传入,端口内核补实际值(缺省 47520)。
+      QJsonArray addresses;
+      for (const QString &ip : localIPv4Addresses())
+        addresses.append(ip);
+      const QJsonObject out = engine_->call(
+          QStringLiteral("pairing.makeLanPairCode"),
+          QJsonObject{{"addresses", addresses}}, &err);
+      blob = out.value(QStringLiteral("code")).toString();
+      if (blob.isEmpty()) {
+        myQr->setText(QStringLiteral("局域网二维码生成失败"));
+        setStatus(QStringLiteral("生成局域网二维码失败:%1。"
+                                 "不在同一网络时可切换到「远程」")
+                      .arg(err.isEmpty()
+                               ? QStringLiteral("内核未返回 code")
+                               : err));
+        return;
+      }
+      *myBlob = blob;
+      QString encErr;
+      const QImage image = qr::encodeImage(blob, 360, &encErr);
+      if (!image.isNull())
+        myQr->setPixmap(QPixmap::fromImage(image));
+      QStringList addrs;
+      for (const QJsonValue &v : out.value("addresses").toArray())
+        addrs.push_back(v.toString());
+      myInfo->setText(
+          QStringLiteral("同一局域网内扫码直连配对,不走中转;"
+                         "2 分钟内有效、只能用一次\n本机地址:%1")
+              .arg(addrs.join(QStringLiteral("、"))));
+      setStatus(QStringLiteral("局域网配对二维码已生成"));
+      return;
+    }
     const QString token =
         engine_->call(QStringLiteral("pairing.beginRemoteOffer"), {}, &err)
             .value(QStringLiteral("offerToken"))
@@ -450,10 +555,9 @@ void MainWindow::showScanPair(bool myCodeFirst) {
           err.isEmpty() ? QStringLiteral("内核未返回 offerToken") : err));
       return;
     }
-    const QString blob =
-        makeOobBlob(engine_, QStringLiteral("offer"), token, &err);
+    blob = makeOobBlob(engine_, QStringLiteral("offer"), token, &err);
     if (blob.isEmpty()) {
-      setStatus(QStringLiteral("生成配对二维码失败:%1").arg(err));
+      setStatus(QStringLiteral("生成远程二维码失败:%1").arg(err));
       return;
     }
     *myBlob = blob;
@@ -470,44 +574,58 @@ void MainWindow::showScanPair(bool myCodeFirst) {
       if (!image.isNull())
         myQr->setPixmap(QPixmap::fromImage(image));
       myInfo->setText(
-          QStringLiteral("让对方扫这个码与你配对 · 第 %1/%2 帧轮播"
-                         "(10 分钟有效)")
+          QStringLiteral("不在同一网络时用:对方扫码后应答经中转回传"
+                         " · 第 %1/%2 帧轮播(10 分钟有效)")
               .arg(*index % frames.size() + 1)
               .arg(frames.size()));
     };
     showFrame();
-    myTimer->stop();
-    disconnect(myTimer, nullptr, nullptr, nullptr);
     connect(myTimer, &QTimer::timeout, myQr, [index, showFrame] {
       ++(*index);
       showFrame();
     });
     myTimer->start(1200);
-    setStatus(QStringLiteral("配对二维码已生成"));
+    setStatus(QStringLiteral("远程配对二维码已生成"));
   };
+  connect(lanBtn, &QPushButton::clicked, dialog,
+          [lanBtn, remoteBtn, lanKind, regenerate] {
+            *lanKind = true;
+            lanBtn->setChecked(true);
+            remoteBtn->setChecked(false);
+            regenerate();
+          });
+  connect(remoteBtn, &QPushButton::clicked, dialog,
+          [lanBtn, remoteBtn, lanKind, regenerate] {
+            *lanKind = false;
+            remoteBtn->setChecked(true);
+            lanBtn->setChecked(false);
+            regenerate();
+          });
   auto *myOps = new QHBoxLayout;
   auto *regenBtn = new QPushButton(QStringLiteral("重新生成"));
   connect(regenBtn, &QPushButton::clicked, dialog, regenerate);
-  auto *copyBtn = new QPushButton(QStringLiteral("复制引导码"));
+  auto *copyBtn = new QPushButton(QStringLiteral("复制配对码"));
   connect(copyBtn, &QPushButton::clicked, dialog, [myBlob, setStatus] {
     if (myBlob->isEmpty()) {
       setStatus(QStringLiteral("先生成二维码再复制"));
       return;
     }
     QApplication::clipboard()->setText(*myBlob);
-    setStatus(QStringLiteral("引导码已复制,可发给对方粘贴配对"));
+    setStatus(QStringLiteral("配对码已复制,可发给对方粘贴配对"));
   });
-  auto *cancelBtn = new QPushButton(QStringLiteral("取消邀请"));
+  auto *cancelBtn = new QPushButton(QStringLiteral("撤销/取消"));
   connect(cancelBtn, &QPushButton::clicked, dialog,
-          [this, myQr, myTimer, setStatus] {
+          [this, myQr, myTimer, lanKind, setStatus] {
             QString err;
-            engine_->call(QStringLiteral("pairing.cancelRemoteOffer"), {},
-                          &err);
+            engine_->call(*lanKind
+                              ? QStringLiteral("pairing.revokeLanPairCode")
+                              : QStringLiteral("pairing.cancelRemoteOffer"),
+                          {}, &err);
             myTimer->stop();
-            myQr->setText(QStringLiteral("邀请已取消"));
-            setStatus(err.isEmpty() ? QStringLiteral("邀请已取消")
-                                    : QStringLiteral("取消邀请失败:%1")
-                                          .arg(err));
+            myQr->setText(QStringLiteral("二维码已撤销"));
+            setStatus(err.isEmpty()
+                          ? QStringLiteral("二维码已撤销,旧码失效")
+                          : QStringLiteral("撤销失败:%1").arg(err));
           });
   myOps->addWidget(regenBtn);
   myOps->addWidget(copyBtn);
@@ -516,6 +634,11 @@ void MainWindow::showScanPair(bool myCodeFirst) {
   myLay->addLayout(myOps);
   myLay->addStretch();
   tabs->addTab(myTab, QStringLiteral("我的二维码"));
+  // 关对话框撤销局域网码,不留活码。
+  connect(dialog, &QDialog::finished, dialog, [this] {
+    QString err;
+    engine_->call(QStringLiteral("pairing.revokeLanPairCode"), {}, &err);
+  });
 
   tabs->setCurrentIndex(myCodeFirst ? 1 : 0);
   if (myCodeFirst)

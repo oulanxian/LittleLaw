@@ -387,6 +387,9 @@ struct ChatView: View {
                                         ? Color.accentColor.opacity(0.12)
                                         : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 12))
+                                // 整行可长按:文本气泡无显式命中形状时
+                                // 长按菜单(删除入口)时灵时不灵。
+                                .contentShape(Rectangle())
                                 .contextMenu {
                                     messageMenu(message)
                                 }
@@ -498,6 +501,17 @@ struct ChatView: View {
                     Image(systemName: "video")
                 }
                 .accessibilityLabel("视频通话")
+            }
+            // 联系人/设备详情入口:解除配对(带确认)在详情页底部,
+            // 此前只能从设备页深挖,聊天页无入口被报"不能解除"。
+            ToolbarItem {
+                NavigationLink {
+                    DeviceDetailView(peer: peer)
+                        .environmentObject(state)
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .accessibilityLabel("设备详情")
             }
         }
     }
@@ -696,11 +710,13 @@ struct ChatView: View {
                 }
             }
         }
-        Button("删除", role: .destructive) {
+        Button(role: .destructive) {
             Task {
                 await state.deleteMessage(conversation: item, message: message)
                 await reload()
             }
+        } label: {
+            Label("删除（同步给对方）", systemImage: "trash")
         }
     }
 

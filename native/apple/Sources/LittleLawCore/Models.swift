@@ -375,6 +375,61 @@ extension LittleLawEngine {
         return token
     }
 
+    /// 本机局域网地址候选（pairing.localAddresses
+    /// -> {addresses:["IP:端口"],grpcPort}，多网卡列全）。
+    /// 设备页/二维码页展示供手动配对核对。
+    public func localAddresses() async throws -> (addresses: [String], grpcPort: Int) {
+        let outcome = try await call(method: "pairing.localAddresses")
+        let addresses = (outcome["addresses"]?.arrayValue ?? [])
+            .compactMap { $0.stringValue }
+        return (addresses, outcome["grpcPort"]?.intValue ?? 47520)
+    }
+
+    /// 生成局域网配对二维码（pairing.makeLanPairCode{addresses?}
+    /// -> {kind:"lan",code,addresses,expiresAtMs,ttlSec}）。
+    /// 码内含本机局域网 IP:端口（缺省 47520）+ 指纹 +
+    /// 一次性令牌，2 分钟有效；addresses 传壳枚举的裸 IP
+    /// 或 host:port，空则内核枚举。对方扫码直连本机
+    /// gRPC 配对，不经中转。
+    public func makeLanPairCode(addresses: [String]) async throws -> JSONValue {
+        var params: [String: JSONValue] = [:]
+        if !addresses.isEmpty {
+            params["addresses"] = .array(addresses.map { .string($0) })
+        }
+        let outcome = try await call(
+            method: "pairing.makeLanPairCode", params: params)
+        guard outcome["code"]?.stringValue?.isEmpty == false else {
+            throw LlcoreError.malformedResult("pairing.makeLanPairCode 未返回 code")
+        }
+        return outcome
+    }
+
+    /// 撤销局域网配对码（pairing.revokeLanPairCode），
+    /// 已展示的码立即失效。
+    public func revokeLanPairCode() async throws {
+        _ = try await call(method: "pairing.revokeLanPairCode")
+    }
+
+    /// 扫到局域网码后直连配对（pairing.acceptLanPairCode{code}
+    /// -> {kind:"lan",accepted,message,peerId,peerInfo}）。
+    /// 内核并行探测码内地址再串行 PairWithTap（pin 指纹），
+    /// 不经中转；同步阻塞约数秒，在引擎队列执行不堵 UI。
+    @discardableResult
+    public func acceptLanPairCode(code: String) async throws -> JSONValue {
+        try await call(
+            method: "pairing.acceptLanPairCode",
+            params: ["code": .string(code)])
+    }
+
+    /// 识别配对码种类（pairing.classifyPairCode{code}
+    /// -> {kind:"lan"|"remote"|"unknown"}），扫码自动分流。
+    public func classifyPairCode(code: String) async throws -> String {
+        let outcome = try await call(
+            method: "pairing.classifyPairCode",
+            params: ["code": .string(code)])
+        return outcome["kind"]?.stringValue ?? "unknown"
+    }
+
     /// 放弃进行中的邀请（pairing.cancelRemoteOffer）。
     public func cancelRemoteOffer() async throws {
         _ = try await call(method: "pairing.cancelRemoteOffer")

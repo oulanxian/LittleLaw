@@ -64,11 +64,10 @@ use crate::crypto::{BackupCodec, FileVault};
 use crate::discovery::{self, DatagramOutcome, DiscoveryTracker, RejectReason};
 use crate::error::{Error, Result, LLCORE_ERR_ARG, LLCORE_ERR_BUFFER, LLCORE_OK};
 use crate::identity::{
-    der_of_cert_pem, fingerprint_of_cert_pem, key_pem_parse, public_point65_of_cert_der,
-    Identity,
+    der_of_cert_pem, fingerprint_of_cert_pem, key_pem_parse, public_point65_of_cert_der, Identity,
 };
 use crate::json::{self, Value};
-use crate::oob::OobBlob;
+use crate::oob::{self, LanOobPayload, OobBlob};
 use crate::pairing::{self, PairingManager};
 use crate::proto::{
     CallAnswer, CallCandidate, CallEnd, CallOffer, Envelope, FileData, FileDataAck,
@@ -1241,6 +1240,49 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
             "offerToken",
             sv(&node.begin_remote_offer()?),
         )])),
+        // 局域网二维码(LLT1.):make 生成一次性 tap 码
+        // (addresses 可选,壳枚举优先;缺省内核枚举本机
+        // IPv4 + 实际端口,缺省 47520);accept 扫码后直连
+        // 对方 gRPC PairWithTap,不经中转(同步:并行探测
+        // 1.2s + 串行配对,壳在后台队列调用)。
+        ("pairing", "localAddresses") => Ok(empty_outcome(vec![
+            (
+                "addresses",
+                Value::Array(node.local_lan_addresses().iter().map(|a| sv(a)).collect()),
+            ),
+            ("grpcPort", iv(node.grpc_port() as i64)),
+        ])),
+        ("pairing", "makeLanPairCode") => {
+            let made = node.make_lan_pair_code(opt_addresses(v).as_deref())?;
+            Ok(lan_pair_code_outcome(
+                &made.code,
+                &made.addresses,
+                made.expires_at_ms,
+            ))
+        }
+        ("pairing", "revokeLanPairCode") => {
+            node.revoke_lan_pair_code();
+            Ok(empty_outcome(vec![]))
+        }
+        ("pairing", "acceptLanPairCode") => {
+            let result = node.accept_lan_pair_code(req_str(v, "code")?)?;
+            Ok(empty_outcome(vec![
+                ("kind", sv("lan")),
+                ("accepted", bv(result.accepted)),
+                ("message", sv(&result.message)),
+                (
+                    "peerId",
+                    opt_sv(&result.peer_info.as_ref().map(|p| p.device_id.clone())),
+                ),
+                ("peerInfo", opt_pairing_info_json(&result.peer_info)),
+            ]))
+        }
+        ("pairing", "classifyPairCode") => Ok(empty_outcome(vec![(
+            "kind",
+            sv(oob::classify_pair_code(req_str(v, "code")?)
+                .map(|k| k.as_str())
+                .unwrap_or("unknown")),
+        )])),
         ("pairing", "cancelRemoteOffer") => {
             node.cancel_remote_offer();
             Ok(empty_outcome(vec![]))
@@ -2009,6 +2051,30 @@ fn oob_blob_of(v: &Value, now: i64) -> Result<OobBlob> {
     }
 }
 
+/// 局域网配对码 outcome(makeLanPairCode 两模式共用形状)。
+fn lan_pair_code_outcome(code: &str, addresses: &[String], expires_at_ms: i64) -> Value {
+    empty_outcome(vec![
+        ("kind", sv("lan")),
+        ("code", sv(code)),
+        (
+            "addresses",
+            Value::Array(addresses.iter().map(|a| sv(a)).collect()),
+        ),
+        ("expiresAtMs", iv(expires_at_ms)),
+        ("ttlSec", iv(pairing::TAP_TOKEN_TTL_MS / 1000)),
+    ])
+}
+
+/// 请求里可选 addresses[];缺省/空数组返回 None(内核枚举)。
+fn opt_addresses(v: &Value) -> Option<Vec<String>> {
+    let list = str_array(v, "addresses").ok()?;
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
+}
+
 fn dispatch_pairing(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
     let now = now_of(v);
     match name {
@@ -2175,6 +2241,107 @@ fn dispatch_pairing(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 ],
             ))
         }
+        // 局域网二维码 sans-IO:生成/撤销/分类可做(令牌
+        // 窗口在本状态机);accept 需真拨号,明确报错不假装。
+        "localAddresses" => {
+            let port = *lock(&engine.grpc_port);
+            let port = if port > 0 {
+                port
+            } else {
+                crate::engine::DEFAULT_GRPC_PORT as i32
+            };
+            let mut addresses: Vec<String> = Vec::new();
+            for ip in crate::engine::local_ipv4_addresses() {
+                if ip.starts_with("169.254.") {
+                    continue;
+                }
+                let text = format!("{ip}:{port}");
+                if !addresses.contains(&text) {
+                    addresses.push(text);
+                }
+            }
+            Ok(empty_outcome(vec![
+                (
+                    "addresses",
+                    Value::Array(addresses.iter().map(|a| sv(a)).collect()),
+                ),
+                ("grpcPort", iv(port as i64)),
+            ]))
+        }
+        "makeLanPairCode" => {
+            let port = *lock(&engine.grpc_port);
+            let port = if port > 0 {
+                port as u16
+            } else {
+                crate::engine::DEFAULT_GRPC_PORT
+            };
+            let mut candidates: Vec<String> = Vec::new();
+            match opt_addresses(v) {
+                Some(list) => {
+                    for entry in &list {
+                        let entry = entry.trim();
+                        if entry.is_empty() {
+                            continue;
+                        }
+                        if let Some((host, p)) = oob::parse_lan_address(entry) {
+                            let text = format!("{host}:{p}");
+                            if !candidates.contains(&text) {
+                                candidates.push(text);
+                            }
+                        } else if !entry.contains(':') {
+                            let text = format!("{entry}:{port}");
+                            if !candidates.contains(&text) {
+                                candidates.push(text);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for ip in crate::engine::local_ipv4_addresses() {
+                        if !ip.starts_with("169.254.") {
+                            let text = format!("{ip}:{port}");
+                            if !candidates.contains(&text) {
+                                candidates.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+            candidates.truncate(16);
+            if candidates.is_empty() {
+                return Err(Error::Io(
+                    "未找到本机局域网 IP,无法生成局域网二维码;                     请确认已连接 Wi-Fi/局域网,或改用远程二维码"
+                        .into(),
+                ));
+            }
+            let tap_token = lock(&engine.pairing).generate_tap_token(now)?;
+            let payload = LanOobPayload {
+                tap_token,
+                addresses: candidates.clone(),
+                device_id: engine.identity.device_id.clone(),
+                device_name: engine.identity.device_name.clone(),
+                fingerprint: engine.identity.fingerprint.clone(),
+                created_at_ms: now,
+            };
+            Ok(lan_pair_code_outcome(
+                &payload.encode(),
+                &candidates,
+                now + pairing::TAP_TOKEN_TTL_MS,
+            ))
+        }
+        "revokeLanPairCode" => {
+            lock(&engine.pairing).revoke_tap_token();
+            Ok(empty_outcome(vec![]))
+        }
+        "acceptLanPairCode" => Err(Error::Arg(
+            "acceptLanPairCode 需要 transport 模式直连对方 gRPC,             sans-IO 模式请用 pairing.beginTapPair 自备传输",
+        )),
+        "classifyPairCode" => Ok(empty_outcome(vec![(
+            "kind",
+            sv(oob::classify_pair_code(req_str(v, "code")?)
+                .map(|k| k.as_str())
+                .unwrap_or("unknown")),
+        )])),
         "beginRemoteOffer" => Ok(empty_outcome(vec![(
             "offerToken",
             sv(&lock(&engine.pairing).begin_remote_offer(now)?),

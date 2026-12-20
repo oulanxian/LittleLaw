@@ -5,7 +5,9 @@ import Foundation
 /// enabled / grpcPort / bindIp / discoveryPort / discoveryEnabled /
 /// discoveryTargets / includeLoopbackScan / announceIntervalMs /
 /// scanIntervalMs / heartbeatIntervalMs / autoAcceptFiles /
-/// encryptFilesAtRest / rendezvousUrl / rendezvousEndpoint。
+/// encryptFilesAtRest / rendezvousUrl / rendezvousEndpoint /
+/// rendezvousRootCertsPem（wss 时注入系统信任锚，见
+/// SystemRootCerts；iOS 无 CA 文件，不注入中转连不上）。
 ///
 /// 壳只暴露用户真正要改的三项（enabled、discoveryEnabled、
 /// rendezvousUrl），其余取头文件缺省值并在 config 里显式写出，
@@ -88,6 +90,13 @@ public struct TransportSettings: Equatable, Sendable {
         let url = normalizedRendezvousUrl
         if !url.isEmpty {
             transport["rendezvousUrl"] = .string(url)
+            // wss 校验根：注入系统信任锚 PEM。内核 rustls 无
+            // 内置根、iOS 无 CA 文件，缺了这步中转 TLS 必挂；
+            // ws 明文不需要，不传省得 config 膨胀。
+            if url.lowercased().hasPrefix("wss://"),
+               let pem = SystemRootCerts.pem {
+                transport["rendezvousRootCertsPem"] = .string(pem)
+            }
         }
         return transport
     }

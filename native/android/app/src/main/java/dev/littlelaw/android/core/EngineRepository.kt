@@ -1260,6 +1260,81 @@ class EngineRepository(context: Context) {
         }
     }
 
+    /**
+     * 生成本机局域网配对二维码(pairing.makeLanPairCode,LLT1.):
+     * 同一局域网扫码直连,不走中转;2 分钟有效、只能用一次。
+     * 地址传壳枚举的局域网 IP,端口内核补实际值(缺省 47520)。
+     * 回调 (code, addresses, error)。
+     */
+    fun makeLanPairCode(onResult: (String?, List<String>, String?) -> Unit) {
+        val current = engineOrNotice()
+            ?: return onResult(null, emptyList(), "内核未连接,无法生成局域网二维码")
+        scope.launch {
+            val result = runCatching {
+                val outcome = current.call(
+                    "pairing.makeLanPairCode",
+                    JSONObject().put(
+                        "addresses", JSONArray(localIPv4Addresses()),
+                    ),
+                )
+                val code = outcome.optString("code")
+                check(code.isNotEmpty()) { "pairing.makeLanPairCode 未返回 code" }
+                val addrs = outcome.optJSONArray("addresses")
+                val addresses = if (addrs == null) {
+                    emptyList()
+                } else {
+                    (0 until addrs.length()).map { addrs.optString(it) }
+                }
+                code to addresses
+            }
+            withContext(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { onResult(it.first, it.second, null) },
+                    onFailure = {
+                        onResult(null, emptyList(), "生成局域网二维码失败:${it.message}")
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * 本机局域网地址 "IP:端口"(多网卡列全):facade
+     * pairing.localAddresses 与壳系统枚举取并集,设备页/
+     * 二维码页展示供手动配对核对。回调地址列表(可空)。
+     */
+    fun fetchLocalAddresses(onResult: (List<String>) -> Unit) {
+        val current = engine ?: return onResult(emptyList())
+        scope.launch {
+            val addresses = runCatching {
+                val outcome = current.call("pairing.localAddresses")
+                val port = outcome.optInt(
+                    "grpcPort", TransportSettings.DEFAULT_GRPC_PORT,
+                )
+                val merged = mutableListOf<String>()
+                val arr = outcome.optJSONArray("addresses")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).takeIf { it.isNotEmpty() }
+                            ?.let { if (it !in merged) merged.add(it) }
+                    }
+                }
+                for (ip in localIPv4Addresses()) {
+                    val text = "$ip:$port"
+                    if (text !in merged) merged.add(text)
+                }
+                merged.toList()
+            }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) { onResult(addresses) }
+        }
+    }
+
+    /** 撤销局域网配对码(已展示的码立即失效)。 */
+    fun revokeLanPairCode() {
+        val current = engine ?: return
+        scope.launch { runCatching { current.call("pairing.revokeLanPairCode") } }
+    }
+
     /** 放弃进行中的邀请(pairing.cancelRemoteOffer)。 */
     fun cancelRemoteOffer() {
         val current = engine ?: return
@@ -1284,7 +1359,25 @@ class EngineRepository(context: Context) {
                 // base45 字母表含空格,只剥换行类空白,不 trim 空格。
                 val blob = text.replace("\r", "").replace("\n", "")
                     .replace("\t", "")
-                check(blob.isNotEmpty()) { "引导码为空" }
+                check(blob.isNotEmpty()) { "配对码为空" }
+                // 局域网码(LLT1.)与远程引导码(LLB.)自动识别:
+                // 局域网码直连对方 gRPC 配对,不经中转、无应答码。
+                if (blob.startsWith("LLT1.")) {
+                    val outcome = current.call(
+                        "pairing.acceptLanPairCode",
+                        JSONObject().put("code", blob),
+                    )
+                    check(outcome.optBoolean("accepted")) {
+                        outcome.optString("message").ifEmpty { "对方拒绝配对" }
+                    }
+                    refreshInternal()
+                    val name = outcome.optJSONObject("peerInfo")
+                        ?.optString("deviceName")?.ifEmpty { null }
+                        ?: "对方设备"
+                    return@runCatching ScanPairOutcome(
+                        "已通过局域网与「$name」配对成功(直连,未走中转)",
+                    )
+                }
                 val decoded = LlCore.oobDecode(blob)
                 val type = decoded.optString("type")
                 val peerName = decoded.optString("deviceName")

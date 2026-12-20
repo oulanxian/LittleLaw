@@ -75,6 +75,9 @@ private:
   void remoteSendInput(const QJsonObject &event);
   // 扫码配对对话框(粘贴/图片导入/摄像头可选/手动 IP/我的二维码)。
   void showScanPair(bool myCodeFirst);
+  // 本机局域网地址 "IP:端口" 列表(多网卡列全;facade
+  // pairing.localAddresses 与 QNetworkInterface 取并集)。
+  QStringList localLanAddresses();
   // 通话对话框(约定 call.*;内核未提供时如实报错)。
   void showCallDialog(const QString &peerId, const QString &peerName);
   // 定位并打开某设备的私聊会话;不存在返回 false。

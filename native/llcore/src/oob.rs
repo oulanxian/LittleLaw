@@ -520,12 +520,11 @@ impl LanOobPayload {
 
     pub fn decode(encoded: &str) -> Result<LanOobPayload> {
         let text = strip_crlf_tab(encoded);
-        let rest = text
-            .strip_prefix("LLT1.")
-            .ok_or(Error::Format("not a LittleLaw LAN payload (missing LLT1 prefix)"))?;
+        let rest = text.strip_prefix("LLT1.").ok_or(Error::Format(
+            "not a LittleLaw LAN payload (missing LLT1 prefix)",
+        ))?;
         let bytes = base64_decode(rest).map_err(|_| Error::Format("LAN payload corrupt"))?;
-        let text =
-            std::str::from_utf8(&bytes).map_err(|_| Error::Format("LAN payload corrupt"))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Format("LAN payload corrupt"))?;
         let root = json::parse(text).map_err(|_| Error::Format("LAN payload corrupt"))?;
         if root.get("v").and_then(|v| v.as_i64()) != Some(1) {
             return Err(Error::Format("LAN payload version incompatible"));
@@ -617,6 +616,78 @@ impl LanOobPayload {
                 .and_then(|x| x.as_i64())
                 .unwrap_or_else(now_ms),
         })
+    }
+}
+
+// ------------------------------------------------------------ 配对码分类
+
+/// 扫码配对码种类:扫码端据此自动分流,不靠用户选。
+/// - Lan:LLT1. 局域网码(IP:端口+指纹+一次性 tap 令牌),
+///   直连对方 gRPC PairWithTap,不经中转;
+/// - Remote:LLB1/2/3. 远程引导包(offer/answer),经中转
+///   或应答码回传。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairCodeKind {
+    Lan,
+    Remote,
+}
+
+impl PairCodeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PairCodeKind::Lan => "lan",
+            PairCodeKind::Remote => "remote",
+        }
+    }
+}
+
+/// 按前缀识别配对码(只剥换行类空白,口径同各 decode)。
+/// LLQ 分片帧须先重组再分类,这里返回 None。
+pub fn classify_pair_code(text: &str) -> Option<PairCodeKind> {
+    let t = strip_crlf_tab(text);
+    if t.starts_with("LLT1.") {
+        Some(PairCodeKind::Lan)
+    } else if t.starts_with("LLB3.") || t.starts_with("LLB2.") || t.starts_with("LLB1.") {
+        Some(PairCodeKind::Remote)
+    } else {
+        None
+    }
+}
+
+/// 解析局域网码地址候选 "host:port"(IPv6 写 "[::1]:47520")。
+/// host 非空且不含空白,port 1..=65535;不合规返回 None,
+/// 调用方跳过该候选而不是整码失败(与 Dart useFirstReachable 同)。
+pub fn parse_lan_address(address: &str) -> Option<(String, u16)> {
+    let address = address.trim();
+    let (host, port_text) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        let (host, port) = address.rsplit_once(':')?;
+        (host, port)
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let port: u32 = port_text.parse().ok()?;
+    if port == 0 || port > 65535 {
+        return None;
+    }
+    Some((host.to_string(), port as u16))
+}
+
+impl LanOobPayload {
+    /// 有效地址候选(解析+去重,保持码内顺序)。
+    pub fn endpoints(&self) -> Vec<(String, u16)> {
+        let mut out: Vec<(String, u16)> = Vec::new();
+        for address in &self.addresses {
+            if let Some(endpoint) = parse_lan_address(address) {
+                if !out.contains(&endpoint) {
+                    out.push(endpoint);
+                }
+            }
+        }
+        out
     }
 }
 

@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::channel::mpsc as fmpsc;
@@ -561,6 +561,29 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
+/// llcore 以静态库嵌入 Swift/Qt 等宿主时 Rust 的 lang_start
+/// 不会运行,SIGPIPE 保持宿主默认处置:向已关闭的对端 socket
+/// 写数据会以 SIGPIPE 杀掉整个 App(Swift 宿主不忽略它,
+/// Dart/Java 宿主则忽略)。真机配对时对端先关连接、本端再写
+/// SETTINGS/HEADERS 就会中招。首次建连/起服时显式忽略,
+/// 让写失败以 BrokenPipe 错误正常上抛。
+fn ignore_sigpipe_once() {
+    #[cfg(unix)]
+    {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            extern "C" {
+                fn signal(signum: i32, handler: usize) -> usize;
+            }
+            // SIGPIPE=13(Linux/Darwin/Android 一致),SIG_IGN=1。
+            unsafe {
+                signal(13, 1);
+            }
+        });
+    }
+}
+
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // ring 后端无后量子 kx 组(rustls 因此标 deprecated);对端是
     // Dart BoringSSL,经典 X25519/P-256 组足够,不为 PQ 换后端。
@@ -633,6 +656,12 @@ where
             "peer did not negotiate ALPN h2 (not a grpc endpoint?)".to_string(),
         ));
     }
+    // 切非阻塞前清掉握手期读/写超时:Darwin 上 SO_RCVTIMEO/
+    // SO_SNDTIMEO 与 O_NONBLOCK 并存时 recv/send 语义与 Linux
+    // 不同(可能阻塞至超时或误报 TimedOut),driver 的轮询模型
+    // 只认 WouldBlock。清超时后两平台行为一致。
+    sock.set_read_timeout(None).ok();
+    sock.set_write_timeout(None).ok();
     sock.set_nonblocking(true)?;
     sock.set_nodelay(true).ok();
     Ok(TlsIo {
@@ -670,6 +699,47 @@ fn tune_h2_server(builder: &mut h2::server::Builder) {
         .max_send_buffer_size(16 * 1024 * 1024);
 }
 
+/// h2 PING 保活:配对 RPC 要等对方用户批准(最长 60s),同步
+/// 长连接平时也空闲;热点 AP/NAT 的空闲回收会在无流量时
+/// 静默掐掉 TCP,表现为对端无故关连接、客户端只报
+/// "connection closed before grpc status"。每 10s 发一帧
+/// PING 保住映射并让半开连接尽早暴露。pong 未回时不叠发。
+struct Keepalive {
+    ping_pong: Option<h2::PingPong>,
+    next_ping: Instant,
+    pending: bool,
+}
+
+impl Keepalive {
+    fn new(ping_pong: Option<h2::PingPong>) -> Self {
+        Keepalive {
+            ping_pong,
+            next_ping: Instant::now() + Duration::from_secs(10),
+            pending: false,
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some(ping_pong) = &mut self.ping_pong else {
+            return;
+        };
+        if self.pending {
+            let waker = Waker::from(Arc::new(NoopWake));
+            let mut cx = Context::from_waker(&waker);
+            match ping_pong.poll_pong(&mut cx) {
+                Poll::Ready(_) => self.pending = false,
+                Poll::Pending => return,
+            }
+        }
+        if Instant::now() >= self.next_ping {
+            self.next_ping = Instant::now() + Duration::from_secs(10);
+            if ping_pong.send_ping(h2::Ping::opaque()).is_ok() {
+                self.pending = true;
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 客户端
 
 /// 客户端连接选项。
@@ -703,6 +773,11 @@ pub struct Client {
     authority: String,
     shutdown: Arc<AtomicBool>,
     driver: Option<JoinHandle<()>>,
+    /// driver 退出原因(h2 握手失败/连接错误)。此前 driver
+    /// 静默退出,排队与在飞 call 只拿到无原因的
+    /// "connection closed before grpc status",真机无从排查;
+    /// 现在 recv/call 断开时把具体原因带出来。
+    driver_error: Arc<Mutex<Option<String>>>,
 }
 
 struct NewCall {
@@ -777,6 +852,7 @@ impl Client {
         authority: String,
         options: ClientOptions,
     ) -> Result<Client> {
+        ignore_sigpipe_once();
         let sock = TcpStream::connect_timeout(&addr, options.connect_timeout)
             .map_err(|e| Error::Io(format!("connect {addr}: {e}")))?;
         sock.set_read_timeout(Some(options.connect_timeout)).ok();
@@ -801,11 +877,13 @@ impl Client {
         let progress = io.progress.clone();
         let driver_shutdown = shutdown.clone();
         let driver_authority = authority.clone();
+        let driver_error = Arc::new(Mutex::new(None));
+        let driver_error2 = driver_error.clone();
         let driver = std::thread::Builder::new()
             .name("llcore-transport-client".into())
             .spawn(move || {
                 drive(
-                    client_driver(io, driver_authority, rx, driver_shutdown),
+                    client_driver(io, driver_authority, rx, driver_shutdown, driver_error2),
                     &progress,
                 )
             })
@@ -817,6 +895,7 @@ impl Client {
             authority,
             shutdown,
             driver: Some(driver),
+            driver_error,
         })
     }
 
@@ -860,13 +939,22 @@ impl Client {
                     return Ok(Call {
                         outgoing: Some(out_tx),
                         events: event_rx,
+                        driver_error: self.driver_error.clone(),
                     })
                 }
                 Err(e) if e.is_full() => {
                     pending = e.into_inner();
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => return Err(Error::Io("connection closed".into())),
+                Err(_) => {
+                    return Err(Error::Io(
+                        self.driver_error
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "connection closed".into()),
+                    ))
+                }
             }
         }
         Err(Error::Io("connection driver not accepting calls".into()))
@@ -922,6 +1010,19 @@ impl Drop for Client {
 pub struct Call {
     outgoing: Option<fmpsc::Sender<OutMsg>>,
     events: mpsc::Receiver<CallEvent>,
+    driver_error: Arc<Mutex<Option<String>>>,
+}
+
+impl Call {
+    fn closed_error(&self) -> Error {
+        Error::Io(
+            self.driver_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "connection closed before grpc status".into()),
+        )
+    }
 }
 
 /// Call 的发送端句柄,可克隆到另一个线程与 recv 并发。
@@ -994,7 +1095,7 @@ impl Call {
             Ok(CallEvent::Message(msg)) => Ok(Recv::Message(msg)),
             Ok(CallEvent::End(status)) => Ok(Recv::End(status)),
             Ok(CallEvent::Failed(msg)) => Err(Error::Io(msg)),
-            Err(_) => Err(Error::Io("connection closed before grpc status".into())),
+            Err(_) => Err(self.closed_error()),
         }
     }
 
@@ -1005,9 +1106,7 @@ impl Call {
             Ok(CallEvent::End(status)) => Ok(Some(Recv::End(status))),
             Ok(CallEvent::Failed(msg)) => Err(Error::Io(msg)),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(Error::Io("connection closed before grpc status".into()))
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.closed_error()),
         }
     }
 
@@ -1036,13 +1135,22 @@ async fn client_driver(
     authority: String,
     mut new_calls: fmpsc::Receiver<NewCall>,
     shutdown: Arc<AtomicBool>,
+    driver_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut builder = h2::client::Builder::new();
     tune_h2_client(&mut builder);
     let (send_request, mut connection) = match builder.handshake(io).await {
         Ok(pair) => pair,
-        Err(_) => return, // 新 call 的 event channel 随 new_calls 丢弃而断开
+        Err(e) => {
+            // 此前静默 return:排队 call 只报无原因的
+            // "connection closed before grpc status"。
+            let msg = format!("h2 client handshake to {authority} failed: {e}");
+            eprintln!("llcore transport: {msg}");
+            *driver_error.lock().unwrap() = Some(msg);
+            return;
+        }
     };
+    let mut keepalive = Keepalive::new(connection.ping_pong());
     let mut tasks = FuturesUnordered::new();
     let mut tick = Tick::default();
     let mut accepting = true;
@@ -1050,6 +1158,7 @@ async fn client_driver(
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        keepalive.tick();
         futures::select_biased! {
             new_call = async {
                 if accepting {
@@ -1078,9 +1187,17 @@ async fn client_driver(
                 }
             }.fuse() => {}
             result = (&mut connection).fuse() => {
-                // 连接结束/出错:在飞 call 的 event channel 随任务
-                // 丢弃而断开,recv 侧得到 Io 错误。
-                let _ = result;
+                // 连接结束/出错:记录具体原因供在飞 call 的
+                // recv 带出(对端关连接/GOAWAY/重置各有不同
+                // h2 错误,不再一律 generic closed)。
+                let msg = match result {
+                    Ok(()) => format!(
+                        "connection to {authority} closed by peer before grpc status"),
+                    Err(e) => format!(
+                        "h2 connection to {authority} failed before grpc status: {e}"),
+                };
+                eprintln!("llcore transport: {msg}");
+                *driver_error.lock().unwrap() = Some(msg);
                 break;
             }
             _ = (&mut tick).fuse() => {
@@ -1372,6 +1489,7 @@ impl Server {
         key_pem: &str,
         handler: Arc<dyn Handler>,
     ) -> Result<Server> {
+        ignore_sigpipe_once();
         let config = server_config(cert_pem, key_pem)?;
         let listener =
             TcpListener::bind(addr).map_err(|e| Error::Io(format!("bind {addr}: {e}")))?;
@@ -1435,11 +1553,16 @@ fn accept_loop(
                 let config = config.clone();
                 let handler = handler.clone();
                 let conn_shutdown = shutdown.clone();
-                let _ = std::thread::Builder::new()
+                if let Err(e) = std::thread::Builder::new()
                     .name("llcore-transport-conn".into())
                     .spawn(move || {
                         serve_connection(sock, peer, config, handler, conn_shutdown);
-                    });
+                    })
+                {
+                    // 线程起不来时连接被直接丢弃,客户端只看到
+                    // generic closed;留日志区分资源耗尽。
+                    eprintln!("llcore transport: spawn connection thread for {peer} failed: {e}");
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(5));
@@ -1462,11 +1585,19 @@ fn serve_connection(
     sock.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let conn = match ServerConnection::new(config) {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            eprintln!("llcore transport: tls server connection for {peer_addr} failed: {e}");
+            return;
+        }
     };
     let io = match finish_handshake(conn, sock) {
         Ok(io) => io,
-        Err(_) => return, // 握手失败(扫描/非 TLS/ALPN 不符)静默断开
+        Err(e) => {
+            // 握手失败(扫描/非 TLS/ALPN 不符/证书问题)断开,
+            // 但留日志:真机配对被关时这是第一排查点。
+            eprintln!("llcore transport: tls handshake from {peer_addr} failed: {e}");
+            return;
+        }
     };
     let progress = io.progress.clone();
     drive(server_driver(io, peer_addr, handler, shutdown), &progress);
@@ -1482,21 +1613,32 @@ async fn server_driver(
     tune_h2_server(&mut builder);
     let mut connection = match builder.handshake(io).await {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            // 此前静默关连接:客户端只看到 generic closed,
+            // 服务端无任何线索。至少留一行可排查的日志。
+            eprintln!("llcore transport: h2 server handshake from {peer_addr} failed: {e}");
+            return;
+        }
     };
+    let mut keepalive = Keepalive::new(connection.ping_pong());
     let mut tasks = FuturesUnordered::new();
     let mut tick = Tick::default();
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        keepalive.tick();
         futures::select_biased! {
             accepted = connection.accept().fuse() => {
                 match accepted {
                     Some(Ok((request, respond))) => {
                         tasks.push(server_call(request, respond, peer_addr, handler.clone()));
                     }
-                    Some(Err(_)) => break,
+                    Some(Err(e)) => {
+                        eprintln!(
+                            "llcore transport: h2 server connection from {peer_addr} error: {e}");
+                        break;
+                    }
                     None => break,
                 }
             }
@@ -1534,6 +1676,7 @@ async fn server_call(
     };
     // handler 同步阻塞跑在自己的线程;panic 转 INTERNAL,不拖垮连接
     // (release profile panic=abort 时与全仓约定一致,无法捕获)。
+    let path_for_log = call.path.clone();
     let handler_thread = std::thread::Builder::new()
         .name("llcore-transport-handler".into())
         .spawn(move || {
@@ -1544,7 +1687,12 @@ async fn server_call(
         });
     let handler_thread = match handler_thread {
         Ok(t) => t,
-        Err(_) => return,
+        Err(e) => {
+            eprintln!(
+                "llcore transport: spawn handler thread for {path_for_log} from {peer_addr} failed: {e}"
+            );
+            return;
+        }
     };
 
     futures::future::join(

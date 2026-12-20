@@ -68,9 +68,10 @@ import kotlinx.coroutines.delay
  * - 扫一扫:Camera2 取帧 + ZXing 解码,LLQ3 分片逐帧收集齐套
  *   重组;无相机权限/无摄像头时粘贴引导码、导入图片、手动 IP
  *   三兜底都在本页,不跳空页。
- * - 我的二维码:makeOfferBlob 生成 offer,qrSplit 分片轮播
- *   (1.2 秒一帧)展示,附复制引导码;扫 offer 后应答未能自动
- *   回传时切换展示应答码让对方扫。
+ * - 我的二维码:局域网/远程可切换。局域网码(LLT1.,2 分钟
+ *   一次性)同网直连不走中转、单帧展示;远程码(LLB. offer,
+ *   10 分钟)经中转回传,qrSplit 分片轮播。扫一扫自动识别
+ *   两种码;扫 offer 后应答未能自动回传时展示应答码兜底。
  */
 @Composable
 fun ScanPairScreen(
@@ -286,7 +287,7 @@ private fun ScanSection(
     OutlinedTextField(
         value = pasteText,
         onValueChange = { pasteText = it },
-        label = { Text("粘贴对方的配对引导码") },
+        label = { Text("粘贴对方的配对码(局域网/远程均可)") },
         modifier = Modifier.fillMaxWidth(),
         minLines = 2,
         maxLines = 4,
@@ -365,11 +366,28 @@ private fun MyCodeSection(
     onNotice: (String) -> Unit,
     onError: (String) -> Unit,
 ) {
+    // 0=局域网(默认,同网直连最快) 1=远程(经中转)。
+    var kind by remember { mutableIntStateOf(0) }
+    var lanCode by remember { mutableStateOf<String?>(null) }
+    var lanAddresses by remember { mutableStateOf<List<String>>(emptyList()) }
+    var lanLoading by remember { mutableStateOf(false) }
+    var lanError by remember { mutableStateOf<String?>(null) }
     var offerBlob by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
 
-    fun load() {
+    fun loadLan() {
+        lanLoading = true
+        lanError = null
+        repository.makeLanPairCode { code, addresses, error ->
+            lanLoading = false
+            lanCode = code
+            lanAddresses = addresses
+            lanError = error
+            if (error != null) onError(error)
+        }
+    }
+    fun loadRemote() {
         loading = true
         loadError = null
         repository.makeOfferBlob { blob, error ->
@@ -379,42 +397,119 @@ private fun MyCodeSection(
             if (error != null) onError(error)
         }
     }
-    LaunchedEffect(Unit) { if (offerBlob == null) load() }
+    LaunchedEffect(kind) {
+        if (kind == 0 && lanCode == null && !lanLoading) loadLan()
+        if (kind == 1 && offerBlob == null && !loading) loadRemote()
+    }
+    // 离开本页撤销局域网码,不留活码(一次性短效)。
+    DisposableEffect(Unit) {
+        onDispose { repository.revokeLanPairCode() }
+    }
 
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        listOf("局域网", "远程").forEachIndexed { index, label ->
+            SegmentedButton(
+                selected = kind == index,
+                onClick = { kind = index },
+                shape = SegmentedButtonDefaults.itemShape(
+                    index = index, count = 2,
+                ),
+            ) { Text(label) }
+        }
+    }
+
+    var localAddresses by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        repository.fetchLocalAddresses { localAddresses = it }
+    }
     Text(
-        "让对方扫下面二维码与本机配对(10 分钟有效,重新生成会使旧码失效)",
+        if (localAddresses.isEmpty()) {
+            "本机局域网地址:未检测到(未连 Wi-Fi/局域网)"
+        } else {
+            "本机局域网地址:${localAddresses.joinToString("、")}"
+        },
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    when {
-        loading -> Text("正在生成配对二维码…")
-        offerBlob != null -> {
-            QrCarousel(blob = offerBlob!!)
-            CopyBlobButton(offerBlob!!, onNotice)
-        }
-        else -> Text(
-            loadError ?: "二维码生成失败,内核未连接",
-            color = MaterialTheme.colorScheme.error,
+
+    if (kind == 0) {
+        Text(
+            "同一局域网内扫码直连配对,不走中转;2 分钟内有效、只能用一次",
             style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedButton(onClick = { load() }, enabled = !loading) {
-            Text("重新生成")
+        when {
+            lanLoading -> Text("正在生成局域网二维码…")
+            lanCode != null -> {
+                QrCarousel(blob = lanCode!!, singleFrame = true)
+                if (lanAddresses.isNotEmpty()) {
+                    Text(
+                        "本机地址:${lanAddresses.joinToString("、")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                CopyBlobButton(lanCode!!, onNotice)
+            }
+            else -> Text(
+                (lanError ?: "局域网二维码生成失败,内核未连接") +
+                    "。不在同一网络时可切换到「远程」二维码",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
-        OutlinedButton(onClick = {
-            repository.cancelRemoteOffer()
-            offerBlob = null
-            onNotice("已取消本次配对邀请,旧二维码失效")
-        }) { Text("取消邀请") }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(onClick = { loadLan() }, enabled = !lanLoading) {
+                Text("重新生成")
+            }
+            OutlinedButton(onClick = {
+                repository.revokeLanPairCode()
+                lanCode = null
+                onNotice("已撤销局域网二维码,旧码失效")
+            }) { Text("撤销") }
+        }
+    } else {
+        Text(
+            "不在同一网络时用:对方扫码后应答经中转回传;" +
+                "10 分钟有效,重新生成会使旧码失效",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        when {
+            loading -> Text("正在生成远程二维码…")
+            offerBlob != null -> {
+                QrCarousel(blob = offerBlob!!)
+                CopyBlobButton(offerBlob!!, onNotice)
+            }
+            else -> Text(
+                loadError ?: "远程二维码生成失败,内核未连接",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(onClick = { loadRemote() }, enabled = !loading) {
+                Text("重新生成")
+            }
+            OutlinedButton(onClick = {
+                repository.cancelRemoteOffer()
+                offerBlob = null
+                onNotice("已取消本次配对邀请,旧二维码失效")
+            }) { Text("取消邀请") }
+        }
     }
 }
 
 /** LLQ3 分片轮播展示:qrSplit 分帧,1.2 秒一帧循环。 */
 @Composable
-private fun QrCarousel(blob: String) {
-    val frames = remember(blob) {
-        runCatching { LlCore.qrSplit(blob) }.getOrDefault(listOf(blob))
+private fun QrCarousel(blob: String, singleFrame: Boolean = false) {
+    // 局域网码较短,单帧展示不轮播(2 分钟短效,轮播耽误扫)。
+    val frames = remember(blob, singleFrame) {
+        if (singleFrame) {
+            listOf(blob)
+        } else {
+            runCatching { LlCore.qrSplit(blob) }.getOrDefault(listOf(blob))
+        }
     }
     var index by remember(blob) { mutableIntStateOf(0) }
     LaunchedEffect(blob, frames.size) {

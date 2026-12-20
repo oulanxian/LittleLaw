@@ -1389,6 +1389,23 @@ QWidget *MainWindow::buildDevices() {
     showPage(1);
   });
   list->insertWidget(list->count() - 1, rescan);
+  // 本机局域网地址(多网卡列全):手动配对时对方填此地址。
+  list->insertWidget(list->count() - 1,
+                     label(QStringLiteral("本机地址"), 13, QFont::DemiBold));
+  const QStringList localAddrs = localLanAddresses();
+  if (localAddrs.isEmpty()) {
+    list->insertWidget(
+        list->count() - 1,
+        muted(QStringLiteral("未检测到局域网 IP"
+                             "(未连 Wi-Fi/局域网时手动配对不可用)"),
+              11));
+  } else {
+    for (const QString &addr : localAddrs) {
+      list->insertWidget(
+          list->count() - 1,
+          muted(QStringLiteral("%1 · 手动配对填此地址").arg(addr), 12));
+    }
+  }
 
   auto *detailHost = new QWidget;
   deviceDetail_ = vbox(detailHost, 26, 14);

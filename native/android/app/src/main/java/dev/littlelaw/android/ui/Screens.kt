@@ -466,6 +466,22 @@ fun DevicesScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
+        // 本机局域网地址(多网卡列全):手动配对时对方填此地址。
+        var localAddresses by remember {
+            mutableStateOf<List<String>>(emptyList())
+        }
+        LaunchedEffect(Unit) {
+            repository.fetchLocalAddresses { localAddresses = it }
+        }
+        SectionTitle("本机地址")
+        if (localAddresses.isEmpty()) {
+            EmptyState("未检测到局域网 IP(未连 Wi-Fi/局域网时手动配对不可用)")
+        } else {
+            localAddresses.forEach { address ->
+                ListRow(address, "手动配对填此地址") {}
+            }
+        }
+
         when (state) {
             is EngineState.Ready -> {
                 val mine = state.peers.filter { it.isSelf }

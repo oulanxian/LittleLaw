@@ -365,6 +365,26 @@ struct DevicesView: View {
 
     var body: some View {
         List {
+            Section("本机地址") {
+                if state.localAddresses.isEmpty {
+                    Text("未检测到局域网 IP（未连 Wi-Fi/局域网时手动配对不可用）")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(state.localAddresses, id: \.self) { address in
+                        HStack(spacing: 12) {
+                            Image(systemName: "network")
+                                .foregroundStyle(.primary)
+                            Text(address)
+                                .font(.body.monospaced())
+                            Spacer()
+                            Text("手动配对填此地址")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
             if state.peers.isEmpty && state.unpairedDiscovered.isEmpty {
                 Section {
                     EmptyStateView(

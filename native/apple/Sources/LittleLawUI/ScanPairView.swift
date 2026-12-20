@@ -14,9 +14,11 @@ import AppKit
 ///   帧逐帧收集、齐套重组；非分片直接当引导码。
 ///   macOS 无相机扫码实现，给粘贴引导码入口兜底；
 ///   双平台都有粘贴入口（对方发来的引导码文本）。
-/// - 我的二维码：makeOfferBlob 生成 offer 引导码，
-///   qrSplit 分片轮播展示（与 Dart QrChunker 同口径，
-///   每帧低密度好扫），附复制引导码。
+/// - 我的二维码：局域网/远程两种可切换。局域网码
+///   （LLT1.，IP:47520+指纹+一次性令牌，2 分钟）同网
+///   扫码直连不走中转，单帧展示；远程码（LLB. offer，
+///   10 分钟）经中转回传应答，qrSplit 分片轮播。
+/// - 扫一扫自动识别两种码（LLT1./LLB. 前缀分流）。
 /// - 扫到 offer 入账后若应答未能自动回传，切换展示
 ///   应答码让对方扫（双向配对兜底，不大片空白）。
 struct ScanPairView: View {
@@ -41,10 +43,20 @@ struct ScanPairView: View {
     @State private var collectedBatch: String?
     /// 应答码展示（扫 offer 后自动回传未确认时）。
     @State private var answerBlob: String?
-    /// 我的二维码。
+    /// 我的二维码：局域网（默认，同网直连最快）/远程。
+    enum CodeKind: String, CaseIterable, Identifiable {
+        case lan = "局域网"
+        case remote = "远程"
+        var id: String { rawValue }
+    }
+    @State private var codeKind: CodeKind = .lan
     @State private var offerBlob: String?
     @State private var offerError: String?
     @State private var loadingOffer = false
+    @State private var lanCode: String?
+    @State private var lanAddresses: [String] = []
+    @State private var lanError: String?
+    @State private var loadingLan = false
 
     init(initialSegment: Segment = .scan) {
         _segment = State(initialValue: initialSegment)
@@ -100,8 +112,19 @@ struct ScanPairView: View {
         .frame(minWidth: 420, minHeight: 560)
         #endif
         .task(id: segment) {
-            if segment == .myCode, offerBlob == nil, !loadingOffer {
-                await loadOffer()
+            if segment == .myCode {
+                await loadCurrentKindIfNeeded()
+            }
+        }
+        .task(id: codeKind) {
+            if segment == .myCode {
+                await loadCurrentKindIfNeeded()
+            }
+        }
+        .onDisappear {
+            // 局域网码一次性且短效：关弹层即撤销，不留活码。
+            if lanCode != nil {
+                state.revokeLanPairCode()
             }
         }
     }
@@ -118,7 +141,7 @@ struct ScanPairView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
         Text(collectedTotal > 0
             ? "已扫 \(collectedSeqs.count)/\(collectedTotal) 帧，继续对准对方二维码"
-            : "对准对方的配对二维码（分片码会自动逐帧收集）")
+            : "对准对方的配对二维码（局域网/远程码自动识别，分片码逐帧收集）")
             .font(.footnote)
             .foregroundStyle(.secondary)
         #else
@@ -131,7 +154,7 @@ struct ScanPairView: View {
 
     private var pasteSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("或粘贴引导码")
+            Text("或粘贴配对码（局域网/远程均可）")
                 .font(.subheadline.weight(.semibold))
             TextEditor(text: $pasteText)
                 .font(.footnote.monospaced())
@@ -153,12 +176,72 @@ struct ScanPairView: View {
 
     @ViewBuilder
     private var myCodeSection: some View {
+        Picker("二维码种类", selection: $codeKind) {
+            ForEach(CodeKind.allCases) { kind in
+                Text(kind.rawValue).tag(kind)
+            }
+        }
+        .pickerStyle(.segmented)
+
+        Text(state.localAddresses.isEmpty
+            ? "本机局域网地址：未检测到（未连 Wi-Fi/局域网）"
+            : "本机局域网地址：\(state.localAddresses.joined(separator: "、"))")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+
+        if codeKind == .lan {
+            lanCodeSection
+        } else {
+            remoteCodeSection
+        }
+    }
+
+    @ViewBuilder
+    private var lanCodeSection: some View {
+        if loadingLan {
+            ProgressView("正在生成局域网二维码…")
+                .frame(height: 320)
+        } else if let lanCode {
+            QrCodeImageView(text: lanCode)
+                .frame(width: 280, height: 280)
+            Text("同一局域网内扫码直连配对，不走中转；2 分钟内有效、只能用一次")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if !lanAddresses.isEmpty {
+                Text("本机地址：\(lanAddresses.joined(separator: "、"))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            HStack(spacing: 12) {
+                Button("复制局域网码") { copyToPasteboard(lanCode) }
+                    .buttonStyle(.bordered)
+                Button("重新生成") {
+                    Task { await loadLanCode() }
+                }
+                .buttonStyle(.bordered)
+            }
+        } else {
+            EmptyStateView(
+                title: "局域网二维码生成失败",
+                message: (lanError ?? "内核未连接，无法生成局域网二维码")
+                    + "。不在同一网络时可切换到「远程」二维码",
+                actionTitle: "重试") {
+                    Task { await loadLanCode() }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var remoteCodeSection: some View {
         if loadingOffer {
-            ProgressView("正在生成配对二维码…")
+            ProgressView("正在生成远程二维码…")
                 .frame(height: 320)
         } else if let offerBlob {
             QrFramesView(blob: offerBlob)
-            Text("让对方用 LittleLaw 扫一扫；10 分钟内有效，重新生成后旧码失效")
+            Text("不在同一网络时用：对方扫码后应答经中转回传；10 分钟内有效，重新生成后旧码失效")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -172,8 +255,8 @@ struct ScanPairView: View {
             }
         } else {
             EmptyStateView(
-                title: "二维码生成失败",
-                message: offerError ?? "内核未连接，无法生成配对二维码",
+                title: "远程二维码生成失败",
+                message: offerError ?? "内核未连接，无法生成远程二维码",
                 actionTitle: "重试") {
                     Task { await loadOffer() }
                 }
@@ -207,6 +290,34 @@ struct ScanPairView: View {
             offerError = "生成失败：\(error)"
         }
         loadingOffer = false
+    }
+
+    private func loadCurrentKindIfNeeded() async {
+        switch codeKind {
+        case .lan:
+            if lanCode == nil, !loadingLan {
+                await loadLanCode()
+            }
+        case .remote:
+            if offerBlob == nil, !loadingOffer {
+                await loadOffer()
+            }
+        }
+    }
+
+    private func loadLanCode() async {
+        loadingLan = true
+        lanError = nil
+        do {
+            let made = try await state.makeLanPairCode()
+            lanCode = made.code
+            lanAddresses = made.addresses
+        } catch let error as LlcoreError {
+            lanError = "生成失败：\(error.userMessage)"
+        } catch {
+            lanError = "生成失败：\(error)"
+        }
+        loadingLan = false
     }
 
     private func copyToPasteboard(_ text: String) {

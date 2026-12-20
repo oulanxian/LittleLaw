@@ -65,6 +65,18 @@ final class EngineTests: XCTestCase {
             .string(TransportSettings.defaultRendezvousUrl))
         XCTAssertNil(
             TransportSettings(rendezvousUrl: "").configObject()["rendezvousUrl"])
+        // wss 默认中转必须带系统信任锚 PEM（iOS 无 CA 文件，
+        // 不注入内核 rustls 无根可验、中转必挂）；清空/ws 明文不带。
+        guard case .string(let pem)? = defaults["rendezvousRootCertsPem"] else {
+            return XCTFail("wss config 缺 rendezvousRootCertsPem")
+        }
+        XCTAssertTrue(pem.contains("-----BEGIN CERTIFICATE-----"))
+        XCTAssertNil(
+            TransportSettings(rendezvousUrl: "")
+                .configObject()["rendezvousRootCertsPem"])
+        XCTAssertNil(
+            TransportSettings(rendezvousUrl: "ws://relay.example.com/ws")
+                .configObject()["rendezvousRootCertsPem"])
 
         let withRelay = TransportSettings(
             enabled: true, discoveryEnabled: false,

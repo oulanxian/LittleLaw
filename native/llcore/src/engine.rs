@@ -53,7 +53,7 @@ use crate::discovery::{self, DatagramOutcome, DiscoveredDevice, DiscoveryTracker
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::json::Value;
-use crate::oob::OobBlob;
+use crate::oob::{LanOobPayload, OobBlob};
 use crate::pairing::{
     self, ClientOutcome, Completion, PairConfirmRequest, PairConfirmResponse, PairRequest,
     PairResponse, PairingManager, PendingRequest, RequestOutcome, UnpairOutcome, UnpairRequest,
@@ -188,6 +188,18 @@ impl PairResult {
             observed_fingerprint: None,
         }
     }
+}
+
+/// 局域网配对二维码(LLT1.):码内含本机局域网 IP:端口
+/// (缺省 47520)候选 + 证书指纹 + 一次性 tap 令牌,
+/// 2 分钟有效、成功配对一次即作废。对方扫码后直连本机
+/// gRPC PairWithTap,不经中转、不需安全码确认(物理扫码
+/// 即同意,与 Dart enableTapPairing 同口径)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanPairCode {
+    pub code: String,
+    pub addresses: Vec<String>,
+    pub expires_at_ms: i64,
 }
 
 /// 发送文件可选项,对应 Dart `sendFile` 的命名参数。
@@ -2125,7 +2137,7 @@ fn decode_file_chunk_data(data: &[u8]) -> std::result::Result<Vec<u8>, ()> {
 /// 默认路由源地址 + hostname 解析;完整网卡枚举属平台壳,这里
 /// best-effort 供广播/扫描范围计算,失败时组播+extraTargets
 /// 仍可工作)。
-fn local_ipv4_addresses() -> Vec<String> {
+pub(crate) fn local_ipv4_addresses() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // unix(含 iOS/macOS/Android)先枚举网卡:UDP connect
     // 8.8.8.8 探测在无外网路由/本地网络权限未授时可能失败
@@ -4319,6 +4331,191 @@ impl Engine {
             ClientOutcome::Rejected { message } => PairResult::rejected(message),
             ClientOutcome::Confirm { .. } => PairResult::rejected("unexpected tap state"),
         })
+    }
+
+    /// 本机当前局域网地址候选 "IP:端口"(多网卡列全,
+    /// 非回环/非链路本地 IPv4 + 实际 gRPC 端口,缺省
+    /// 47520)。设备页/二维码页展示供手动配对核对;
+    /// 壳有更准的系统枚举时与本结果取并集。
+    pub fn local_lan_addresses(&self) -> Vec<String> {
+        let port = self.grpc_port();
+        let mut out: Vec<String> = Vec::new();
+        for ip in local_ipv4_addresses() {
+            if ip.starts_with("169.254.") {
+                continue;
+            }
+            let text = format!("{ip}:{port}");
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    /// 生成局域网配对二维码:开启一次性 tap 窗口并组装
+    /// LLT1 载荷。`addresses` 为壳枚举的候选("host:port"
+    /// 或裸 IP,裸 IP 补本机实际 gRPC 端口,缺省 47520);
+    /// None/空时内核枚举本机非回环 IPv4。无可用地址时
+    /// 明确报错且不开启 tap 窗口——生成一张扫了也连不上
+    /// 的码只会误导用户,不如当场说清改用远程码。
+    pub fn make_lan_pair_code(&self, addresses: Option<&[String]>) -> Result<LanPairCode> {
+        let port = self.grpc_port();
+        let mut candidates: Vec<String> = Vec::new();
+        let push = |candidates: &mut Vec<String>, host: &str, port: u16| {
+            let text = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            if !candidates.contains(&text) {
+                candidates.push(text);
+            }
+        };
+        match addresses {
+            Some(list) if !list.is_empty() => {
+                for entry in list {
+                    let entry = entry.trim();
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    if let Some((host, p)) = crate::oob::parse_lan_address(entry) {
+                        push(&mut candidates, &host, p);
+                    } else if !entry.contains(':') || entry.parse::<IpAddr>().is_ok() {
+                        // 裸 IP(壳只枚举到地址):补实际端口。
+                        push(&mut candidates, entry, port);
+                    }
+                    // 其余不合规候选跳过,不整码失败。
+                }
+            }
+            _ => {
+                for ip in local_ipv4_addresses() {
+                    // 链路本地 169.254 对方基本连不上,不进码。
+                    if !ip.starts_with("169.254.") {
+                        push(&mut candidates, &ip, port);
+                    }
+                }
+            }
+        }
+        candidates.truncate(16);
+        if candidates.is_empty() {
+            return Err(Error::Io(
+                "未找到本机局域网 IP,无法生成局域网二维码;                 请确认已连接 Wi-Fi/局域网,或改用远程二维码"
+                    .into(),
+            ));
+        }
+        let now = now_ms();
+        let tap_token = self.inner.pairing.generate_tap_token(now)?;
+        let identity = self.identity();
+        let payload = LanOobPayload {
+            tap_token,
+            addresses: candidates.clone(),
+            device_id: identity.device_id.clone(),
+            device_name: identity.device_name.clone(),
+            fingerprint: identity.fingerprint.clone(),
+            created_at_ms: now,
+        };
+        Ok(LanPairCode {
+            code: payload.encode(),
+            addresses: candidates,
+            expires_at_ms: now + pairing::TAP_TOKEN_TTL_MS,
+        })
+    }
+
+    /// 撤销局域网配对码:已展示的码立即失效(关 tap 窗口)。
+    pub fn revoke_lan_pair_code(&self) {
+        self.inner.pairing.revoke_tap_token();
+    }
+
+    /// 扫到局域网码(LLT1.)后直连配对:并行 TCP 探测地址
+    /// 候选(1.2s,不发令牌),再按码内顺序串行 PairWithTap
+    /// (连接 pin 码内指纹,防中间人;串行避免多 RPC 同时
+    /// 消费一次性令牌,与 Dart useFirstReachable 同口径)。
+    /// 全程不经中转。失败聚合每个候选的原因返回,不吞。
+    pub fn accept_lan_pair_code(&self, code: &str) -> Result<PairResult> {
+        let payload = LanOobPayload::decode(code)?;
+        if payload.device_id == self.device_id() {
+            return Err(Error::Format("不能与本机配对"));
+        }
+        let now = now_ms();
+        // 码面时间戳只作过期提示的快速失败;真校验是对方
+        // tap 窗口(2 分钟)。留 30s 时钟偏差容忍。
+        if payload.created_at_ms > 0
+            && now - payload.created_at_ms > pairing::TAP_TOKEN_TTL_MS + 30_000
+        {
+            return Err(Error::Format(
+                "局域网配对码已过期(2 分钟有效),请对方重新生成",
+            ));
+        }
+        let endpoints: Vec<(String, u16)> = payload.endpoints().into_iter().take(16).collect();
+        if endpoints.is_empty() {
+            return Err(Error::Format("局域网配对码没有有效地址候选(host:port)"));
+        }
+        // 并行探测:桌面多网卡(VPN/虚拟机)黑洞地址不逐个等超时。
+        let probes: Vec<_> = endpoints
+            .iter()
+            .map(|(host, port)| {
+                let (host, port) = (host.clone(), *port);
+                std::thread::spawn(move || {
+                    let reachable = (host.as_str(), port)
+                        .to_socket_addrs()
+                        .map(|addrs| {
+                            addrs.into_iter().any(|addr| {
+                                TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
+                                    .is_ok()
+                            })
+                        })
+                        .unwrap_or(false);
+                    reachable
+                })
+            })
+            .collect();
+        let reachable: Vec<bool> = probes
+            .into_iter()
+            .map(|t| t.join().unwrap_or(false))
+            .collect();
+        if !reachable.iter().any(|r| *r) {
+            let tried = endpoints
+                .iter()
+                .map(|(h, p)| format!("{h}:{p}"))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(Error::Io(format!(
+                "局域网直连失败:码内地址均不可达({tried});                 请确认两台设备在同一局域网、对方 LittleLaw 已打开,                 或改扫远程二维码"
+            )));
+        }
+        let expected_id = if payload.device_id.is_empty() {
+            None
+        } else {
+            Some(payload.device_id.as_str())
+        };
+        let mut failures: Vec<String> = Vec::new();
+        for ((host, port), ok) in endpoints.iter().zip(reachable.iter()) {
+            if !ok {
+                continue;
+            }
+            match self.pair_via_tap(
+                host,
+                *port as i32,
+                &payload.tap_token,
+                &payload.fingerprint,
+                expected_id,
+            ) {
+                Ok(result) if result.accepted => return Ok(result),
+                Ok(result) => failures.push(format!(
+                    "{host}:{port} 对方拒绝:{}",
+                    if result.message.is_empty() {
+                        "未知原因".to_string()
+                    } else {
+                        result.message
+                    }
+                )),
+                Err(e) => failures.push(format!("{host}:{port} {e}")),
+            }
+        }
+        Err(Error::Io(format!(
+            "局域网直连配对失败(未走中转):{}。             若提示令牌无效/过期,请对方重新生成局域网二维码再扫",
+            failures.join(";")
+        )))
     }
 
     /// 开始远程邀请,返回共享令牌(上层组装 offer 引导包)。

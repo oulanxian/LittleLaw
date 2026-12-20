@@ -217,6 +217,9 @@ public final class AppState: ObservableObject {
     @Published public var callCameraOn = true
     /// 进行中的主动配对（deviceId 集合，取消入口用）。
     @Published public private(set) var pairingInFlight: Set<String> = []
+    /// 本机局域网地址 "IP:端口"（多网卡列全，refresh 更新；
+    /// facade 枚举与壳 getifaddrs 取并集，手动配对核对用）。
+    @Published public private(set) var localAddresses: [String] = []
 
     private var engine: LittleLawEngine?
     private var tickTask: Task<Void, Never>?
@@ -545,6 +548,17 @@ public final class AppState: ObservableObject {
         do {
             info = try await engine.info()
         } catch { note("engine.info", error) }
+        do {
+            let local = try await engine.localAddresses()
+            var merged = local.addresses
+            for ip in Self.localIPv4Addresses() {
+                let text = "\(ip):\(local.grpcPort)"
+                if !merged.contains(text) {
+                    merged.append(text)
+                }
+            }
+            localAddresses = merged
+        } catch { note("pairing.localAddresses", error) }
         do {
             peers = try await engine.allPeers()
         } catch { note("store.allPeers", error) }
@@ -1039,7 +1053,30 @@ public final class AppState: ObservableObject {
         return try await makeOobBlob(engine: engine, type: "offer", token: token)
     }
 
-    /// 处理扫到/粘贴的引导码：按 type 分发入账。
+    /// 生成本机局域网配对二维码（LLT1.）：同一局域网扫码
+    /// 直连配对，不走中转；2 分钟有效、只能用一次，重复
+    /// 生成使上一份失效。地址传壳枚举的局域网 IP，端口
+    /// 由内核补实际 gRPC 端口（缺省 47520）。
+    /// 返回 (code, addresses) 供界面展示与标注。
+    public func makeLanPairCode() async throws -> (code: String, addresses: [String]) {
+        guard let engine else {
+            throw LlcoreError.engineClosed
+        }
+        let outcome = try await engine.makeLanPairCode(
+            addresses: Self.localIPv4Addresses())
+        let addresses = (outcome["addresses"]?.arrayValue ?? [])
+            .compactMap { $0.stringValue }
+        return (outcome["code"]?.stringValue ?? "", addresses)
+    }
+
+    /// 撤销局域网配对码（关弹层/取消时调用，已展示码失效）。
+    public func revokeLanPairCode() {
+        guard let engine else { return }
+        Task { _ = try? await engine.revokeLanPairCode() }
+    }
+
+    /// 处理扫到/粘贴的配对码：LLT1. 局域网码直连配对；
+    /// LLB. 远程引导码按 type 分发入账。
     /// - offer：acceptRemoteOffer 入账 -> 组 answer ->
     ///   优先经中转推回（对方声明的中转与本机配置一致且
     ///   已连接时），否则直连回传其 addresses；自动回传
@@ -1057,6 +1094,17 @@ public final class AppState: ObservableObject {
             .replacingOccurrences(of: "\t", with: "")
         guard !blob.isEmpty else {
             throw LlcoreError.invalidFormat
+        }
+        // 局域网码（LLT1.）与远程引导码（LLB.）自动识别：
+        // 局域网码直连对方 gRPC 配对，不经中转、无应答码。
+        if blob.hasPrefix("LLT1.") {
+            let outcome = try await engine.acceptLanPairCode(code: blob)
+            await refresh()
+            let peerName = outcome["peerInfo"]?["deviceName"]?.stringValue
+                ?? "对方设备"
+            let message = "已通过局域网与「\(peerName)」配对成功（直连，未走中转）"
+            showNotice(message)
+            return ScanPairOutcome(message: message, answerBlob: nil)
         }
         let decoded = try LittleLawEngine.oobDecode(blob: blob)
         let type = decoded["type"]?.stringValue ?? ""
