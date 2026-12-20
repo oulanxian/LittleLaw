@@ -30,7 +30,7 @@ APPLE_DIR="$PWD"
 DIST_DIR="$APPLE_DIR/dist"
 BUILD_DIR="$APPLE_DIR/build/package"
 
-die() { echo "错误:$*" >&2; exit 1; }
+die() { echo "::error::$*"; echo "错误:$*" >&2; exit 1; }
 require() {
   command -v "$1" >/dev/null 2>&1 || die "找不到 $1。$2"
 }
@@ -102,10 +102,19 @@ build_mac() {
     EXPANDED_CODE_SIGN_IDENTITY="" \
     LIBRARY_SEARCH_PATHS="$(inherited) $APPLE_DIR/Libs/universal-apple-darwin" \
     2>&1 | tee "$DIST_DIR/package-mac.log" || { grep -E "error:|BUILD FAILED" "$DIST_DIR/package-mac.log" | head -20 | while IFS= read -r l; do echo "::error::mac打包 $l"; done; grep -E "error:|BUILD FAILED" "$DIST_DIR/package-mac.log" | head -40 >&2; tail -n 120 "$DIST_DIR/package-mac.log" >&2; exit 65; }
-  local app="$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
-  [ -d "$app" ] || die "找不到构建产物 $app"
-  [ -x "$app/Contents/MacOS/LittleLaw" ] \
-    || die "$app 里没有可执行文件 Contents/MacOS/LittleLaw"
+  # XcodeGen productName 未必改产物目录名(CI 实证产物为
+  # LittleLawMac.app),按实际 .app 发现并统一改名 LittleLaw.app。
+  local app
+  app=$(find "$BUILD_DIR/DerivedData-mac/Build/Products/Release" -maxdepth 1 -name '*.app' | head -1)
+  [ -n "$app" ] && [ -d "$app" ] || die "找不到 macOS 构建产物 .app(Release 目录: $(ls "$BUILD_DIR/DerivedData-mac/Build/Products/Release" 2>/dev/null | tr '\n' ' '))"
+  if [ "$(basename "$app")" != "LittleLaw.app" ]; then
+    rm -rf "$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
+    mv "$app" "$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
+    app="$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
+  fi
+  local exe
+  exe=$(find "$app/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -1)
+  [ -n "$exe" ] || die "$app 里没有可执行文件 Contents/MacOS/*"
   # ad-hoc 签名:Apple Silicon 执行的最低限度,不是开发者签名/公证。
   codesign --force --deep --sign - "$app"
   codesign --verify --deep --strict "$app"
