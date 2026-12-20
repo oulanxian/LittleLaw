@@ -1,0 +1,10 @@
+// CLlcore —— Rust 内核 C ABI（llcore.h）的 Clang module。
+// header 路径相对本文件：Sources/CLlcore -> native/apple -> native，
+// 再进 llcore/include。只引用仓库内唯一一份头文件，不复制，避免漂移。
+// link 声明库名 llcore；.a 的搜索路径由 build.sh（LIBRARY_PATH）
+// 或 Xcode 工程（XCFramework 嵌入）提供，modulemap 本身不带路径。
+module CLlcore {
+    header "../../../llcore/include/llcore.h"
+    link "llcore"
+    export *
+}

@@ -1,0 +1,156 @@
+#include "engine.h"
+
+#include <QDir>
+#include <QJsonArray>
+#include <QJsonArray>
+#include <QJsonDocument>
+
+#include "llcore.h"
+
+namespace {
+QString errText(int rc) {
+  switch (rc) {
+  case LLCORE_ERR_ARG: return QStringLiteral("参数无效");
+  case LLCORE_ERR_AUTH: return QStringLiteral("认证失败");
+  case LLCORE_ERR_IO: return QStringLiteral("IO/随机源失败");
+  case LLCORE_ERR_KEY: return QStringLiteral("密钥无效");
+  case LLCORE_ERR_FORMAT: return QStringLiteral("格式无效");
+  case LLCORE_ERR_BUFFER: return QStringLiteral("输出缓冲不足");
+  case LLCORE_ERR_STORE: return QStringLiteral("store 数据库错误");
+  default: return QStringLiteral("未知错误");
+  }
+}
+} // namespace
+
+Engine::Engine(QObject *parent) : QObject(parent) {}
+
+Engine::~Engine() {
+  if (handle_)
+    llcore_engine_close(handle_);
+}
+
+quint32 Engine::abiVersion() const { return llcore_abi_version(); }
+
+bool Engine::open(const QString &dataDir, const QString &deviceName,
+                  const QString &deviceModel, QString *error,
+                  const TransportOptions &transport) {
+  QDir().mkpath(dataDir);
+  dataDir_ = dataDir;
+  deviceName_ = deviceName;
+  deviceModel_ = deviceModel;
+  transport_ = transport;
+  QJsonArray targets;
+  for (const QString &t : transport.discoveryTargets)
+    targets.append(t);
+  QJsonObject transportObj{{"enabled", true},
+                           {"grpcPort", transport.grpcPort},
+                           {"discoveryPort", transport.discoveryPort},
+                           {"discoveryEnabled", true},
+                           {"discoveryTargets", targets},
+                           {"announceIntervalMs", 3000},
+                           {"autoAcceptFiles", true}};
+  if (!transport.rendezvousUrl.isEmpty())
+    transportObj.insert(QStringLiteral("rendezvousUrl"),
+                        transport.rendezvousUrl);
+  QJsonObject config{
+      {"dataDir", dataDir},
+      {"deviceName", deviceName},
+      {"deviceModel", deviceModel},
+      {"platform", QStringLiteral("linux-qt")},
+      {"useVault", false},
+      {"transport", transportObj},
+  };
+  const QByteArray bytes =
+      QJsonDocument(config).toJson(QJsonDocument::Compact);
+  const int rc = llcore_engine_create(
+      reinterpret_cast<const uint8_t *>(bytes.constData()),
+      static_cast<size_t>(bytes.size()), &handle_);
+  if (rc != LLCORE_OK || !handle_) {
+    handle_ = nullptr;
+    if (error)
+      *error = QStringLiteral("llcore_engine_create 失败(%1:%2)")
+                   .arg(rc)
+                   .arg(errText(rc));
+    return false;
+  }
+  QString infoErr;
+  info_ = call(QStringLiteral("engine.info"), {}, &infoErr);
+  if (info_.isEmpty() && error)
+    *error = infoErr;
+  return true;
+}
+
+bool Engine::reopenWithRendezvous(const QString &url, QString *error) {
+  if (dataDir_.isEmpty()) {
+    if (error)
+      *error = QStringLiteral("引擎从未成功打开,无法重启 transport");
+    return false;
+  }
+  if (handle_) {
+    llcore_engine_close(handle_); // 停真节点:发现/会话/中转一并停
+    handle_ = nullptr;
+  }
+  info_ = {};
+  TransportOptions next = transport_;
+  next.rendezvousUrl = url;
+  return open(dataDir_, deviceName_, deviceModel_, error, next);
+}
+
+QJsonObject Engine::call(const QString &method, const QJsonObject &fields,
+                         QString *error) {
+  if (!handle_) {
+    if (error)
+      *error = QStringLiteral("内核未连接");
+    return {};
+  }
+  QJsonObject request = fields;
+  request.insert(QStringLiteral("method"), method);
+  const QByteArray bytes =
+      QJsonDocument(request).toJson(QJsonDocument::Compact);
+  const auto *reqPtr =
+      reinterpret_cast<const uint8_t *>(bytes.constData());
+  const size_t reqLen = static_cast<size_t>(bytes.size());
+
+  QByteArray out(64 * 1024, Qt::Uninitialized);
+  size_t outLen = 0;
+  int rc = llcore_engine_call(handle_, reqPtr, reqLen,
+                              reinterpret_cast<uint8_t *>(out.data()),
+                              static_cast<size_t>(out.size()), &outLen);
+  if (rc == LLCORE_ERR_BUFFER) {
+    // 探长重试:逐字节相同的 request 连续重试只回放缓存,副作用不重复执行。
+    out.resize(static_cast<qsizetype>(outLen));
+    rc = llcore_engine_call(handle_, reqPtr, reqLen,
+                            reinterpret_cast<uint8_t *>(out.data()),
+                            static_cast<size_t>(out.size()), &outLen);
+  }
+  if (rc != LLCORE_OK) {
+    if (error)
+      *error = QStringLiteral("%1 失败(%2:%3)")
+                   .arg(method)
+                   .arg(rc)
+                   .arg(errText(rc));
+    return {};
+  }
+  out.resize(static_cast<qsizetype>(outLen));
+  const QJsonDocument doc = QJsonDocument::fromJson(out);
+  if (doc.isNull()) {
+    if (error)
+      *error = QStringLiteral("%1 返回非 JSON").arg(method);
+    return {};
+  }
+  // 门面新模块 outcome 为对象;store./sync. 转发为原始结果(可为数组/标量),
+  // 统一包一层 {"result": ...} 供调用方取。
+  if (doc.isObject())
+    return doc.object();
+  if (doc.isArray())
+    return QJsonObject{{"result", doc.array()}};
+  return QJsonObject{{"result", QJsonValue::fromVariant(doc.toVariant())}};
+}
+
+QJsonObject Engine::refreshInfo() {
+  QString err;
+  const QJsonObject fresh = call(QStringLiteral("engine.info"), {}, &err);
+  if (!fresh.isEmpty())
+    info_ = fresh;
+  return info_;
+}

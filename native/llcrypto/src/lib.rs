@@ -379,6 +379,153 @@ pub unsafe extern "C" fn ll_random_bytes(out: *mut u8, len: usize) -> c_int {
     })
 }
 
+/// 安全 Rust API:供 workspace 内上层 crate(llcore)复用同一套
+/// P-256/SHA-256 实现,避免各自再引一份密码学依赖。
+/// 字节格式与 C ABI 一致:私钥标量 32B、未压缩公钥点 65B(0x04||X||Y)、
+/// 签名 r||s 64B。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P256Error {
+    /// 私钥标量不在 [1, n-1] 或公钥点无效。
+    InvalidKey,
+    /// 签名字节格式无效(r/s 超出范围)。
+    InvalidSignatureFormat,
+}
+
+/// SHA-256 整块哈希。
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// 生成 P-256 密钥对:(私钥标量 32B, 未压缩公钥点 65B)。
+/// 随机源失败返回 None。私钥由调用方保管/清零。
+pub fn p256_generate_keypair() -> Option<([u8; 32], [u8; 65])> {
+    // 标量落在 [1, n-1] 的概率极高,循环只是兜底。
+    loop {
+        let mut scalar = [0u8; 32];
+        getrandom::fill(&mut scalar).ok()?;
+        if let Ok(secret) = SecretKey::from_slice(&scalar) {
+            let public: [u8; 65] = secret
+                .public_key()
+                .to_sec1_bytes()
+                .as_ref()
+                .try_into()
+                .ok()?;
+            return Some((scalar, public));
+        }
+    }
+}
+
+/// 由私钥标量派生未压缩公钥点;标量无效返回 None。
+pub fn p256_public_from_scalar(priv_scalar: &[u8; 32]) -> Option<[u8; 65]> {
+    let secret = SecretKey::from_slice(priv_scalar).ok()?;
+    secret
+        .public_key()
+        .to_sec1_bytes()
+        .as_ref()
+        .try_into()
+        .ok()
+}
+
+/// 公钥点是否有效(在曲线上且格式正确)。
+pub fn p256_is_valid_public(pub65: &[u8; 65]) -> bool {
+    VerifyingKey::from_sec1_bytes(pub65).is_ok()
+}
+
+/// ECDSA-P256 签名(SHA-256 内部哈希,RFC6979),返回 r||s 64B。
+pub fn p256_sign(priv_scalar: &[u8; 32], msg: &[u8]) -> Result<[u8; 64], P256Error> {
+    let key = SigningKey::from_slice(priv_scalar).map_err(|_| P256Error::InvalidKey)?;
+    use p256::ecdsa::signature::Signer;
+    let sig: Signature = key.sign(msg);
+    Ok(sig.to_bytes().into())
+}
+
+/// ECDSA-P256 验签:Ok(true) 有效,Ok(false) 签名不匹配。
+pub fn p256_verify(
+    pub65: &[u8; 65],
+    msg: &[u8],
+    sig64: &[u8; 64],
+) -> Result<bool, P256Error> {
+    let key = VerifyingKey::from_sec1_bytes(pub65).map_err(|_| P256Error::InvalidKey)?;
+    let sig = Signature::from_slice(sig64).map_err(|_| P256Error::InvalidSignatureFormat)?;
+    use p256::ecdsa::signature::Verifier;
+    Ok(key.verify(msg, &sig).is_ok())
+}
+
+/// AES-256-GCM 加密,返回密文||tag(16B)。参数长度由类型保证。
+pub fn aes256_gcm_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
+    cipher
+        .encrypt(&Nonce::from(*nonce), Payload { msg: plaintext, aad })
+        .expect("aes-gcm encrypt only fails on oversized input")
+}
+
+/// AES-256-GCM 解密(输入密文||tag);认证失败返回 None。
+pub fn aes256_gcm_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct_tag: &[u8],
+) -> Option<Vec<u8>> {
+    if ct_tag.len() < 16 {
+        return None;
+    }
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
+    cipher
+        .decrypt(&Nonce::from(*nonce), Payload { msg: ct_tag, aad })
+        .ok()
+}
+
+/// PBKDF2-HMAC-SHA256 派生 32B。iterations 须 >0(调用方校验区间)。
+pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations, &mut out);
+    out
+}
+
+/// P-256 ECDH 共享秘密(x 坐标定长 32B);密钥/点无效返回 None。
+pub fn p256_ecdh(priv_scalar: &[u8; 32], peer_pub65: &[u8; 65]) -> Option<[u8; 32]> {
+    let secret = SecretKey::from_slice(priv_scalar).ok()?;
+    let peer = PublicKey::from_sec1_bytes(peer_pub65).ok()?;
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+    Some((*shared.raw_secret_bytes()).into())
+}
+
+/// ECDSA-P256 对 32B 摘要直接签名(RFC6979,无 low-S 规范化),r||s 64B。
+/// 注意:与 Dart pointycastle signDigest 的 k 派生不同(见金标注释),
+/// 两边签名互验通过但字节不保证一致;消息签名 p256_sign 则逐字节一致。
+pub fn p256_sign_digest(
+    priv_scalar: &[u8; 32],
+    digest32: &[u8; 32],
+) -> Result<[u8; 64], P256Error> {
+    let key = SigningKey::from_slice(priv_scalar).map_err(|_| P256Error::InvalidKey)?;
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    PrehashSigner::<Signature>::sign_prehash(&key, digest32)
+        .map(|sig| sig.to_bytes().into())
+        .map_err(|_| P256Error::InvalidKey)
+}
+
+/// ECDSA-P256 对 32B 摘要验签:Ok(true) 有效,Ok(false) 不匹配。
+pub fn p256_verify_digest(
+    pub65: &[u8; 65],
+    digest32: &[u8; 32],
+    sig64: &[u8; 64],
+) -> Result<bool, P256Error> {
+    let key = VerifyingKey::from_sec1_bytes(pub65).map_err(|_| P256Error::InvalidKey)?;
+    let sig = Signature::from_slice(sig64).map_err(|_| P256Error::InvalidSignatureFormat)?;
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+    Ok(PrehashVerifier::verify_prehash(&key, digest32, &sig).is_ok())
+}
+
+/// 安全随机字节(OS CSPRNG);失败返回 false。
+pub fn random_bytes(out: &mut [u8]) -> bool {
+    getrandom::fill(out).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +682,32 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(unsafe { ll_sha256(std::ptr::null(), 3, a.as_mut_ptr()) }, LL_ERR_ARG);
         assert_eq!(ll_abi_version(), 1);
+    }
+
+    #[test]
+    fn safe_api_keypair_sign_verify() {
+        let (priv_a, pub_a) = p256_generate_keypair().unwrap();
+        let (_priv_b, pub_b) = p256_generate_keypair().unwrap();
+        assert_ne!(pub_a, pub_b);
+        assert_eq!(pub_a[0], 0x04);
+        assert_eq!(p256_public_from_scalar(&priv_a), Some(pub_a));
+        assert!(p256_is_valid_public(&pub_a));
+        assert!(!p256_is_valid_public(&[0u8; 65]));
+        assert_eq!(p256_public_from_scalar(&[0u8; 32]), None);
+
+        let msg = b"identity-v1|hello";
+        let sig = p256_sign(&priv_a, msg).unwrap();
+        assert_eq!(p256_verify(&pub_a, msg, &sig), Ok(true));
+        assert_eq!(p256_verify(&pub_b, msg, &sig), Ok(false));
+        assert_eq!(p256_verify(&pub_a, b"tampered", &sig), Ok(false));
+        assert_eq!(
+            p256_sign(&[0u8; 32], msg),
+            Err(P256Error::InvalidKey)
+        );
+        assert_eq!(
+            p256_verify(&[0u8; 65], msg, &sig),
+            Err(P256Error::InvalidKey)
+        );
+        assert_eq!(hex(&sha256(b"abc")), hex(&Sha256::digest(b"abc")));
     }
 }

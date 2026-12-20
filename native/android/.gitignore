@@ -1,0 +1,8 @@
+.gradle/
+build/
+app/build/
+local.properties
+# cargo-ndk 产物:由 build.sh 生成,不入库
+app/src/main/jniLibs/**/*.so
+*.keystore
+key.properties

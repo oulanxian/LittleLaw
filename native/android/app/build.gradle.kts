@@ -1,0 +1,85 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    // namespace 与 applicationId 分开:applicationId 与 Flutter 现版相同
+    // (dev.littlelaw.littlelaw),原生版验收后可覆盖安装、数据目录延续;
+    // namespace 独立,避免与现版 R 类/资源命名耦合。
+    namespace = "dev.littlelaw.android"
+    compileSdk = 35
+    // NDK 版本不写死:用本机已装版本;CMake 构建 JNI 桥时需要。
+    // ndkVersion = "27.0.12077973"
+
+    defaultConfig {
+        applicationId = "dev.littlelaw.littlelaw"
+        // minSdk 26(Android 8):无障碍手势注入需 API 24+,
+        // MediaProjection 需 21+,通知渠道 26+;再低收益小、适配账大。
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0-native-skeleton"
+
+        // 只出主流 ABI;arm64 为真机主目标,x86_64 供模拟器。
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+                arguments += "-DANDROID_STL=c++_static"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // 发布签名沿用现版 key.properties/环境变量方案,骨架阶段不接,
+            // 接入时照抄 app/android/app/build.gradle.kts 的 signingConfigs。
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlin {
+        compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
+    }
+    buildFeatures { compose = true }
+    packaging {
+        resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+        jniLibs { useLegacyPackaging = false }
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    implementation(composeBom)
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.material3:material3")
+    // 线性图标集(Outlined);R8 会裁掉未用图标。
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+}

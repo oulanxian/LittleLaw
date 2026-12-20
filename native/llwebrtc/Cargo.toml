@@ -1,0 +1,23 @@
+[package]
+name = "llwebrtc"
+version = "0.1.0"
+edition = "2021"
+description = "LittleLaw WebRTC media seam (webrtc-rs PeerConnection/DataChannel/video track) over llcore"
+license = "MIT OR Apache-2.0"
+
+# 独立可选 crate:llcore 不依赖本 crate,内核 cdylib/staticlib
+# 不链接 webrtc/tokio 运行时。需要真 WebRTC 的壳(Qt/桌面)
+# 才引入本 crate;移动端继续用平台 WebRTC 栈实现同一接缝。
+[dependencies]
+llcore = { path = "../llcore" }
+# webrtc-rs 0.21:async 层 + sans-IO rtc 核心。默认 feature
+# runtime-tokio + crypto-ring;tokio 只活在本 crate 自己的
+# 运行时线程里,不进 llcore 自研 executor。
+webrtc = "0.21"
+# Sample/MediaStreamTrack/RTCRtpCodecParameters 等类型在 rtc
+# 核心 crate 里,webrtc 未全部 re-export,官方 example 同样
+# 直接依赖 rtc。版本与 webrtc 锁步(0.21.x)。
+rtc = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+bytes = "1"
+async-trait = "0.1"

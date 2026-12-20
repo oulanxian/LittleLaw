@@ -1,0 +1,125 @@
+#pragma once
+#include <QJsonObject>
+#include <QMainWindow>
+#include <QVector>
+
+#include "demo.h"
+#include "engine.h"
+#include "widgets.h"
+
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QStackedWidget;
+class QVBoxLayout;
+
+// 桌面壳主窗口。默认真数据:构造时 loadData() 从 llcore 拉
+// peers/conversationSummaries/listFileMessages/pendingRequests 填充各页;
+// demoMode(--demo)才用 demo.h 的演示数据;内核未连接时为空状态 +
+// 明确失败原因,不以演示数据降级冒充。
+class MainWindow : public QMainWindow {
+  Q_OBJECT
+public:
+  MainWindow(Engine *engine, const QString &engineError, bool demoMode,
+             QWidget *parent = nullptr);
+  void showPage(int index);
+  int pageCount() const { return 6; }
+  // 重新从内核拉数据并重建六页(保留当前页与皮肤)。
+  void refreshAll();
+  // 开发自测:--selftest-send 用,等价于在消息页输入并点发送。
+  bool selftestSend(const QString &text);
+  // 开发自测:等价于附件按钮选文件后发送(选首个可用会话)。
+  bool selftestSendFile(const QString &path);
+  // 开发自测:等价于设置页保存中转 URL(校验+持久化+重启)。
+  bool selftestRendezvous(const QString &url);
+  // 开发自测:等价于协助页点某设备「申请协助」。
+  bool selftestRemoteRequest(const QString &deviceName);
+  // 开发自测:自动同意配对请求 / 发现到指定名字设备即发起配对。
+  void setAutoAcceptPair(bool on) { autoAcceptPair_ = on; }
+  void setSelftestPairName(const QString &name) { selftestPairName_ = name; }
+
+private:
+  QWidget *buildNav();
+  QWidget *buildWorkbench();
+  QWidget *buildDevices();
+  QWidget *buildMessages();
+  QWidget *buildFiles();
+  QWidget *buildAssist();
+  QWidget *buildSettings();
+
+  void loadData();
+  void loadDemoData();
+  void loadRealData();
+  void refreshDeviceDetail();
+  void refreshChat();
+  void refreshFileDetail();
+  void applySkin(int index);
+  void setSelectedRows(QVector<ClickableFrame *> &rows, int index);
+  void updateNavBadges();
+  void hint(const QString &text);
+  void doSend();
+  // 附件:文件选择 -> transfer.sendFile(当前会话 peer/group)。
+  void pickAndSendFiles(bool imagesOnly);
+  bool doSendFile(const QString &path, const QString &caption,
+                  QString *error);
+  // 中转 URL:校验 -> QSettings 持久化 -> 重启 transport。
+  bool applyRendezvousUrl(const QString &url, QString *error);
+  // 远控信令(remote.* facade;内核未暴露时如实报错进日志)。
+  void remoteRequest(const Device &d);
+  void remoteRespond(bool accept);
+  void remoteEnd();
+  void remoteLog(const QString &text);
+  void remoteSendInput(const QJsonObject &event);
+  bool eventFilter(QObject *watched, QEvent *event) override;
+  void pollEvents(); // 1s 轮询 engine.pollEvents,有相关事件才刷新
+  QString peerName(const QString &deviceId) const;
+  bool realMode() const { return !demoMode_ && engine_->isOpen(); }
+
+  Engine *engine_;
+  QString engineError_;
+  bool demoMode_ = false;
+  WashBackground *bg_ = nullptr;
+  QStackedWidget *pages_ = nullptr;
+  QVector<QPushButton *> navButtons_;
+  QStringList navLabels_;
+  QLabel *statusHint_ = nullptr;
+  int skinIndex_ = 0;
+
+  // 数据(真数据或 --demo 演示数据,形状一致)
+  QVector<Device> devices_;
+  QVector<Conversation> conversations_;
+  QVector<Transfer> transfers_;
+  QVector<PendingPairing> pendingPairings_;
+  QVector<Discovered> discovered_;
+  QString myId_, myName_;
+  qint64 fileStatsCount_ = 0, fileStatsBytes_ = 0;
+  int totalUnread_ = 0;
+  int discoveredCount_ = 0; // discovery.current 未配对发现数
+  bool autoAcceptPair_ = false;
+  QString selftestPairName_;
+  bool selftestPairStarted_ = false;
+  QString loadError_;       // 真数据拉取失败原因(逐项拼接)
+
+  int selDevice_ = 0;
+  int selConversation_ = 0;
+  int selTransfer_ = 0;
+
+  QVector<ClickableFrame *> deviceRows_, convRows_, fileRows_;
+  QVBoxLayout *deviceDetail_ = nullptr;
+  QVBoxLayout *chatLayout_ = nullptr;
+  QLabel *chatTitle_ = nullptr;
+  QLineEdit *chatInput_ = nullptr;
+  QPushButton *sendBtn_ = nullptr;
+  QVBoxLayout *fileDetail_ = nullptr;
+  QVector<ToggleSwitch *> toggles_;
+  QLineEdit *rendezvousInput_ = nullptr;
+
+  // 远控会话状态(跨 refreshAll 保留;信令走 remote.* facade)
+  enum class RemoteState { Idle, Requesting, Incoming, Active };
+  RemoteState remoteState_ = RemoteState::Idle;
+  QString remotePeerId_, remotePeerName_;
+  QStringList remoteLog_;
+  bool permInput_ = false, permClipboard_ = true, permFile_ = true;
+  bool remoteInputErrorLogged_ = false;
+  QWidget *remoteCanvas_ = nullptr;
+};

@@ -1,0 +1,55 @@
+#pragma once
+// llcore 门面引擎的 QObject 包装:壳只绑这一对句柄(engine_create/call/close),
+// JSON 命令分发,方法表见 native/llcore/include/llcore.h 阶段 5 一节。
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+
+struct llcore_engine;
+
+class Engine : public QObject {
+  Q_OBJECT
+public:
+  explicit Engine(QObject *parent = nullptr);
+  ~Engine() override;
+
+  // transport 真启动选项:TLS/gRPC 服务端 + UDP 发现。
+  struct TransportOptions {
+    int grpcPort = 47520;
+    int discoveryPort = 47521;
+    QStringList discoveryTargets; // "host:port" 手动目标(同机测试)
+    QString rendezvousUrl;        // ws(s):// 中转;空=不连中转
+  };
+
+  // dataDir 下加载或创建 identity 三文件 + littlelaw.db,并以
+  // transport 模式真启动内核节点(设备真在线、消息真投递)。
+  // 失败返回 false,error 带错误码与原因,壳据此优雅降级。
+  bool open(const QString &dataDir, const QString &deviceName,
+            const QString &deviceModel, QString *error,
+            const TransportOptions &transport);
+  bool isOpen() const { return handle_ != nullptr; }
+  quint32 abiVersion() const;
+  QString rendezvousUrl() const { return transport_.rendezvousUrl; }
+  // 换中转 URL 并重启 transport:关旧引擎句柄(停真节点)后以
+  // 同 dataDir/端口重开。失败返回 false 且句柄为空(壳显示
+  // 未连接 + 原因),已持久化的新 URL 下次启动仍生效。
+  bool reopenWithRendezvous(const QString &url, QString *error);
+
+  // 通用 JSON 分发:{"method": method, ...fields} -> outcome 对象。
+  // 失败返回空对象并填 error。探长重试约定(逐字节相同 request)在此封装。
+  QJsonObject call(const QString &method, const QJsonObject &fields = {},
+                   QString *error = nullptr);
+
+  // engine.info 缓存(deviceId/deviceName/fingerprint/...)。
+  QJsonObject info() const { return info_; }
+  // 重新拉 engine.info(在线列表/实际端口会变)并更新缓存。
+  QJsonObject refreshInfo();
+
+private:
+  llcore_engine *handle_ = nullptr;
+  QJsonObject info_;
+  // reopen 复用的启动参数(open 时记录)。
+  QString dataDir_, deviceName_, deviceModel_;
+  TransportOptions transport_;
+};

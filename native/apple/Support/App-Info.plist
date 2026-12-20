@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 主 App Info.plist 增补模板（未验证，无 Xcode/真机跑过）。
+     Xcode 建 App target 后把下列键合并进 target 的 Info.plist
+     （或在 target 的 Info 页逐项加），不要整文件替换生成的 plist。
+
+     - NSLocalNetworkUsageDescription：本地网络权限说明。内核 transport
+       做 UDP 组播/广播发现与局域网直连，iOS 14+ 首次访问本地网络时
+       系统弹此文案询问；不写这个键则不弹窗且本地网络访问直接失败。
+       用户拒绝后只能去系统设置里改（设置页已给入口与说明）。
+     - 不加 NSBonjourServices：发现走自有 UDP 组播协议、不用 Bonjour，
+       写了假服务名反而误导审核与排障。若将来改走 Bonjour 再补。
+     - 组播 entitlement 见 LittleLaw.entitlements（须 Apple 批准）。 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>LittleLaw 需要访问本地网络来发现同一网络内的你的其他设备，并与它们直连同步消息和文件。不开启时只能经中转服务器送达。</string>
+</dict>
+</plist>

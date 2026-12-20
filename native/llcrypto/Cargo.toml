@@ -16,8 +16,4 @@ hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 getrandom = "0.3"
 
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
+# [profile.release] 在 workspace 根 native/Cargo.toml(member 内会被忽略)。

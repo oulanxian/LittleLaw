@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LittleLaw</string>
+    <string name="accessibility_service_label">LittleLaw 远程协助</string>
+    <!-- 无障碍服务说明:系统设置页展示,必须如实写清用途(审核与用户信任)。 -->
+    <string name="accessibility_service_description">仅在你批准已配对设备的远程协助会话期间，按对方的操作执行点按、滑动与按键；会话结束或你点断开后立即停止。不会在未授权时读取或操作屏幕。</string>
+    <string name="notification_channel_sync">同步与发现</string>
+    <string name="notification_channel_remote">远程协助</string>
+</resources>

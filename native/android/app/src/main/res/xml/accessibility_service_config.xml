@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只声明远控注入真正需要的最小能力:
+     - canPerformGestures:点/滑注入(dispatchGesture)
+     - flagRetrieveInteractiveWindows:定位焦点输入框做文本注入
+     不监听窗口内容变化事件做采集;onAccessibilityEvent 只做状态感知。 -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="100" />

@@ -1,0 +1,22 @@
+# LittleLaw Rust 内核 workspace。
+#
+# 成员:
+# - llcrypto:既有密码学原语 crate(C ABI ll_*),原地保留不移动,
+#   core/hook/build.dart 仍在 native/llcrypto 目录内 cargo build,
+#   产物路径不变(hook 自设 CARGO_TARGET_DIR)。
+# - llcore:内核主 crate,在 llcrypto 之上提供身份等上层通路的
+#   C ABI(llcore_*),头文件 llcore/include/llcore.h。
+# - llwebrtc:可选真 WebRTC 媒体接缝(webrtc-rs),llcore 不依赖
+#   它;只有需要 PeerConnection 的壳才链接,内核体积/运行时不受污染。
+[workspace]
+resolver = "2"
+members = ["llcore", "llcrypto", "llwebrtc"]
+
+# 原 llcrypto/Cargo.toml 的 [profile.release] 移到 workspace 根:
+# member 内的 profile 段会被 cargo 忽略,放根上对两个成员都生效,
+# llcrypto 发布构建参数(opt/lto/panic)保持不变。
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
