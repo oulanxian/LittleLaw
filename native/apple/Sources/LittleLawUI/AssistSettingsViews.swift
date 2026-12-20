@@ -388,153 +388,11 @@ public struct SettingsView: View {
 
     public var body: some View {
         List {
-            Section("身份") {
-                LabeledContent("设备名", value: state.info?.deviceName ?? "未加载")
-                if let model = state.info?.deviceModel, !model.isEmpty {
-                    LabeledContent("设备型号", value: model)
-                }
-                if let deviceId = state.info?.deviceId {
-                    LabeledContent("设备 ID") {
-                        Text(String(deviceId.prefix(18)) + "…")
-                            .monospaced()
-                            .font(.footnote)
-                    }
-                }
-                if let fingerprint = state.info?.fingerprint {
-                    LabeledContent("证书指纹") {
-                        Text(Format.shortFingerprint(fingerprint))
-                            .monospaced()
-                            .font(.footnote)
-                    }
-                }
-                if let dataDir = state.info?.dataDir {
-                    LabeledContent("数据目录") {
-                        Text(dataDir)
-                            .font(.footnote)
-                            .lineLimit(2)
-                    }
-                }
-                LabeledContent(
-                    "文件保险库",
-                    value: state.info?.vaultEnabled == true ? "已开启" : "未开启")
-                LabeledContent("已配对设备", value: "\(state.peers.count) 台")
-                Text("身份私钥只存在本机，换机靠加密备份迁移；安全码与配对对象有关，在设备详情内核对")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            Section("网络与中转") {
-                transportStatusRows
-                if draft != nil {
-                    Toggle("启用传输（局域网直连 + 中转）", isOn: enabledBinding)
-                    Toggle("局域网发现", isOn: discoveryBinding)
-                        .disabled(!(draft?.enabled ?? false))
-                    TextField(
-                        "中转 URL（wss://…，可空）",
-                        text: rendezvousUrlBinding)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        #endif
-                    Text("默认已预填官方中转，扫码配对与跨网送达靠它兜底。留空则只走局域网直连（清空会被记住，不会自动填回）。保存后重启引擎生效。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if draft?.normalizedRendezvousUrl
-                        != TransportSettings.defaultRendezvousUrl {
-                        Button("恢复默认中转") {
-                            var current = draft ?? state.transportSettings
-                            current.rendezvousUrl =
-                                TransportSettings.defaultRendezvousUrl
-                            draft = current
-                        }
-                    }
-                    Button(applying ? "应用中…" : "保存并重启引擎") {
-                        applyDraft()
-                    }
-                    .disabled(applying || draft == state.transportSettings)
-                    if let applyNotice {
-                        Text(applyNotice)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                #if os(iOS)
-                Text("局域网发现需要系统「本地网络」权限，扫码需要「相机」权限：首次使用时系统会弹窗询问；若已拒绝，请到系统设置里为 LittleLaw 打开，否则发现不到同网络设备/无法扫码（中转与粘贴引导码不受影响）。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                if let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
-                    Link("打开系统设置", destination: settingsUrl)
-                }
-                #endif
-            }
-            Section("皮肤") {
-                Picker("氛围皮肤", selection: $state.skin) {
-                    ForEach(Skin.allCases) { skin in
-                        Text(skin.rawValue).tag(skin)
-                    }
-                }
-                Text("皮肤只染背景、个人卡与我方气泡氛围，图标不变色")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            Section("通用") {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("通知")
-                        Spacer()
-                        Text(notificationStatus)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("未接远程推送服务：App 在后台/被杀时靠中转离线邮箱暂存，打开后补投；App 运行期间新消息/配对请求会发本地通知（需授权）。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("请求通知权限") {
-                        Task {
-                            _ = try? await UNUserNotificationCenter.current()
-                                .requestAuthorization(options: [.alert, .sound, .badge])
-                            await refreshNotificationStatus()
-                        }
-                    }
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("备份与迁移")
-                    Text("备份包含身份私钥与全部记录，请勿发给他人。导出时引擎短暂重启以保证数据库落盘一致；恢复会替换当前数据（旧数据自动留底），恢复后身份与记录延续到备份时点。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button(backingUp ? "正在生成备份…" : "生成备份") {
-                        backingUp = true
-                        Task {
-                            backupUrl = await state.exportBackup()
-                            backingUp = false
-                        }
-                    }
-                    .disabled(backingUp || !state.engineReady)
-                    if let backupUrl {
-                        ShareLink(item: backupUrl) {
-                            Text("分享 / 保存备份文件夹")
-                        }
-                        Text(backupUrl.lastPathComponent)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("从备份恢复…") {
-                        showingRestorePicker = true
-                    }
-                    .disabled(!state.engineReady)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("本地 API")
-                    Text("未开放：当前版本不提供本机 HTTP/机器人接口，避免未授权程序借本机身份发消息。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Section("关于") {
-                LabeledContent(
-                    "内核 ABI",
-                    value: "\(LittleLawEngine.abiVersion)（期望 \(LittleLawEngine.expectedABIVersion)）")
-            }
+            identitySection
+            networkSection
+            skinSection
+            generalSection
+            aboutSection
         }
         .navigationTitle("设置")
         .onAppear {
@@ -569,6 +427,173 @@ public struct SettingsView: View {
                 }
             }
             Button("取消", role: .cancel) { restoreCandidate = nil }
+        }
+    }
+
+    @ViewBuilder
+    private var identitySection: some View {
+        Section("身份") {
+            LabeledContent("设备名", value: state.info?.deviceName ?? "未加载")
+            if let model = state.info?.deviceModel, !model.isEmpty {
+                LabeledContent("设备型号", value: model)
+            }
+            if let deviceId = state.info?.deviceId {
+                LabeledContent("设备 ID") {
+                    Text(String(deviceId.prefix(18)) + "…")
+                        .monospaced()
+                        .font(.footnote)
+                }
+            }
+            if let fingerprint = state.info?.fingerprint {
+                LabeledContent("证书指纹") {
+                    Text(Format.shortFingerprint(fingerprint))
+                        .monospaced()
+                        .font(.footnote)
+                }
+            }
+            if let dataDir = state.info?.dataDir {
+                LabeledContent("数据目录") {
+                    Text(dataDir)
+                        .font(.footnote)
+                        .lineLimit(2)
+                }
+            }
+            LabeledContent(
+                "文件保险库",
+                value: state.info?.vaultEnabled == true ? "已开启" : "未开启")
+            LabeledContent("已配对设备", value: "\(state.peers.count) 台")
+            Text("身份私钥只存在本机，换机靠加密备份迁移；安全码与配对对象有关，在设备详情内核对")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var networkSection: some View {
+        Section("网络与中转") {
+            transportStatusRows
+            if draft != nil {
+                Toggle("启用传输（局域网直连 + 中转）", isOn: enabledBinding)
+                Toggle("局域网发现", isOn: discoveryBinding)
+                    .disabled(!(draft?.enabled ?? false))
+                TextField(
+                    "中转 URL（wss://…，可空）",
+                    text: rendezvousUrlBinding)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                Text("默认已预填官方中转，扫码配对与跨网送达靠它兜底。留空则只走局域网直连（清空会被记住，不会自动填回）。保存后重启引擎生效。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if draft?.normalizedRendezvousUrl
+                    != TransportSettings.defaultRendezvousUrl {
+                    Button("恢复默认中转") {
+                        var current = draft ?? state.transportSettings
+                        current.rendezvousUrl =
+                            TransportSettings.defaultRendezvousUrl
+                        draft = current
+                    }
+                }
+                Button(applying ? "应用中…" : "保存并重启引擎") {
+                    applyDraft()
+                }
+                .disabled(applying || draft == state.transportSettings)
+                if let applyNotice {
+                    Text(applyNotice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            #if os(iOS)
+            Text("局域网发现需要系统「本地网络」权限，扫码需要「相机」权限：首次使用时系统会弹窗询问；若已拒绝，请到系统设置里为 LittleLaw 打开，否则发现不到同网络设备/无法扫码（中转与粘贴引导码不受影响）。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
+                Link("打开系统设置", destination: settingsUrl)
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var skinSection: some View {
+        Section("皮肤") {
+            Picker("氛围皮肤", selection: $state.skin) {
+                ForEach(Skin.allCases) { skin in
+                    Text(skin.rawValue).tag(skin)
+                }
+            }
+            Text("皮肤只染背景、个人卡与我方气泡氛围，图标不变色")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var generalSection: some View {
+        Section("通用") {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("通知")
+                    Spacer()
+                    Text(notificationStatus)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Text("未接远程推送服务：App 在后台/被杀时靠中转离线邮箱暂存，打开后补投；App 运行期间新消息/配对请求会发本地通知（需授权）。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("请求通知权限") {
+                    Task {
+                        _ = try? await UNUserNotificationCenter.current()
+                            .requestAuthorization(options: [.alert, .sound, .badge])
+                        await refreshNotificationStatus()
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("备份与迁移")
+                Text("备份包含身份私钥与全部记录，请勿发给他人。导出时引擎短暂重启以保证数据库落盘一致；恢复会替换当前数据（旧数据自动留底），恢复后身份与记录延续到备份时点。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button(backingUp ? "正在生成备份…" : "生成备份") {
+                    backingUp = true
+                    Task {
+                        backupUrl = await state.exportBackup()
+                        backingUp = false
+                    }
+                }
+                .disabled(backingUp || !state.engineReady)
+                if let backupUrl {
+                    ShareLink(item: backupUrl) {
+                        Text("分享 / 保存备份文件夹")
+                    }
+                    Text(backupUrl.lastPathComponent)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Button("从备份恢复…") {
+                    showingRestorePicker = true
+                }
+                .disabled(!state.engineReady)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本地 API")
+                Text("未开放：当前版本不提供本机 HTTP/机器人接口，避免未授权程序借本机身份发消息。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var aboutSection: some View {
+        Section("关于") {
+            LabeledContent(
+                "内核 ABI",
+                value: "\(LittleLawEngine.abiVersion)（期望 \(LittleLawEngine.expectedABIVersion)）")
         }
     }
 
@@ -632,8 +657,16 @@ public struct SettingsView: View {
         let settings = await UNUserNotificationCenter.current()
             .notificationSettings()
         switch settings.authorizationStatus {
+        // .ephemeral 仅 iOS 14+（App Clip 临时授权），
+        // macOS 上该 case 不存在（API_UNAVAILABLE），
+        // 不守卫 macOS swift build 直接挂。
+        #if os(iOS)
         case .authorized, .provisional, .ephemeral:
             notificationStatus = "已授权"
+        #else
+        case .authorized, .provisional:
+            notificationStatus = "已授权"
+        #endif
         case .denied:
             notificationStatus = "已拒绝（去系统设置开启）"
         case .notDetermined:

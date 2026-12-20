@@ -911,7 +911,9 @@ bool decodeMatrix(const QVector<QVector<bool>> &modules, QString *text,
     for (int ec = 0; ec < 4; ++ec) {
       for (int mask = 0; mask < 8; ++mask) {
         const int diff = bits ^ formatBits(ec, mask);
-        const int dist = __builtin_popcount(static_cast<unsigned>(diff));
+        int dist = 0;
+        for (unsigned v = static_cast<unsigned>(diff); v; v >>= 1)
+          dist += int(v & 1u);
         if (dist < bestDist) {
           bestDist = dist;
           bestEc = ec;

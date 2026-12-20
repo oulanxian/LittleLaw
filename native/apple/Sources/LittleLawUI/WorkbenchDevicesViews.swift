@@ -76,52 +76,58 @@ struct WorkbenchView: View {
             PairGuideView()
                 .environmentObject(state)
         }
-        .sheet(isPresented: $showingFilePicker) {
-            // 已配对时发文件先选会话，进聊天页用附件发送。
-            NavigationStack {
-                List {
-                    if state.conversations.isEmpty {
-                        EmptyStateView(
-                            title: "还没有会话",
-                            message: "先配对一台设备，再发文件")
-                    } else {
-                        ForEach(state.conversations) { item in
-                            ConversationRow(item: item)
+        .sheet(isPresented: $showingFilePicker) { filePickerSheet }
+        .sheet(isPresented: $showingClipboardPicker) { clipboardPickerSheet }
+    }
+
+    @ViewBuilder
+    private var filePickerSheet: some View {
+        // 已配对时发文件先选会话，进聊天页用附件发送。
+        NavigationStack {
+            List {
+                if state.conversations.isEmpty {
+                    EmptyStateView(
+                        title: "还没有会话",
+                        message: "先配对一台设备，再发文件")
+                } else {
+                    ForEach(state.conversations) { item in
+                        ConversationRow(item: item)
+                    }
+                }
+            }
+            .navigationTitle("发文件给")
+        }
+        .environmentObject(state)
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+    }
+
+    @ViewBuilder
+    private var clipboardPickerSheet: some View {
+        NavigationStack {
+            List {
+                ForEach(state.peers) { peer in
+                    Button {
+                        showingClipboardPicker = false
+                        Task { await state.sendClipboard(peer: peer) }
+                    } label: {
+                        HStack {
+                            Text(peer.displayName)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(state.linkText(peerId: peer.deviceId))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
-                .navigationTitle("发文件给")
             }
-            .environmentObject(state)
-            #if os(iOS)
-            .presentationDetents([.medium, .large])
-            #endif
+            .navigationTitle("同步剪贴板到")
         }
-        .sheet(isPresented: $showingClipboardPicker) {
-            NavigationStack {
-                List {
-                    ForEach(state.peers) { peer in
-                        Button {
-                            showingClipboardPicker = false
-                            Task { await state.sendClipboard(peer: peer) }
-                        } label: {
-                            HStack {
-                                Text(peer.displayName)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Text(state.linkText(peerId: peer.deviceId))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                .navigationTitle("同步剪贴板到")
-            }
-            #if os(iOS)
-            .presentationDetents([.medium, .large])
-            #endif
-        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
     }
 
     /// 待处理：配对请求 / 未读会话 / 未完成传输 / 未配对发现，

@@ -1,3 +1,5 @@
+// AudioToolbox: kAudioFormatMPEG4AAC 的正主模块，不靠传递导入。
+import AudioToolbox
 import AVFoundation
 import AVKit
 import LittleLawCore
@@ -396,37 +398,7 @@ struct ChatView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar {
-            if item.isGroup {
-                ToolbarItem {
-                    Button {
-                        showingGroupInfo = true
-                    } label: {
-                        Image(systemName: "person.2")
-                    }
-                    .accessibilityLabel("群信息")
-                }
-            } else if let peerId = item.peerId,
-                      let peer = state.peers.first(
-                        where: { $0.deviceId == peerId }) {
-                ToolbarItem {
-                    Button {
-                        Task { await state.startCall(peer: peer, video: false) }
-                    } label: {
-                        Image(systemName: "phone")
-                    }
-                    .accessibilityLabel("语音通话")
-                }
-                ToolbarItem {
-                    Button {
-                        Task { await state.startCall(peer: peer, video: true) }
-                    } label: {
-                        Image(systemName: "video")
-                    }
-                    .accessibilityLabel("视频通话")
-                }
-            }
-        }
+        .toolbar { chatToolbar }
         .sheet(isPresented: $showingGroupInfo) {
             if let groupId = item.groupId,
                let group = state.groups.first(where: { $0.id == groupId }) {
@@ -478,6 +450,39 @@ struct ChatView: View {
             #else
             .frame(minWidth: 420, minHeight: 480)
             #endif
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var chatToolbar: some ToolbarContent {
+        if item.isGroup {
+            ToolbarItem {
+                Button {
+                    showingGroupInfo = true
+                } label: {
+                    Image(systemName: "person.2")
+                }
+                .accessibilityLabel("群信息")
+            }
+        } else if let peerId = item.peerId,
+                  let peer = state.peers.first(
+                    where: { $0.deviceId == peerId }) {
+            ToolbarItem {
+                Button {
+                    Task { await state.startCall(peer: peer, video: false) }
+                } label: {
+                    Image(systemName: "phone")
+                }
+                .accessibilityLabel("语音通话")
+            }
+            ToolbarItem {
+                Button {
+                    Task { await state.startCall(peer: peer, video: true) }
+                } label: {
+                    Image(systemName: "video")
+                }
+                .accessibilityLabel("视频通话")
+            }
         }
     }
 
@@ -1365,14 +1370,10 @@ final class VoiceRecorder {
 
     static func requestPermission() async -> Bool {
         #if os(iOS)
-        if #available(iOS 17.0, *) {
-            return await AVAudioApplication.requestRecordPermission()
-        }
-        return await withCheckedContinuation { continuation in
-            AVAudioSession.sharedInstance().requestRecordPermission {
-                continuation.resume(returning: $0)
-            }
-        }
+        // 部署目标 iOS 17，AVAudioApplication 直接可用；
+        // 不留 AVAudioSession.requestRecordPermission
+        // （iOS 17 已弃用，新 SDK 移除时 iOS 构建会挂）。
+        return await AVAudioApplication.requestRecordPermission()
         #else
         return await withCheckedContinuation { continuation in
             AVCaptureDevice.requestAccess(for: .audio) {

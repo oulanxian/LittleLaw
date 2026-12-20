@@ -192,10 +192,17 @@ enum RichText {
         for entity in entities {
             guard entity.offset + entity.length <= ns.length else { continue }
             let nsRange = NSRange(location: entity.offset, length: entity.length)
+            // String.Index -> AttributedString.Index 用文档化
+            // 的 Index(_:within:) 逐端转换，不假设
+            // Range(range, in: AttributedString) 存在。
             guard let range = Range(nsRange, in: text),
-                  let attrRange = Range(range, in: result) else {
+                  let lower = AttributedString.Index(
+                      range.lowerBound, within: result),
+                  let upper = AttributedString.Index(
+                      range.upperBound, within: result) else {
                 continue
             }
+            let attrRange = lower..<upper
             switch entity.type {
             case "bold":
                 result[attrRange].font = .body.bold()

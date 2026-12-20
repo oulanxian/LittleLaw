@@ -7,6 +7,9 @@ import UIKit
 #elseif os(macOS)
 import AppKit
 import ApplicationServices
+// CGEvent/CGEventType/CGMouseButton 的正主模块，
+// 不靠 AppKit/SwiftUI 的传递导入。
+import CoreGraphics
 #endif
 
 /// 一级导航（原创信息架构，方案 §3.1，不照搬 Telegram）：

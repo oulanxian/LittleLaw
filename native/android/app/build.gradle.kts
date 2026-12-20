@@ -68,6 +68,15 @@ android {
     }
 }
 
+// 图标 PNG 是生成物(base64 源解码,不入库)。CI 直接跑 gradlew
+// 不经 build.sh,故挂到 preBuild 保证任何入口先解码,否则
+// aapt 链接 @mipmap/ic_launcher 失败。
+val decodeIcons = tasks.register<Exec>("decodeIcons") {
+    workingDir = rootProject.projectDir
+    commandLine("bash", "decode_icons.sh")
+}
+tasks.named("preBuild") { dependsOn(decodeIcons) }
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
