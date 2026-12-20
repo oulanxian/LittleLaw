@@ -174,6 +174,27 @@ struct MessagesView: View {
     }
 }
 
+/// 建群成员行（独立 View，类型显式，避免 ForEach 闭包推断级联）。
+private struct CreateGroupMemberRow: View {
+    let peer: Peer
+    let isSelected: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack {
+                Text(peer.displayName)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(.accentColor)
+                }
+            }
+        }
+    }
+}
+
 /// 建群：选已配对成员 + 群名（engine.createGroup 真建群，
 /// 群同步给成员）。
 struct CreateGroupView: View {
@@ -195,22 +216,17 @@ struct CreateGroupView: View {
                             title: "还没有已配对设备",
                             message: "先配对设备，再建群")
                     } else {
-                        ForEach(state.peers) { peer in
-                            Button {
+                        // 显式 id + 独立行 View：避免编译器误选
+                        // ForEach(Binding<C>) 初始化器（CI 实测级联报错）。
+                        ForEach(state.peers, id: \.deviceId) { peer in
+                            CreateGroupMemberRow(
+                                peer: peer,
+                                isSelected: selected.contains(peer.deviceId)
+                            ) {
                                 if selected.contains(peer.deviceId) {
                                     selected.remove(peer.deviceId)
                                 } else {
                                     selected.insert(peer.deviceId)
-                                }
-                            } label: {
-                                HStack {
-                                    Text(peer.displayName)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if selected.contains(peer.deviceId) {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(.accentColor)
-                                    }
                                 }
                             }
                         }
