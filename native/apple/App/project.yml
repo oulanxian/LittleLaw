@@ -59,7 +59,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.littlelaw.littlelaw
         TARGETED_DEVICE_FAMILY: "1,2"
-        GENERATED_INFOPLIST_FILE: YES
+        # 注意拼写:GENERATE_ 不是 GENERATED_(写错 Xcode 不认,
+        # 产物无 Info.plist,Validate 步直接挂;CI 实证)。
+        GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: LittleLaw
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -112,7 +114,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.littlelaw.littlelaw
-        GENERATED_INFOPLIST_FILE: YES
+        # 注意拼写:GENERATE_ 不是 GENERATED_(写错 Xcode 不认,
+        # 产物无 Info.plist,Validate 步直接挂;CI 实证)。
+        GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: LittleLaw
         INFOPLIST_KEY_NSPrincipalClass: NSApplication
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "LittleLaw 需要访问本地网络来发现同一网络内的你的其他设备，并与它们直连同步消息和文件。不开启时只能经中转服务器送达。"
