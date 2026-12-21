@@ -57,6 +57,10 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("llcore"),
                 .linkedLibrary("llwebrtc"),
+                // 双 Rust 静态库各含 std/ring/rusqlite 副本,
+                // 同链 duplicate symbol;suppress 取先到定义
+                // (两份同源同版本,语义一致)。
+                .unsafeFlags(["-Xlinker", "-multiply_defined", "-Xlinker", "suppress"]),
                 // llcore 静态库内含 rusqlite bundled SQLite 与 ring，
                 // Apple 平台通常还需链接系统框架；以下为预估清单，未验证，
                 // 链接报错时按 ld 提示增删（常见还有 Security/CoreFoundation）。
