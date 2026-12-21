@@ -65,19 +65,6 @@ build_core() {
     cp "$NATIVE_DIR/target/$target/$PROFILE/libllwebrtc.a" \
        "$LIBS_DIR/$target/libllwebrtc.a"
     echo "    -> Libs/$target/libllwebrtc.a"
-    # 单库链接前提:libllwebrtc.a 须含 llcore C ABI 符号
-    # (壳只 -lllwebrtc,双 Rust 静态库会 duplicate symbol)。
-    # 缺失时明示,不让链接期只剩 exit 1。
-    if ! nm -gU "$LIBS_DIR/$target/libllwebrtc.a" 2>/dev/null \
-        | grep -q "_llcore_engine_create"; then
-      echo "::error::$target libllwebrtc.a 缺 llcore_engine_create 符号,单库链接前提不成立" >&2
-      exit 1
-    fi
-    if ! nm -gU "$LIBS_DIR/$target/libllwebrtc.a" 2>/dev/null \
-        | grep -q "_llrtc_peer_create"; then
-      echo "::error::$target libllwebrtc.a 缺 llrtc_peer_create 符号" >&2
-      exit 1
-    fi
   done
 }
 
