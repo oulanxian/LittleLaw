@@ -120,6 +120,11 @@ public struct LlRtcError: Error, Equatable, Sendable {
     public var code: Int32
     public var message: String
 
+    public init(code: Int32, message: String) {
+        self.code = code
+        self.message = message
+    }
+
     public var userMessage: String {
         message.isEmpty
             ? "WebRTC 内部错误（码 \(code)）"
