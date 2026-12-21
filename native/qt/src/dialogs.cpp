@@ -1071,9 +1071,11 @@ void MainWindow::showIncomingCall(const QString &peerId, bool video) {
           [this, dialog, peerId, responded] {
             *responded = true;
             QString err;
-            engine_->call(QStringLiteral("call.respond"),
-                          QJsonObject{{"peerId", peerId}, {"accept", true}},
-                          &err);
+            const QJsonObject respondOut = engine_->call(
+                QStringLiteral("call.respond"),
+                QJsonObject{{"peerId", peerId}, {"accept", true}}, &err);
+            if (err.isEmpty())
+              webrtc_->handleCallOutcome(respondOut);
             if (!err.isEmpty()) {
               hint(QStringLiteral("接听未发出:%1").arg(err));
               *responded = false;
@@ -1258,6 +1260,7 @@ void MainWindow::syncCallRemoteState() {
     callMedia_->sync(state, call.value("video").toBool(),
                      call.value("muted").toBool(),
                      call.value("cameraOff").toBool());
+    webrtc_->syncCall(state, call.value("cameraOff").toBool());
     if (state == QStringLiteral("idle"))
       remoteVideoFrame_ = QPixmap();
     if (state == QStringLiteral("incoming") && !peerId.isEmpty()) {
@@ -1336,6 +1339,10 @@ void MainWindow::syncCallRemoteState() {
       remoteState_ = RemoteState::Idle;
     setProperty("remoteAutoOpenedFor", QString());
   }
+  webrtc_->syncRemote(
+      state, remoteRole_, peerId,
+      publicRemote_.value("hostState").toString() ==
+          QStringLiteral("active"));
   // 被控真实采集随会话启停(公网临时协助 host 同理)。
   const bool hostActive =
       (state == QStringLiteral("active") &&
@@ -1586,14 +1593,19 @@ void MainWindow::showRemoteWindow() {
         endBtn->setVisible(!incoming &&
                            remoteState_ != RemoteState::Idle);
       if (shareState) {
-        shareState->setText(
+        QString text =
             incoming
                 ? QStringLiteral("接受后开始共享你的屏幕")
             : remoteState_ == RemoteState::Active
                 ? (screenCapture_->status().isEmpty()
                        ? QStringLiteral("屏幕共享启动中…")
                        : screenCapture_->status())
-                : QStringLiteral("会话已结束"));
+                : QStringLiteral("会话已结束");
+        if (remoteState_ == RemoteState::Active &&
+            !webrtc_->remoteStatus().isEmpty() &&
+            !text.contains(webrtc_->remoteStatus()))
+          text += QStringLiteral(" · ") + webrtc_->remoteStatus();
+        shareState->setText(text);
       }
       if (permText) {
         permText->setText(
@@ -1616,6 +1628,14 @@ void MainWindow::showRemoteWindow() {
             if (!isController || !canvas ||
                 remoteState_ != RemoteState::Active)
               return;
+            // WebRTC 首帧到达后停 JPEG 拉帧,画面走 PC;
+            // 回退时 shouldPollRemoteJpeg 自动恢复。
+            if (!webrtc_->shouldPollRemoteJpeg()) {
+              if (!webrtcRemoteFrame_.isNull())
+                canvas->setFrame(webrtcRemoteFrame_);
+              frameInfo->setText(webrtc_->remoteStatus());
+              return;
+            }
             QString err;
             const QJsonObject out = engine_->call(
                 QStringLiteral("remote.frameLatest"),
@@ -1659,10 +1679,15 @@ void MainWindow::showRemoteWindow() {
               return;
             }
             canvas->setFrame(pixmap);
-            frameInfo->setText(QStringLiteral("画面 %1×%2 · %3")
-                                   .arg(fw > 0 ? fw : pixmap.width())
-                                   .arg(fh > 0 ? fh : pixmap.height())
-                                   .arg(format));
+            frameInfo->setText(
+                QStringLiteral("画面 %1×%2 · %3%4")
+                    .arg(fw > 0 ? fw : pixmap.width())
+                    .arg(fh > 0 ? fh : pixmap.height())
+                    .arg(format,
+                         webrtc_->remoteStatus().isEmpty()
+                             ? QString()
+                             : QStringLiteral(" · ") +
+                                   webrtc_->remoteStatus()));
           });
   timer->start(100);
   connect(dialog, &QDialog::finished, this, [this, dialog] {
@@ -2141,6 +2166,8 @@ void MainWindow::showCallDialog(const QString &peerId,
     const QJsonObject out = engine_->call(
         QStringLiteral("call.request"),
         QJsonObject{{"peerId", peerId}, {"video", withVideo}}, &err);
+    if (err.isEmpty())
+      webrtc_->handleCallOutcome(out);
     if (!err.isEmpty()) {
       stateLabel->setText(QStringLiteral("拨打失败:%1").arg(err));
       return;
@@ -2157,10 +2184,11 @@ void MainWindow::showCallDialog(const QString &peerId,
   connect(accept, &QPushButton::clicked, this,
           [this, peerId, stateLabel, refreshState] {
             QString err;
-            engine_->call(QStringLiteral("call.respond"),
-                          QJsonObject{{"peerId", peerId},
-                                      {"accept", true}},
-                          &err);
+            const QJsonObject respondOut = engine_->call(
+                QStringLiteral("call.respond"),
+                QJsonObject{{"peerId", peerId}, {"accept", true}}, &err);
+            if (err.isEmpty())
+              webrtc_->handleCallOutcome(respondOut);
             if (!err.isEmpty())
               stateLabel->setText(
                   QStringLiteral("接听未发出:%1").arg(err));
@@ -2212,6 +2240,7 @@ void MainWindow::showCallDialog(const QString &peerId,
           });
   connect(hangup, &QPushButton::clicked, this,
           [this, peerId, stateLabel, refreshState] {
+            webrtc_->stopCall(QStringLiteral("本机挂断"));
             QString err;
             engine_->call(QStringLiteral("call.end"),
                           QJsonObject{{"peerId", peerId}}, &err);

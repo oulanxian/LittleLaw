@@ -9,6 +9,7 @@
 #include "demo.h"
 #include "engine.h"
 #include "media.h"
+#include "webrtc_sessions.h"
 #include "widgets.h"
 
 class QLabel;
@@ -83,6 +84,8 @@ private:
   void remoteEnd();
   void remoteLog(const QString &text);
   void remoteSendInput(const QJsonObject &event);
+  // 被控输入注入(DataChannel/remoteInput 共用,过权限门)。
+  void injectRemoteInput(const QJsonObject &event);
   // 扫码配对对话框(粘贴/图片导入/摄像头可选/手动 IP/我的二维码)。
   void showScanPair(bool myCodeFirst);
   // 本机局域网地址 "IP:端口" 列表(多网卡列全;facade
@@ -188,6 +191,10 @@ private:
   // 非模态弹窗/窗口(防重复打开;关闭后置空)。
   // 真实媒体采集:被控截屏 JPEG 上行 / 通话音视频。
   ScreenCapture *screenCapture_ = nullptr;
+  // WebRTC 会话总控(远控/通话 PC,8 秒回退 JPEG)。
+  WebRtcSessions *webrtc_ = nullptr;
+  QPixmap webrtcRemoteFrame_; // 主控 WebRTC 最新画面
+  qint64 webrtcRemoteFrameAtMs_ = 0;
   bool captureBad_ = false; // 采集好/坏翻转提示去重
   CallMedia *callMedia_ = nullptr;
   QPixmap remoteVideoFrame_; // 对端视频最新帧(通话窗显示)

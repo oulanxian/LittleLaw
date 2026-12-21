@@ -1,13 +1,18 @@
 [package]
 name = "llwebrtc"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
-description = "LittleLaw WebRTC media seam (webrtc-rs PeerConnection/DataChannel/video track) over llcore"
+description = "LittleLaw WebRTC media seam (webrtc-rs PeerConnection/DataChannel/video track) over llcore, with llrtc C ABI"
 license = "MIT OR Apache-2.0"
 
 # 独立可选 crate:llcore 不依赖本 crate,内核 cdylib/staticlib
 # 不链接 webrtc/tokio 运行时。需要真 WebRTC 的壳(Qt/桌面)
 # 才引入本 crate;移动端继续用平台 WebRTC 栈实现同一接缝。
+# 3.1.0 起本 crate 自身产出 cdylib/staticlib,供四端壳经
+# include/llrtc.h 的 C ABI(llrtc_peer_*)接入。
+[lib]
+name = "llwebrtc"
+crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 llcore = { path = "../llcore" }
 # webrtc-rs 0.21:async 层 + sans-IO rtc 核心。默认 feature

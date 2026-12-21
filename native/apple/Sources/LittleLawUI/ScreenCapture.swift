@@ -75,6 +75,12 @@ struct ScreenCaptureStatus: Equatable, Sendable {
 final class ScreenCaptureEngine: @unchecked Sendable {
     /// 一帧 JPEG（数据, 宽, 高, sequence）。
     var onFrame: (@Sendable (Data, Int, Int, Int64) -> Void)?
+    /// 一帧原始像素缓冲（WebRTC H264 硬编上行用；与 JPEG
+    /// 同源同节拍，AppState 按 WebRTC 是否接通分流）。
+    var onVideoBuffer: (@Sendable (CVPixelBuffer) -> Void)?
+    /// 是否还要 JPEG 帧（WebRTC 接通后 AppState 返回
+    /// false，省掉 JPEG 编码与上行；采集状态照常上报）。
+    var wantsJpegFrame: (@Sendable () -> Bool)?
     /// 采集状态/诊断变化（已去重，相同状态不重复回调）。
     var onStatus: (@Sendable (ScreenCaptureStatus) -> Void)?
 
@@ -607,7 +613,17 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         }
         lock.lock()
         running = true
+        let width = targetWidth
         lock.unlock()
+        if let onVideoBuffer {
+            let scaled = JPEGEncoder.scale(image, maxWidth: width)
+                ?? image
+            if let buffer = PixelBufferFactory.make(
+                from: scaled, width: scaled.width,
+                height: scaled.height) {
+                onVideoBuffer(buffer)
+            }
+        }
         emit(image)
     }
     #endif
@@ -624,6 +640,20 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         if active, due { lastFrameAt = now }
         lock.unlock()
         guard active, due else { return }
+        onVideoBuffer?(pixelBuffer)
+        if wantsJpegFrame?() == false {
+            // WebRTC 已接通：不转 CGImage、不编 JPEG，
+            // 只记帧数与 capturing 状态。
+            lock.lock()
+            sequence += 1
+            framesThisAttempt += 1
+            let wasCapturing = lastStatus?.phase == .capturing
+            lock.unlock()
+            if !wasCapturing {
+                emitCapturingStatus()
+            }
+            return
+        }
         var cgImage: CGImage?
         VTCreateCGImageFromCVPixelBuffer(
             pixelBuffer, options: nil, imageOut: &cgImage)
@@ -638,13 +668,20 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         lock.lock()
         let width = targetWidth
         lock.unlock()
-        // 画质档位越高 JPEG 质量略升；1080p 上限，
-        // 帧体积与清晰度平衡（中继带宽优先不断帧）。
-        let quality = width >= 1600 ? 0.62 : (width >= 1000 ? 0.58 : 0.5)
-        guard let encoded = JPEGEncoder.encode(
-            image, maxWidth: width, quality: quality) else {
-            reportEncodeFailure("画面帧 JPEG 编码失败，对方画面暂停")
-            return
+        // WebRTC 接通后 JPEG 上行已停（AppState 分流），
+        // 这里连编码都省掉，只记帧数与状态。
+        var encoded: (data: Data, width: Int, height: Int)?
+        if wantsJpegFrame?() != false {
+            // 画质档位越高 JPEG 质量略升；1080p 上限，
+            // 帧体积与清晰度平衡（中继带宽优先不断帧）。
+            let quality = width >= 1600 ? 0.62
+                : (width >= 1000 ? 0.58 : 0.5)
+            encoded = JPEGEncoder.encode(
+                image, maxWidth: width, quality: quality)
+            guard encoded != nil else {
+                reportEncodeFailure("画面帧 JPEG 编码失败，对方画面暂停")
+                return
+            }
         }
         lock.lock()
         sequence += 1
@@ -652,7 +689,9 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         let seq = sequence
         let wasCapturing = lastStatus?.phase == .capturing
         lock.unlock()
-        onFrame?(encoded.data, encoded.width, encoded.height, seq)
+        if let encoded {
+            onFrame?(encoded.data, encoded.width, encoded.height, seq)
+        }
         // 首帧（或失败后恢复的第一帧）才宣布正在共享，
         // 此前界面只能说等待授权/等待首帧。
         if !wasCapturing {

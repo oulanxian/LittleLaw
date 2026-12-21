@@ -717,6 +717,7 @@ fn dispatch(engine: &Engine, request: &str) -> Result<Value> {
         "pairing" => dispatch_pairing(engine, name, &v),
         "transfer" => dispatch_transfer(engine, name, &v),
         "rendezvous" => dispatch_rendezvous(engine, name, &v),
+        "webrtc" => dispatch_webrtc(engine, name, &v),
         "remote" => dispatch_remote(engine, name, &v),
         "call" => dispatch_call(engine, name, &v),
         "backup" => dispatch_backup(engine, name, &v),
@@ -1231,6 +1232,26 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
                     ("transportRouted", bv(queued == 0)),
                 ],
             ))
+        }
+        // ICE 服务器集:真节点 rendezvous 缓存同步取
+        // (hello_ok 预取/tick 刷新),不新鲜时真节点顺带
+        // 发刷新帧;无中转配置回空 + reason。
+        ("webrtc", "iceServers") => {
+            let status = node.ice_servers(now_of(v), opt_bool(v, "forceRefresh"));
+            let mut fields = ice_servers_fields(
+                &status.servers,
+                status.ttl_secs,
+                status.expires_at_unix,
+                &status.reason,
+                status.pending,
+                status.rendezvous_connected,
+            );
+            fields.push((
+                "rendezvousConfigured",
+                bv(status.rendezvous_configured),
+            ));
+            fields.push(("frames", Value::Array(Vec::new())));
+            Ok(empty_outcome(fields))
         }
         // 远控:本地双状态机 + 事件;出站信令经真节点
         // send_signal 真路由(未连中转排队,transportRouted
@@ -6271,6 +6292,111 @@ fn rendezvous_event_json(event: &rendezvous::Event) -> Value {
         rendezvous::Event::FrameDropped(reason) => {
             obj(vec![("type", sv("frameDropped")), ("reason", sv(reason))])
         }
+        rendezvous::Event::IceServers(ice) => obj(vec![
+            ("type", sv("iceServers")),
+            ("iceServers", ice.to_value()),
+            ("ttl", iv(ice.ttl_secs)),
+            ("expiresAt", iv(ice.expires_at_unix)),
+            ("hasTurn", bv(ice.has_turn())),
+            ("reason", opt_sv(&ice.reason)),
+        ]),
+    }
+}
+
+/// ICE 服务器集 outcome 字段(webrtc.iceServers 两模式共用形状):
+/// iceServers 可直接喂 RTCConfiguration;hasTurn=false 时
+/// reason 说明 TURN 为何不可用(空/仅 STUN,不伪造);
+/// pending=true 表示刷新已触发/待重连,新集经 iceServers
+/// 事件上报,壳可先用当前集建连或等事件再建。
+fn ice_servers_fields(
+    servers: &[rendezvous::IceServer],
+    ttl_secs: i64,
+    expires_at_unix: i64,
+    reason: &Option<String>,
+    pending: bool,
+    rendezvous_connected: bool,
+) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "iceServers",
+            Value::Array(servers.iter().map(|s| s.to_value()).collect()),
+        ),
+        ("ttl", iv(ttl_secs)),
+        ("expiresAt", iv(expires_at_unix)),
+        (
+            "hasTurn",
+            bv(servers
+                .iter()
+                .any(|s| s.is_turn() && s.credential.is_some())),
+        ),
+        ("reason", opt_sv(reason)),
+        ("pending", bv(pending)),
+        ("rendezvousConnected", bv(rendezvous_connected)),
+    ]
+}
+
+/// webrtc.iceServers(sans-IO):读 rendezvous 缓存;不新鲜时
+/// 把刷新请求帧放进 outcome.frames,壳写 WS 后等
+/// iceServers 事件(或稍后再调本方法)。forceRefresh 跳过
+/// 请求最小间隔。无缓存回空 + reason(本模式不知中转 URL,
+/// 不派生 STUN)。
+fn dispatch_webrtc(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
+    match name {
+        "iceServers" => {
+            let now = now_of(v);
+            let force = opt_bool(v, "forceRefresh");
+            let mut client = lock(&engine.rendezvous);
+            let connected = client.is_connected();
+            let needs_refresh = client.ice_servers_needs_refresh(now);
+            let frames = if needs_refresh || force {
+                client.request_ice_servers(now, force).frames
+            } else {
+                Vec::new()
+            };
+            let cache = client.ice_servers().cloned();
+            drop(client);
+            let mut fields = match cache {
+                Some(ice) => {
+                    let remaining = ice.remaining_secs(now);
+                    if ice.has_turn() && remaining <= 0 {
+                        let stun_only: Vec<_> =
+                            ice.servers.into_iter().filter(|s| !s.is_turn()).collect();
+                        ice_servers_fields(
+                            &stun_only,
+                            0,
+                            ice.expires_at_unix,
+                            &Some("turn credential expired; refresh pending".to_string()),
+                            true,
+                            connected,
+                        )
+                    } else {
+                        ice_servers_fields(
+                            &ice.servers,
+                            remaining.max(0),
+                            ice.expires_at_unix,
+                            &ice.reason,
+                            needs_refresh,
+                            connected,
+                        )
+                    }
+                }
+                None => ice_servers_fields(
+                    &[],
+                    0,
+                    0,
+                    &Some(if connected {
+                        "turn credential not yet received from rendezvous".to_string()
+                    } else {
+                        "rendezvous not connected; turn credential unavailable".to_string()
+                    }),
+                    true,
+                    connected,
+                ),
+            };
+            fields.push(("frames", frames_json(&frames)));
+            Ok(empty_outcome(fields))
+        }
+        _ => Err(Error::Arg("unknown webrtc method")),
     }
 }
 
@@ -10535,6 +10661,94 @@ mod remote_facade_tests {
         let meta = std::fs::read_to_string(d_dir.join("identity.json")).unwrap();
         assert!(meta.contains(&d_id), "回滚后原身份保留: {meta}");
         let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn webrtc_ice_servers_sans_io() {
+        let a = temp_engine("ice-a", "Alice");
+        let now = 1_700_000_000_000i64;
+
+        // 未连接/无缓存:空 + reason + pending,不伪造 TURN。
+        let out = call(
+            &a,
+            &format!(r#"{{"method":"webrtc.iceServers","nowMs":{now}}}"#),
+        );
+        assert_eq!(
+            out.get("iceServers").and_then(|v| v.as_array()).map(|x| x.len()),
+            Some(0)
+        );
+        assert_eq!(out.get("hasTurn"), Some(&Value::Bool(false)));
+        assert_eq!(out.get("pending"), Some(&Value::Bool(true)));
+        assert!(out
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|r| r.contains("not connected"))
+            .unwrap_or(false));
+
+        // 模拟 rendezvous 上线并收到服务端下发:走状态机帧入口。
+        {
+            let mut client = lock(&a.rendezvous);
+            let out = client.start(now);
+            let generation = match out.actions.as_slice() {
+                [rendezvous::Action::Connect { generation }] => *generation,
+                other => panic!("expected Connect, got {other:?}"),
+            };
+            client.handle_frame(
+                generation,
+                br#"{"type":"challenge","nonce":"0123456789abcdef0123456789abcdef"}"#,
+                now,
+                0,
+            );
+            let out = client.handle_frame(
+                generation,
+                br#"{"type":"hello_ok","serverTime":1700000000000}"#,
+                now,
+                0,
+            );
+            // hello_ok 预取 ice_servers。
+            assert!(out
+                .frames
+                .iter()
+                .any(|f| std::str::from_utf8(f).unwrap().contains("ice_servers")));
+            client.handle_frame(
+                generation,
+                br#"{"type":"ice_servers","iceServers":[{"urls":["stun:turn.example.com:3478"]},{"urls":["turn:turn.example.com:3478?transport=udp","turns:turn.example.com:5349?transport=tcp"],"username":"1700003600:dev-a","credential":"abc123="}],"ttl":3600,"expiresAt":1700003600}"#,
+                now,
+                0,
+            );
+        }
+        let out = call(
+            &a,
+            &format!(r#"{{"method":"webrtc.iceServers","nowMs":{now}}}"#),
+        );
+        assert_eq!(out.get("hasTurn"), Some(&Value::Bool(true)));
+        assert_eq!(out.get("pending"), Some(&Value::Bool(false)));
+        assert_eq!(out.get("ttl").and_then(|v| v.as_i64()), Some(3600));
+        let servers = out.get("iceServers").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(
+            servers[1].get("username").and_then(|v| v.as_str()),
+            Some("1700003600:dev-a")
+        );
+
+        // 凭据过期:剔除 TURN 只留 STUN + reason + pending,
+        // 且 outcome.frames 带刷新请求帧给壳写 WS。
+        let later = now + 3_700_000;
+        let out = call(
+            &a,
+            &format!(r#"{{"method":"webrtc.iceServers","nowMs":{later}}}"#),
+        );
+        assert_eq!(out.get("hasTurn"), Some(&Value::Bool(false)));
+        assert_eq!(out.get("pending"), Some(&Value::Bool(true)));
+        let servers = out.get("iceServers").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(servers.len(), 1, "expired TURN must be stripped");
+        assert!(out
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|r| r.contains("expired"))
+            .unwrap_or(false));
+        let frames = out.get("frames").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(frames.len(), 1, "refresh frame for shell to write");
     }
 
     #[test]

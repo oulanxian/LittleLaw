@@ -6,10 +6,10 @@
 //! 一致的真实码流(VP8/VP9 帧、H264 Annex-B AU、
 //! AV1 OBU),`payload_kind` 不符直接拒,原始帧
 //! (RawBgra)不许冒充码流上轨。接收侧给出 RTP 包队列
-//! (已解 SRTP),VP8/VP9 depacketize 重组在本模块
-//! ([`Vp8Depacketizer`]/[`Vp9Depacketizer`],丢包整帧
-//! 丢弃计数);H264 FU-A/AV1 OBU 重组未做,平台解码器
-//! 接入时需补。
+//! (已解 SRTP),VP8/VP9/H264 depacketize 重组在本模块
+//! ([`Vp8Depacketizer`]/[`Vp9Depacketizer`]/
+//! [`H264Depacketizer`],丢包整帧丢弃计数);AV1 OBU
+//! 重组未做,平台解码器接入时需补。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -79,6 +79,40 @@ pub(crate) fn make_video_track(
     Ok((Arc::new(track), ssrc))
 }
 
+/// 构造 PCMU 音频轨(尚未 add_track):payload type 0
+/// (RFC 3551 静态分配)、clock 8000,与
+/// register_default_codecs 的 PCMU 条目同口径。写入的
+/// sample 必须是 mu-law 编码字节(G.711),一字节一样本;
+/// PCM16 ↔ mu-law 与重采样在 [`crate::ffi`] 层做。
+pub(crate) fn make_audio_track(
+) -> std::result::Result<(Arc<TrackLocalStaticSample>, u32), webrtc::error::Error> {
+    let ssrc = random_ssrc();
+    let track = TrackLocalStaticSample::new(
+        Instant::now(),
+        MediaStreamTrack::new(
+            "littlelaw-remote-stream".to_string(),
+            "littlelaw-remote-audio".to_string(),
+            "littlelaw-remote-audio".to_string(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: "audio/PCMU".to_string(),
+                    clock_rate: 8_000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![],
+                },
+                ..Default::default()
+            }],
+        ),
+    )?;
+    Ok((Arc::new(track), ssrc))
+}
+
 /// 视频轨写入器:一帧 EncodedFrame 一次 sample 写入。
 /// payload type 在协商完成后从 sender 参数解析并缓存
 /// (协商前写入会报错,调用方应在连接建立后开泵)。
@@ -127,10 +161,13 @@ impl VideoTrackWriter {
         let pt = self.runtime.block_on(async move {
             let params = sender.get_parameters().await.ok()?;
             let codecs = &params.rtp_parameters.codecs;
+            // 不回退到第一个 codec:多 codec 偏好协商时
+            // sender 参数含全部候选,拿错 PT 会把本轨码流
+            // 标成别的 codec 发出去。找不到就是还没协商出
+            // 本 codec,报错让调用方等/降级。
             codecs
                 .iter()
                 .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(mime))
-                .or_else(|| codecs.first())
                 .map(|c| c.payload_type)
         });
         match pt {
@@ -493,6 +530,199 @@ impl Depacketizer for Vp9Depacketizer {
     }
 }
 
+/// H264 RTP depacketizer(RFC 6184,packetization-mode
+/// 0/1):单 NAL(1-23)、STAP-A(24)、FU-A(28)重组为
+/// Annex-B AU(每个 NAL 前加 `00 00 00 01`),marker
+/// 到达时整 AU 返回。STAP-B/MTAP/FU-B(25/26/27/29,
+/// mode 2)不支持,返回 Err 并重置当前 AU。丢包(序号
+/// 跳变/FU 缺片/AU 未收 marker 就换 timestamp)整 AU
+/// 丢弃计数;`last_frame_keyframe` 报告最近返回 AU 是否
+/// 含 IDR(NAL type 5)。
+#[derive(Default)]
+pub struct H264Depacketizer {
+    /// 当前 AU 已重组的 Annex-B 字节。
+    buf: Vec<u8>,
+    /// 进行中的 FU-A NAL(首字节已还原 NAL header)。
+    fu: Vec<u8>,
+    cur_timestamp: Option<u32>,
+    expect_seq: Option<u16>,
+    /// 当前 AU 已损坏(丢包/缺片),等 marker 或新
+    /// timestamp 再重新同步。
+    broken: bool,
+    keyframe: bool,
+    last_keyframe: bool,
+    dropped: u64,
+}
+
+impl H264Depacketizer {
+    pub fn new() -> Self {
+        H264Depacketizer::default()
+    }
+    /// 最近一次 `push` 返回的 AU 是否含 IDR。
+    pub fn last_frame_keyframe(&self) -> bool {
+        self.last_keyframe
+    }
+    fn reset_au(&mut self) {
+        self.buf.clear();
+        self.fu.clear();
+        self.cur_timestamp = None;
+        self.broken = false;
+        self.keyframe = false;
+    }
+    fn append_nal(&mut self, nal: &[u8]) {
+        if nal.is_empty() {
+            return;
+        }
+        if nal[0] & 0x1f == 5 {
+            self.keyframe = true;
+        }
+        self.buf.extend_from_slice(&[0, 0, 0, 1]);
+        self.buf.extend_from_slice(nal);
+    }
+}
+
+impl Depacketizer for H264Depacketizer {
+    fn push(&mut self, packet: &RtpPacket) -> Result<Option<Vec<u8>>> {
+        let p = &packet.payload;
+        if p.is_empty() {
+            return Err(Error::Format("h264 rtp payload empty"));
+        }
+        // 序号跳变 = 丢包:当前 AU 作废。本包若与作废 AU
+        // 同 timestamp,说明丢的是本 AU 的包,整 AU 标记
+        // 损坏等下一 AU;timestamp 已变则本包可能是新 AU
+        // 的首包,照常处理。
+        if let Some(expect) = self.expect_seq {
+            if packet.sequence_number != expect
+                && (self.cur_timestamp.is_some() || !self.fu.is_empty())
+            {
+                self.dropped += 1;
+                let same_au = self.cur_timestamp == Some(packet.timestamp);
+                self.reset_au();
+                if same_au {
+                    self.cur_timestamp = Some(packet.timestamp);
+                    self.broken = true;
+                }
+            }
+        }
+        self.expect_seq = Some(packet.sequence_number.wrapping_add(1));
+        if self.cur_timestamp != Some(packet.timestamp) {
+            if self.cur_timestamp.is_some() && !self.broken {
+                // 上一 AU 没等到 marker 就来了新 AU。
+                self.dropped += 1;
+            }
+            self.reset_au();
+            self.cur_timestamp = Some(packet.timestamp);
+        }
+        if self.broken {
+            if packet.marker {
+                self.reset_au();
+            }
+            return Ok(None);
+        }
+        let nal_type = p[0] & 0x1f;
+        match nal_type {
+            1..=23 => {
+                if !self.fu.is_empty() {
+                    // FU 未收尾就来了整 NAL:AU 已损坏。
+                    self.dropped += 1;
+                    self.reset_au();
+                    self.cur_timestamp = Some(packet.timestamp);
+                    self.broken = !packet.marker;
+                    return Ok(None);
+                }
+                self.append_nal(p);
+            }
+            24 => {
+                // STAP-A:1B header 后跟 (u16 长度 + NAL)*。
+                let mut off = 1usize;
+                let mut nals = Vec::new();
+                while off < p.len() {
+                    if off + 2 > p.len() {
+                        self.reset();
+                        return Err(Error::Format("h264 STAP-A truncated size"));
+                    }
+                    let size = u16::from_be_bytes([p[off], p[off + 1]]) as usize;
+                    off += 2;
+                    if size == 0 || off + size > p.len() {
+                        self.reset();
+                        return Err(Error::Format("h264 STAP-A nal overruns payload"));
+                    }
+                    nals.push(&p[off..off + size]);
+                    off += size;
+                }
+                if nals.is_empty() {
+                    self.reset();
+                    return Err(Error::Format("h264 STAP-A without NAL units"));
+                }
+                for nal in nals {
+                    self.append_nal(nal);
+                }
+            }
+            28 => {
+                // FU-A:indicator + header(S|E|R|type) + 分片。
+                if p.len() < 2 {
+                    self.reset();
+                    return Err(Error::Format("h264 FU-A truncated header"));
+                }
+                let (start, end, fu_type) = (p[1] & 0x80 != 0, p[1] & 0x40 != 0, p[1] & 0x1f);
+                if start {
+                    if !self.fu.is_empty() {
+                        // 上一个 FU 没收尾:当前 AU 损坏。
+                        self.dropped += 1;
+                        self.reset_au();
+                        self.cur_timestamp = Some(packet.timestamp);
+                        self.broken = !packet.marker;
+                        return Ok(None);
+                    }
+                    self.fu.push((p[0] & 0xe0) | fu_type);
+                    self.fu.extend_from_slice(&p[2..]);
+                } else if self.fu.is_empty() {
+                    // 没见过 FU 首片的中间/尾片:整 AU 丢弃。
+                    self.dropped += 1;
+                    self.reset_au();
+                    self.cur_timestamp = Some(packet.timestamp);
+                    self.broken = !packet.marker;
+                    return Ok(None);
+                } else {
+                    self.fu.extend_from_slice(&p[2..]);
+                }
+                if end {
+                    let nal = std::mem::take(&mut self.fu);
+                    self.append_nal(&nal);
+                }
+            }
+            _ => {
+                self.reset();
+                return Err(Error::Format(
+                    "h264 rtp packetization type unsupported (only single/STAP-A/FU-A)",
+                ));
+            }
+        }
+        if packet.marker {
+            if !self.fu.is_empty() || self.buf.is_empty() {
+                // marker 到达但 FU 未收尾/AU 为空:丢弃。
+                if !self.fu.is_empty() {
+                    self.dropped += 1;
+                }
+                self.reset_au();
+                return Ok(None);
+            }
+            let au = std::mem::take(&mut self.buf);
+            self.last_keyframe = self.keyframe;
+            self.reset_au();
+            return Ok(Some(au));
+        }
+        Ok(None)
+    }
+    fn dropped_frames(&self) -> u64 {
+        self.dropped
+    }
+    fn reset(&mut self) {
+        self.reset_au();
+        self.expect_seq = None;
+    }
+}
+
 #[cfg(test)]
 mod depacketizer_tests {
     use super::*;
@@ -571,6 +801,85 @@ mod depacketizer_tests {
             .unwrap();
         assert_eq!(f, vec![7, 7]);
         assert!(d.push(&pkt(vec![0x88], true, 300, 4)).is_err());
+    }
+
+    #[test]
+    fn h264_single_stap_fu_and_loss() {
+        let mut d = H264Depacketizer::new();
+        // SPS + PPS 单 NAL + IDR 单 NAL(marker 收尾)。
+        assert!(d
+            .push(&pkt(vec![0x67, 0x42, 0x00, 0x1f], false, 100, 1))
+            .unwrap()
+            .is_none());
+        assert!(d
+            .push(&pkt(vec![0x68, 0xce, 0x06], false, 100, 2))
+            .unwrap()
+            .is_none());
+        let au = d
+            .push(&pkt(vec![0x65, 0x88, 0x84], true, 100, 3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            au,
+            vec![
+                0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, //
+                0, 0, 0, 1, 0x68, 0xce, 0x06, //
+                0, 0, 0, 1, 0x65, 0x88, 0x84
+            ]
+        );
+        assert!(d.last_frame_keyframe());
+        // STAP-A 聚合 SPS+PPS,后跟非 IDR 切片。
+        let mut stap = vec![0x78, 0, 3, 0x67, 1, 2, 0, 2, 0x68, 3];
+        assert!(d
+            .push(&pkt(stap.split_off(0), false, 200, 4))
+            .unwrap()
+            .is_none());
+        let au = d
+            .push(&pkt(vec![0x41, 0x9a], true, 200, 5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            au,
+            vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x41, 0x9a]
+        );
+        assert!(!d.last_frame_keyframe());
+        // FU-A 分片 IDR:S 片 + 中间片 + E 片(marker)。
+        assert!(d
+            .push(&pkt(vec![0x7c, 0x85, 1, 2, 3], false, 300, 6))
+            .unwrap()
+            .is_none());
+        assert!(d
+            .push(&pkt(vec![0x7c, 0x05, 4, 5], false, 300, 7))
+            .unwrap()
+            .is_none());
+        let au = d
+            .push(&pkt(vec![0x7c, 0x45, 6], true, 300, 8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(au, vec![0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6]);
+        assert!(d.last_frame_keyframe());
+        // FU 中间丢包(序号跳变):整 AU 丢弃,下一 AU 恢复。
+        assert!(d
+            .push(&pkt(vec![0x7c, 0x81, 1], false, 400, 9))
+            .unwrap()
+            .is_none());
+        assert!(d
+            .push(&pkt(vec![0x7c, 0x41, 2], true, 400, 11))
+            .unwrap()
+            .is_none());
+        assert_eq!(d.dropped_frames(), 1);
+        let au = d.push(&pkt(vec![0x41, 7], true, 500, 12)).unwrap().unwrap();
+        assert_eq!(au, vec![0, 0, 0, 1, 0x41, 7]);
+        // 没见过首片的 FU 尾片:丢弃计数。
+        assert!(d
+            .push(&pkt(vec![0x7c, 0x41, 2], true, 600, 13))
+            .unwrap()
+            .is_none());
+        assert_eq!(d.dropped_frames(), 2);
+        // 不支持的打包类型与损坏 STAP-A 报错。
+        assert!(d.push(&pkt(vec![0x79, 1], true, 700, 14)).is_err()); // STAP-B
+        assert!(d.push(&pkt(vec![0x78, 0, 9, 0x67], true, 800, 15)).is_err());
+        assert!(d.push(&pkt(vec![], true, 900, 16)).is_err());
     }
 }
 

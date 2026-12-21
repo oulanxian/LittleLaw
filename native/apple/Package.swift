@@ -5,10 +5,13 @@
 // 编译、未经真机运行。首次在 Mac 上打开时请先 `swift build` 逐个
 // 修正导入与链接问题，再谈功能。详见 README.md「未验证项」。
 //
-// 链接方式：CLlcore 是 systemLibrary，modulemap 直指仓库内
-// native/llcore/include/llcore.h（四端共同契约，不复制头文件，避免漂移）。
-// 静态库 libllcore.a 由 build.sh 用 cargo 交叉编译后放进 Libs/<triple>/，
-// 并生成 Libs/llcore.xcframework 供 Xcode App target 嵌入。
+// 链接方式：CLlcore / CLlwebrtc 是 systemLibrary，modulemap
+// 直指仓库内 native/llcore/include/llcore.h 与
+// native/llwebrtc/include/llrtc.h（共同契约，不复制头文件，避免漂移）。
+// 静态库 libllcore.a / libllwebrtc.a 由 build.sh 用 cargo
+// 交叉编译后放进 Libs/<triple>/，并生成
+// Libs/llcore.xcframework / Libs/llwebrtc.xcframework
+// 供 Xcode App target 嵌入。
 // SPM 本身不负责找 .a：`swift build`（macOS）需先跑 ./build.sh core，
 // 并让链接器能找到库，例如：
 //   LIBRARY_PATH="$PWD/Libs/aarch64-apple-darwin" swift build
@@ -40,13 +43,20 @@ let package = Package(
             name: "CLlcore",
             path: "Sources/CLlcore"
         ),
+        // llwebrtc C ABI（llrtc.h）同法包装：远控/通话
+        // PeerConnection 媒体轨（LlRtcPeer）。
+        .systemLibrary(
+            name: "CLlwebrtc",
+            path: "Sources/CLlwebrtc"
+        ),
         // Swift 包装层：engine create/call/close 的 async 桥、事件分发、
         // 错误码映射。不依赖 SwiftUI，可单独单测。
         .target(
             name: "LittleLawCore",
-            dependencies: ["CLlcore"],
+            dependencies: ["CLlcore", "CLlwebrtc"],
             linkerSettings: [
                 .linkedLibrary("llcore"),
+                .linkedLibrary("llwebrtc"),
                 // llcore 静态库内含 rusqlite bundled SQLite 与 ring，
                 // Apple 平台通常还需链接系统框架；以下为预估清单，未验证，
                 // 链接报错时按 ld 提示增删（常见还有 Security/CoreFoundation）。
@@ -57,7 +67,17 @@ let package = Package(
         // SwiftUI 界面：原创信息架构 工作台/设备/消息/文件/协助/设置。
         .target(
             name: "LittleLawUI",
-            dependencies: ["LittleLawCore"]
+            dependencies: ["LittleLawCore"],
+            linkerSettings: [
+                // H264 硬编/硬解（VideoToolbox/CoreMedia/
+                // CoreVideo）与通话采集播放（AVFoundation）。
+                // import 已在源码内，显式声明链接防 Xcode
+                // App target 链接期缺框架符号。
+                .linkedFramework("VideoToolbox", .when(platforms: [.iOS, .macOS])),
+                .linkedFramework("CoreMedia", .when(platforms: [.iOS, .macOS])),
+                .linkedFramework("CoreVideo", .when(platforms: [.iOS, .macOS])),
+                .linkedFramework("AVFoundation", .when(platforms: [.iOS, .macOS])),
+            ]
         ),
         .executableTarget(
             name: "LittleLawApp",

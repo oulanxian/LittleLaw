@@ -22,6 +22,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
+import android.util.Log
 import android.os.HandlerThread
 import android.util.Base64
 import androidx.core.content.ContextCompat
@@ -35,13 +36,14 @@ import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 /**
- * 通话真实媒体:麦克风 PCM16 16k 单声道 20ms/帧 ->
- * call.sendMediaFrame{kind:"audio",codec:"pcm16"};前摄
- * Camera2 JPEG(<=640x480,约 10fps) ->
- * call.sendMediaFrame{kind:"video",codec:"jpeg"}。内核自动
- * 投递,对端 callMediaFrame 事件在此播放(AudioTrack PCM16)
- * 与解码显示([remoteVideo])。静音/关摄像头时停发对应帧
- * (内核亦门控,双保险)。权限未授予如实写进 [status]。
+ * 通话真实媒体:麦克风 PCM16 16k 单声道 20ms/帧 + 前摄
+ * Camera2(<=640x480)。WebRTC 连通前走帧通道
+ * (call.sendMediaFrame 音频 pcm16/视频 jpeg),连通后
+ * 麦 PCM 与摄像头 H264 硬编走 PeerConnection(见
+ * WebRtcSessionManager),对端帧在此播放(AudioTrack)
+ * 与解码显示([remoteVideo],I420/H264 Surface 在 UI 层)。
+ * 静音/关摄像头时停发对应帧(内核亦门控,双保险)。
+ * 权限未授予如实写进 [status]。
  */
 class CallMediaController(
     private val context: Context,
@@ -109,6 +111,8 @@ class CallMediaController(
                 else -> "摄像头启动中"
             }
         }
+        val webrtcStatus = repository.webrtc.callStatus.value
+        if (webrtcStatus.isNotEmpty()) parts += webrtcStatus
         _status.value = parts.joinToString(" · ")
     }
 
@@ -200,8 +204,14 @@ class CallMediaController(
                     break
                 }
                 if (muted) continue
+                val frame = buffer.copyOf(read)
+                // WebRTC 已连通走 PC 音频轨,否则帧通道。
+                if (repository.webrtc.sendCallAudio(frame)) {
+                    sendingAudio = true
+                    continue
+                }
                 val error = repository.callSendMediaFrame(
-                    "audio", "pcm16", buffer.copyOf(read),
+                    "audio", "pcm16", frame,
                 )
                 if (error == "notInCall") break
             }
@@ -263,12 +273,25 @@ class CallMediaController(
         val handler = Handler(thread.looper)
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
         cameraReader = reader
+        // H264 硬编 Surface 作第二采集目标(WebRTC 视频);
+        // 硬编不可用返回 null,摄像头只走 JPEG 如实标注。
+        val encoderSurface = repository.webrtc.prepareCallEncoder(
+            size.width, size.height,
+        )
+        if (encoderSurface == null) {
+            Log.w(TAG, "通话 H264 硬编不可用,视频走 JPEG 帧通道")
+        }
         reader.setOnImageAvailableListener({ r ->
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 val now = System.currentTimeMillis()
                 if (now - lastVideoAtMs < 100) return@setOnImageAvailableListener
                 lastVideoAtMs = now
+                if (repository.webrtc.callWebRtcConnected()) {
+                    // WebRTC H264 已连通:JPEG 停发省带宽。
+                    sendingVideo = true
+                    return@setOnImageAvailableListener
+                }
                 val plane = image.planes[0].buffer
                 val bytes = ByteArray(plane.remaining())
                 plane.get(bytes)
@@ -294,9 +317,11 @@ class CallMediaController(
                         stopCamera()
                         return
                     }
+                    val targets = mutableListOf(reader.surface)
+                    encoderSurface?.let { targets.add(it) }
                     @Suppress("DEPRECATION")
                     device.createCaptureSession(
-                        listOf(reader.surface),
+                        targets,
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
                                 cameraSession = session
@@ -304,6 +329,7 @@ class CallMediaController(
                                     CameraDevice.TEMPLATE_RECORD,
                                 ).apply {
                                     addTarget(reader.surface)
+                                    encoderSurface?.let { addTarget(it) }
                                     set(
                                         CaptureRequest.CONTROL_AF_MODE,
                                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
@@ -390,6 +416,11 @@ class CallMediaController(
         }
     }
 
+    /** WebRTC 对端 PCM16 播放(与帧通道同播放器)。 */
+    fun playRemotePcm(bytes: ByteArray) {
+        playExecutor.execute { playPcm(bytes) }
+    }
+
     private fun playPcm(bytes: ByteArray) {
         var track = audioTrack
         if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
@@ -430,5 +461,6 @@ class CallMediaController(
 
     companion object {
         const val SAMPLE_RATE = 16000
+        private const val TAG = "CallMedia"
     }
 }

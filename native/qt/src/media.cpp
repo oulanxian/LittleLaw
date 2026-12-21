@@ -7,6 +7,7 @@
 #include <QScreen>
 
 #include "engine.h"
+#include "webrtc_sessions.h"
 
 #ifdef LL_HAVE_QT_MULTIMEDIA
 #include <QAudioDevice>
@@ -114,6 +115,25 @@ void ScreenCapture::grabOnce() {
   }
   if (image.format() != QImage::Format_RGB888)
     image = image.convertToFormat(QImage::Format_RGB888);
+  // WebRTC I420/VP8 先吃帧;真连通后停 JPEG 上行省带宽,
+  // 状态据 WebRtcSessions 文案显示,不报假共享。
+  if (webrtc_ != nullptr) {
+    webrtc_->onCaptureImage(image, timer_.interval());
+    if (!webrtc_->shouldSendRemoteJpeg()) {
+      ++sent_;
+      consecutiveFailures_ = 0;
+      status_ = QStringLiteral("屏幕共享中:%1×%2 · %3 · 已投递 %4 帧")
+                    .arg(image.width())
+                    .arg(image.height())
+                    .arg(webrtc_->remoteStatus())
+                    .arg(sent_);
+      if (blackStreak_ >= 30)
+        status_ += QStringLiteral(
+            " · 画面持续全黑:可能已锁屏/UAC 安全桌面/受保护内容,"
+            "对方看到的是黑屏");
+      return;
+    }
+  }
   const QByteArray jpeg = encodeJpeg(image, 70);
   if (jpeg.isEmpty()) {
     noteFailure(QStringLiteral("截屏 JPEG 编码失败"));
@@ -197,6 +217,8 @@ void CallMedia::publishStatus() {
     else
       parts << QStringLiteral("摄像头启动中");
   }
+  if (webrtc_ != nullptr && !webrtc_->callStatus().isEmpty())
+    parts << webrtc_->callStatus();
   status_ = parts.join(QStringLiteral(" · "));
 #endif
 }
@@ -249,6 +271,12 @@ void CallMedia::sync(const QString &state, bool video, bool muted,
                       impl_->micBuffer.remove(0, 640);
                       if (muted_ || !running_)
                         continue;
+                      // WebRTC 已连通走 PC 音频轨。
+                      if (webrtc_ != nullptr &&
+                          webrtc_->sendCallAudio(frame)) {
+                        impl_->sendingAudio = true;
+                        continue;
+                      }
                       const QString error = engine_->callSendMediaFrame(
                           QStringLiteral("audio"),
                           QStringLiteral("pcm16"), frame);
@@ -293,6 +321,13 @@ void CallMedia::sync(const QString &state, bool video, bool muted,
                   if (image.width() > 640 || image.height() > 480)
                     image = image.scaled(640, 480, Qt::KeepAspectRatio,
                                          Qt::SmoothTransformation);
+                  // WebRTC 已连通走 VP8,JPEG 停发。
+                  if (webrtc_ != nullptr &&
+                      webrtc_->onCameraImage(image)) {
+                    impl_->sendingVideo = true;
+                    publishStatus();
+                    return;
+                  }
                   const QByteArray jpeg = encodeJpeg(image, 60);
                   if (jpeg.isEmpty())
                     return;
@@ -401,4 +436,9 @@ void CallMedia::onRemoteFrame(const QString &kind, const QString &codec,
 #else
   Q_UNUSED(payload);
 #endif
+}
+
+void CallMedia::playRemotePcm(const QByteArray &pcm16Le) {
+  onRemoteFrame(QStringLiteral("audio"), QStringLiteral("pcm16"),
+                pcm16Le);
 }

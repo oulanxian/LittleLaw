@@ -90,8 +90,8 @@ public:
   // 直连/中转投递;对端 remoteWebRtcOffer/Answer/Ice 事件
   // 在 pollEvents 里喂 PC。被控发 offer、主控 answer。
   // 返回空串=已入队投递,否则内核拒绝原因(无活动会话/
-  // 角色不符等)。注意:本壳尚未接 PC,接线前调用只会把
-  // 信令发给对端,画面仍走 JPEG(见评估文档)。
+  // 角色不符等)。PC 本体在 WebRtcSessions(llwebrtc),
+  // 8 秒未连通回退 JPEG 帧通道。
   QString remoteWebRtcOffer(const QString &sdp);
   QString remoteWebRtcAnswer(const QString &sdp);
   QString remoteWebRtcIce(const QString &candidate, const QString &sdpMid,

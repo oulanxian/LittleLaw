@@ -39,6 +39,12 @@ func main() {
 	connBurst := flag.Int("conn-burst", 30, "每 IP 每分钟新建连接数上限")
 	msgBurst := flag.Int("msg-burst", 200, "每连接/每设备 10 秒消息数上限(防刷屏)")
 	origins := flag.String("allowed-origins", "", "允许的浏览器 Origin 列表(逗号分隔;空 = 拒绝全部浏览器来源,原生客户端不受影响)")
+	turnHost := flag.String("turn-host", "", "TURN/STUN 主机名(空 = 不下发 ICE 服务器;已认证设备经 ice_servers 帧取临时凭据)")
+	turnSecretFile := flag.String("turn-secret-file", "", "coturn static-auth-secret 文件路径(600/640 权限;或用环境变量 LITTLELAW_TURN_SECRET)")
+	turnTTL := flag.Int("turn-ttl-sec", defaultTurnTTLSeconds, "TURN 临时凭据寿命秒数(钳制 60..86400)")
+	turnStunPort := flag.Int("turn-stun-port", 3478, "STUN 端口")
+	turnPort := flag.Int("turn-port", 3478, "TURN UDP/TCP 端口")
+	turnTLSPort := flag.Int("turn-tls-port", 5349, "TURN TLS(turns:)端口,0 = 不下发 turns 条目")
 	flag.Parse()
 	for _, o := range strings.Split(*origins, ",") {
 		if o = strings.TrimSpace(o); o != "" {
@@ -57,6 +63,26 @@ func main() {
 	hub := NewHub()
 	limiter := NewLimiter(*maxConns, *connBurst, *msgBurst)
 
+	// TURN 临时凭据签发:secret 只从文件/环境读,配置错误
+	// 直接启动失败,不静默降级(运维以为有 TURN 实际没有
+	// 比明确报错更糟)。host 配了但 secret 缺失只警告:
+	// 此时下发 STUN-only + reason,客户端如实可见。
+	turnSecret, err := loadTurnSecret(*turnSecretFile)
+	if err != nil {
+		log.Fatalf("turn secret: %v", err)
+	}
+	turn, err := NewTurnIssuer(*turnHost, turnSecret, *turnTTL, *turnStunPort, *turnPort, *turnTLSPort)
+	if err != nil {
+		log.Fatalf("turn config: %v", err)
+	}
+	if turn.Configured() && !turn.HasSecret() {
+		log.Printf("WARNING: -turn-host set but no turn secret (file/env): ice_servers will be STUN-only")
+	}
+	if turn.Configured() {
+		log.Printf("turn credential issuing enabled host=%s ttl=%ds secret=%v",
+			*turnHost, *turnTTL, turn.HasSecret())
+	}
+
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -74,7 +100,7 @@ func main() {
 			log.Printf("upgrade: %v", err)
 			return
 		}
-		client := newClient(hub, mb, push, registry, conn, limiter)
+		client := newClient(hub, mb, push, registry, conn, limiter, turn)
 		go client.writePump()
 		go client.readPump()
 	})

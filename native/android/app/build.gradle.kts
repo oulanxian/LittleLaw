@@ -22,10 +22,10 @@ android {
         // MediaProjection 需 21+,通知渠道 26+;再低收益小、适配账大。
         minSdk = 26
         targetSdk = 35
-        // 正式版定版 3.0.1;versionCode = major*10000+minor*100+patch,
+        // 正式版定版 3.1.0;versionCode = major*10000+minor*100+patch,
         // 必须大于现 Flutter 版 47 才能覆盖安装、数据延续。
-        versionCode = 30001
-        versionName = "3.0.1"
+        versionCode = 30100
+        versionName = "3.1.0"
 
         // 只出主流 ABI;arm64 为真机主目标,x86_64 供模拟器。
         ndk {

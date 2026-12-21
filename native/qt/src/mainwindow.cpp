@@ -324,6 +324,29 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
   callMedia_->onRemoteVideo = [this](const QImage &image) {
     remoteVideoFrame_ = QPixmap::fromImage(image);
   };
+  webrtc_ = new WebRtcSessions(engine_, this);
+  screenCapture_->setWebRtc(webrtc_);
+  callMedia_->setWebRtc(webrtc_);
+  connect(webrtc_, &WebRtcSessions::logMessage, this,
+          [this](const QString &text) { remoteLog(text); });
+  connect(webrtc_, &WebRtcSessions::remoteFrameReady, this,
+          [this](const QImage &image) {
+            webrtcRemoteFrame_ = QPixmap::fromImage(image);
+            webrtcRemoteFrameAtMs_ =
+                QDateTime::currentMSecsSinceEpoch();
+          });
+  connect(webrtc_, &WebRtcSessions::callFrameReady, this,
+          [this](const QImage &image) {
+            remoteVideoFrame_ = QPixmap::fromImage(image);
+          });
+  connect(webrtc_, &WebRtcSessions::callAudioReady, this,
+          [this](const QByteArray &pcm) {
+            callMedia_->playRemotePcm(pcm);
+          });
+  connect(webrtc_, &WebRtcSessions::inputReceived, this,
+          [this](const QJsonObject &event) {
+            injectRemoteInput(event);
+          });
   setMinimumSize(1060, 660);
 
   loadData();
@@ -450,11 +473,25 @@ void MainWindow::pollEvents() {
                     QStringLiteral("有人请求与你配对,请核对安全码"),
                     QStringLiteral("pair"));
     if (type == QStringLiteral("callMediaFrame")) {
-      // 对端音/视频帧直送播放器,不触发刷新。
-      callMedia_->onRemoteFrame(
-          e.value("kind").toString(), e.value("codec").toString(),
-          QByteArray::fromBase64(
-              e.value("payloadBase64").toString().toLatin1()));
+      // 对端音/视频帧直送播放器,不触发刷新。WebRTC
+      // 已连通时帧走 PC,facade 帧忽略防双份播放。
+      if (!webrtc_->callWebRtcConnected())
+        callMedia_->onRemoteFrame(
+            e.value("kind").toString(), e.value("codec").toString(),
+            QByteArray::fromBase64(
+                e.value("payloadBase64").toString().toLatin1()));
+      continue;
+    }
+    if (type == QStringLiteral("callActions")) {
+      webrtc_->handleCallActions(e.value("actions").toArray());
+      continue;
+    }
+    if (type.startsWith(QStringLiteral("remoteWebRtc"))) {
+      webrtc_->handleRemoteSignal(e);
+      continue;
+    }
+    if (type == QStringLiteral("remoteInput")) {
+      injectRemoteInput(e.value("event").toObject());
       continue;
     }
     if (type == QStringLiteral("remoteMediaFrame"))
@@ -3784,6 +3821,7 @@ void MainWindow::remoteRespond(bool accept) {
 }
 
 void MainWindow::remoteEnd() {
+  webrtc_->stopRemote(QStringLiteral("本机断开协助"));
   screenCapture_->stop();
   QString frameErr;
   engine_->call(QStringLiteral("remote.frameStop"),
@@ -3811,6 +3849,9 @@ void MainWindow::remoteSendInput(const QJsonObject &event) {
     hint(QStringLiteral("协助会话未建立,键鼠事件未发出"));
     return;
   }
+  // 输入优先 DataChannel,未连通/失败回退 sendInput。
+  if (webrtc_->sendRemoteInput(event))
+    return;
   QString err;
   engine_->call(QStringLiteral("remote.sendInput"),
                 QJsonObject{{"peerId", remotePeerId_}, {"event", event}},
@@ -3820,6 +3861,46 @@ void MainWindow::remoteSendInput(const QJsonObject &event) {
     remoteLog(QStringLiteral("键鼠事件未发出:%1;%2")
                   .arg(err, QString::fromUtf8(kRemoteFacadeMissing)));
     hint(QStringLiteral("键鼠事件未发出:%1").arg(err));
+  }
+}
+
+void MainWindow::injectRemoteInput(const QJsonObject &event) {
+  if (event.isEmpty())
+    return;
+  const bool hostActive =
+      remoteState_ == RemoteState::Active &&
+      remoteRole_ == QStringLiteral("host");
+  const QString kind = event.value(QStringLiteral("kind")).toString();
+  if (kind == QStringLiteral("clipboard")) {
+    if (!hostActive || !grantedClipboard_) {
+      if (!remoteInputErrorLogged_) {
+        remoteInputErrorLogged_ = true;
+        remoteLog(QStringLiteral(
+            "收到对方剪贴板,但本机未授予剪贴板权限,未同步"));
+      }
+      return;
+    }
+    QString text = event.value(QStringLiteral("text")).toString();
+    if (text.isEmpty())
+      text = QString::fromUtf8(QByteArray::fromBase64(
+          event.value(QStringLiteral("dataBase64")).toString().toLatin1()));
+    QApplication::clipboard()->setText(text);
+    remoteLog(QStringLiteral("已同步对方剪贴板到本机"));
+    return;
+  }
+  if (!hostActive || !grantedInput_) {
+    if (!remoteInputErrorLogged_) {
+      remoteInputErrorLogged_ = true;
+      remoteLog(QStringLiteral(
+          "收到对方操作事件,但本机未授予操作权限,未执行"));
+    }
+    return;
+  }
+  const QString error = injectRemoteInputEvent(event);
+  if (!error.isEmpty() && !remoteInputErrorLogged_) {
+    remoteInputErrorLogged_ = true;
+    remoteLog(QStringLiteral("对方操作未执行:%1").arg(error));
+    hint(QStringLiteral("对方操作未执行:%1").arg(error));
   }
 }
 

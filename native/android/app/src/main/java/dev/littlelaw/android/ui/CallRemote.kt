@@ -3,7 +3,10 @@ package dev.littlelaw.android.ui
 import android.app.Activity
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -48,6 +51,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -106,6 +110,62 @@ internal fun callReasonText(reason: String): String = when (reason) {
  * [peer] 为拨打目标;来电/进行中由 callState.peerId 对应设备补名。
  */
 @Composable
+/** H264 硬解渲染面:Surface 交 WebRtcSessionManager 的
+ *  解码器,销毁时摘下。buffer 尺寸随视频尺寸更新。 */
+@Composable
+internal fun WebRtcSurface(
+    videoSize: Pair<Int, Int>?,
+    attach: (Surface) -> Unit,
+    detach: (Surface) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AndroidView(
+        modifier = modifier,
+        factory = { context ->
+            TextureView(context).apply {
+                surfaceTextureListener =
+                    object : TextureView.SurfaceTextureListener {
+                        private var surface: Surface? = null
+                        override fun onSurfaceTextureAvailable(
+                            st: SurfaceTexture, width: Int, height: Int,
+                        ) {
+                            val created = Surface(st)
+                            surface = created
+                            attach(created)
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(
+                            st: SurfaceTexture, width: Int, height: Int,
+                        ) = Unit
+
+                        override fun onSurfaceTextureDestroyed(
+                            st: SurfaceTexture,
+                        ): Boolean {
+                            surface?.let {
+                                detach(it)
+                                it.release()
+                            }
+                            surface = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(
+                            st: SurfaceTexture,
+                        ) = Unit
+                    }
+            }
+        },
+        update = { view ->
+            val size = videoSize
+            if (size != null && view.surfaceTexture != null) {
+                view.surfaceTexture?.setDefaultBufferSize(
+                    size.first, size.second,
+                )
+            }
+        },
+    )
+}
+
 internal fun CallScreen(
     peer: PeerInfo?,
     ready: EngineState.Ready?,
@@ -116,6 +176,8 @@ internal fun CallScreen(
     val call by repository.callState.collectAsState()
     val mediaStatus by repository.callMedia.status.collectAsState()
     val remoteVideo by repository.callMedia.remoteVideo.collectAsState()
+    val webrtcCallBitmap by repository.webrtc.callBitmap.collectAsState()
+    val webrtcCallSize by repository.webrtc.callVideoSize.collectAsState()
     var pendingVideo by remember { mutableStateOf<Boolean?>(null) }
     var permissionError by remember { mutableStateOf<String?>(null) }
     val permLauncher = rememberLauncherForActivityResult(
@@ -265,7 +327,15 @@ internal fun CallScreen(
                     Modifier.fillMaxSize().background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val frame = remoteVideo
+                    // H264 硬解渲染面(WebRTC);I420/JPEG
+                    // Bitmap 盖在其上,三者按可用性互斥显示。
+                    WebRtcSurface(
+                        videoSize = webrtcCallSize,
+                        attach = { repository.webrtc.attachCallSurface(it) },
+                        detach = { repository.webrtc.detachCallSurface(it) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    val frame = webrtcCallBitmap ?: remoteVideo
                     if (frame != null) {
                         Image(
                             bitmap = frame.asImageBitmap(),
@@ -273,7 +343,7 @@ internal fun CallScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Fit,
                         )
-                    } else {
+                    } else if (webrtcCallSize == null) {
                         Text(
                             when (call.state) {
                                 "outgoing" -> "等待对方接听…"
@@ -404,6 +474,8 @@ internal fun RemoteScreen(
         }
     }
 
+    val webrtcRemoteStatus by repository.webrtc.remoteStatus
+        .collectAsState()
     val captureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -454,6 +526,15 @@ internal fun RemoteScreen(
                 modifier = Modifier.weight(1f),
             )
             RouteBadge(peer)
+        }
+        if (webrtcRemoteStatus.isNotEmpty() &&
+            remote?.state == "active"
+        ) {
+            Text(
+                webrtcRemoteStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
         Text(
             when (remote?.state) {
@@ -710,9 +791,17 @@ private fun RemoteCanvas(
     var lastDragPos by remember(peerId) {
         mutableStateOf<Pair<Float, Float>?>(null)
     }
+    val webrtcBitmap by repository.webrtc.remoteBitmap.collectAsState()
+    val webrtcSize by repository.webrtc.remoteVideoSize.collectAsState()
+    val webrtcStatus by repository.webrtc.remoteStatus.collectAsState()
 
     LaunchedEffect(peerId, fps) {
         while (true) {
+            // WebRTC 首帧到达后停 JPEG 拉帧(回退时自动恢复)。
+            if (!repository.webrtc.shouldPollRemoteJpeg()) {
+                delay(500)
+                continue
+            }
             runCatching { repository.remoteFrameLatest(peerId) }
                 .onSuccess { frame ->
                     if (frame != null && frame.atMs != frameAtMs) {
@@ -747,14 +836,19 @@ private fun RemoteCanvas(
     }
 
     fun normalize(offsetX: Float, offsetY: Float): Pair<Float, Float>? {
-        val bmp = bitmap ?: return null
+        // 画面尺寸以当前显示路为准:WebRTC(I420/H264)
+        // 优先,JPEG 帧兜底。
+        val frameW = webrtcBitmap?.width ?: webrtcSize?.first
+            ?: bitmap?.width ?: return null
+        val frameH = webrtcBitmap?.height ?: webrtcSize?.second
+            ?: bitmap?.height ?: return null
         if (boxSize.width <= 0 || boxSize.height <= 0) return null
         val scale = minOf(
-            boxSize.width.toFloat() / bmp.width,
-            boxSize.height.toFloat() / bmp.height,
+            boxSize.width.toFloat() / frameW,
+            boxSize.height.toFloat() / frameH,
         )
-        val dispW = bmp.width * scale
-        val dispH = bmp.height * scale
+        val dispW = frameW * scale
+        val dispH = frameH * scale
         val left = (boxSize.width - dispW) / 2
         val top = (boxSize.height - dispH) / 2
         val x = (offsetX - left) / dispW
@@ -780,7 +874,7 @@ private fun RemoteCanvas(
             modifier = Modifier.fillMaxWidth().weight(1f)
                 .background(Color.Black, RoundedCornerShape(12.dp))
                 .onSizeChanged { boxSize = it }
-                .pointerInput(peerId, inputEnabled, bitmap) {
+                .pointerInput(peerId, inputEnabled, bitmap, webrtcSize, webrtcBitmap) {
                     detectTapGestures(
                         onTap = { offset ->
                             normalize(offset.x, offset.y)?.let { (x, y) ->
@@ -796,7 +890,7 @@ private fun RemoteCanvas(
                         },
                     )
                 }
-                .pointerInput(peerId, inputEnabled, bitmap) {
+                .pointerInput(peerId, inputEnabled, bitmap, webrtcSize, webrtcBitmap) {
                     detectDragGestures(
                         onDragStart = { offset ->
                             normalize(offset.x, offset.y)?.let { (x, y) ->
@@ -827,7 +921,16 @@ private fun RemoteCanvas(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val current = bitmap
+            // H264 硬解渲染面在最底;I420 Bitmap 次之;
+            // JPEG 帧仅在回退/未连通时显示。
+            WebRtcSurface(
+                videoSize = webrtcSize,
+                attach = { repository.webrtc.attachRemoteSurface(it) },
+                detach = { repository.webrtc.detachRemoteSurface(it) },
+                modifier = Modifier.fillMaxSize(),
+            )
+            val current = webrtcBitmap
+                ?: bitmap.takeIf { repository.webrtc.shouldPollRemoteJpeg() }
             if (current != null) {
                 Image(
                     bitmap = current.asImageBitmap(),
@@ -835,7 +938,7 @@ private fun RemoteCanvas(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
                 )
-            } else {
+            } else if (webrtcSize == null) {
                 Text(
                     frameError ?: "等待对方第一帧画面…",
                     style = MaterialTheme.typography.bodySmall,
@@ -845,7 +948,8 @@ private fun RemoteCanvas(
             }
         }
         Text(
-            listOf(frameInfo, frameError ?: "", inputDeniedReason)
+            listOf(webrtcStatus, frameInfo, frameError ?: "",
+                inputDeniedReason)
                 .filter { it.isNotEmpty() }.joinToString(" · ")
                 .ifEmpty { "画面拉取中…" },
             style = MaterialTheme.typography.bodySmall,

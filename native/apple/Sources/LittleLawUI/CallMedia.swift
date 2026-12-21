@@ -21,6 +21,9 @@ final class CallMediaEngine: NSObject,
     var onAudioFrame: (@Sendable (Data) -> Void)?
     /// 上行视频帧（JPEG + 实际宽高）。
     var onVideoFrame: (@Sendable (Data, Int, Int) -> Void)?
+    /// 上行视频像素缓冲（WebRTC H264 硬编用，与 JPEG
+    /// 同源同节拍；本地预览仍走 JPEG 帧）。
+    var onVideoBuffer: (@Sendable (CVPixelBuffer) -> Void)?
     /// 本地预览帧（与上行同帧 JPEG，界面小窗显示）。
     var onLocalPreview: (@Sendable (Data) -> Void)?
     /// 采集/播放失败原因（如实提示，不假装有媒体）。
@@ -373,6 +376,7 @@ final class CallMediaEngine: NSObject,
                 sampleBuffer) else {
             return
         }
+        onVideoBuffer?(pixelBuffer)
         var cgImage: CGImage?
         VTCreateCGImageFromCVPixelBuffer(
             pixelBuffer, options: nil, imageOut: &cgImage)

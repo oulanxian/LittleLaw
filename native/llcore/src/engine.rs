@@ -148,6 +148,32 @@ impl EngineConfig {
     }
 }
 
+/// ICE 服务器集快照([`Engine::ice_servers`]):壳建
+/// PeerConnection 前同步取。`pending=true` 表示已触发/等待
+/// 刷新(重连后或服务端回帧后有更新,经
+/// `Event::IceServers` 事件上报),当前 servers 仍可先用
+/// (过期 TURN 条目已被剔除,只剩 STUN 或空)。
+/// `reason` 非空说明 TURN 为何不可用,不伪造可用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceServersStatus {
+    pub servers: Vec<rendezvous::IceServer>,
+    /// TURN 凭据剩余寿命秒数(无/已过期为 0)。
+    pub ttl_secs: i64,
+    pub expires_at_unix: i64,
+    pub reason: Option<String>,
+    pub pending: bool,
+    pub rendezvous_configured: bool,
+    pub rendezvous_connected: bool,
+}
+
+impl IceServersStatus {
+    pub fn has_turn(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|s| s.is_turn() && s.credential.is_some())
+    }
+}
+
 /// 汇聚事件:上层单 channel 消费全部子系统事件。
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
@@ -4035,6 +4061,111 @@ impl Engine {
             .as_ref()
             .map(|rv| rv.client.lock().unwrap().is_connected())
             .unwrap_or(false)
+    }
+
+    /// 同步取 ICE 服务器集(STUN + TURN 临时凭据)供壳建
+    /// PeerConnection:读 rendezvous 状态机缓存(hello_ok 后
+    /// 已预取、tick 自动刷新),缓存不新鲜且已连接时顺带发
+    /// 刷新请求帧(force_refresh 跳过请求最小间隔)。
+    /// 无中转配置回空 + reason;尚未收到下发时回由中转主机
+    /// 派生的 STUN-only + reason + pending=true;凭据已过期
+    /// 时剔除 TURN 条目只留 STUN,不下发死凭据。
+    pub fn ice_servers(&self, now_ms: i64, force_refresh: bool) -> IceServersStatus {
+        let Some(rv) = &self.inner.rendezvous else {
+            return IceServersStatus {
+                servers: Vec::new(),
+                ttl_secs: 0,
+                expires_at_unix: 0,
+                reason: Some(
+                    "rendezvous not configured (no STUN/TURN source)".to_string(),
+                ),
+                pending: false,
+                rendezvous_configured: false,
+                rendezvous_connected: false,
+            };
+        };
+        let (cache, connected, needs_refresh) = {
+            let client = rv.client.lock().unwrap();
+            (
+                client.ice_servers().cloned(),
+                client.is_connected(),
+                client.ice_servers_needs_refresh(now_ms),
+            )
+        };
+        if needs_refresh && connected {
+            let outcome = rv
+                .client
+                .lock()
+                .unwrap()
+                .request_ice_servers(now_ms, force_refresh);
+            if !outcome.frames.is_empty() {
+                self.inner.apply_rendezvous_outcome(outcome);
+            }
+        }
+        match cache {
+            Some(ice) => {
+                let remaining = ice.remaining_secs(now_ms);
+                if ice.has_turn() && remaining <= 0 {
+                    IceServersStatus {
+                        servers: ice
+                            .servers
+                            .into_iter()
+                            .filter(|s| !s.is_turn())
+                            .collect(),
+                        ttl_secs: 0,
+                        expires_at_unix: ice.expires_at_unix,
+                        reason: Some(
+                            "turn credential expired; refresh pending".to_string(),
+                        ),
+                        pending: true,
+                        rendezvous_configured: true,
+                        rendezvous_connected: connected,
+                    }
+                } else {
+                    IceServersStatus {
+                        servers: ice.servers,
+                        ttl_secs: remaining.max(0),
+                        expires_at_unix: ice.expires_at_unix,
+                        reason: ice.reason,
+                        pending: needs_refresh,
+                        rendezvous_configured: true,
+                        rendezvous_connected: connected,
+                    }
+                }
+            }
+            None => {
+                // 尚未收到下发:STUN 派生自中转主机(coturn 与
+                // rendezvous 同机部署时即真 STUN;不同机时该
+                // 条目 gathering 失败无害),reason 如实标注。
+                let stun = parse_ws_url(&rv.url).ok().map(|parsed| {
+                    let host = if parsed.host.contains(':') {
+                        format!("[{}]", parsed.host)
+                    } else {
+                        parsed.host
+                    };
+                    rendezvous::IceServer {
+                        urls: vec![format!("stun:{host}:3478")],
+                        username: None,
+                        credential: None,
+                    }
+                });
+                IceServersStatus {
+                    servers: stun.into_iter().collect(),
+                    ttl_secs: 0,
+                    expires_at_unix: 0,
+                    reason: Some(if connected {
+                        "turn credential not yet received from rendezvous (stun derived from rendezvous host)"
+                            .to_string()
+                    } else {
+                        "rendezvous not connected; turn credential unavailable (stun derived from rendezvous host)"
+                            .to_string()
+                    }),
+                    pending: true,
+                    rendezvous_configured: true,
+                    rendezvous_connected: connected,
+                }
+            }
+        }
     }
 
     /// 经中转加密信令通道向已配对对端发送信令(远控

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-# 正式版定版 3.0.1(四端统一;发版只改这一处,经 LL_APP_VERSION
+# 正式版定版 3.1.0(四端统一;发版只改这一处,经 LL_APP_VERSION
 # 注入 main/about 与 packaging 脚本读取)。
-project(littlelaw-qt VERSION 3.0.1 LANGUAGES CXX)
+project(littlelaw-qt VERSION 3.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,13 +55,78 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png"
     endif()
   endif()
 endif()
+# Rust WebRTC llwebrtc(C ABI,见 llwebrtc/include/llrtc.h)。
+# 默认与 llcore 同目录(target/debug|release);可用
+# -DLLWEBRTC_LIB=/path 覆盖。CI workflow 只构建 llcore,
+# 故此处缺失时在配置期 cargo build -p llwebrtc 兜底
+# (profile 与 LLCORE_LIB 路径一致);仍产不出则警告降级
+# 为不可用桩(远控/通话回退 JPEG),不挡整包构建。
+if(WIN32)
+  set(LLWEBRTC_LIB_DEFAULT "${LLCORE_LIB_DIR}/llwebrtc.dll.lib")
+  set(LLWEBRTC_RUNTIME_DEFAULT "${LLCORE_LIB_DIR}/llwebrtc.dll")
+else()
+  set(LLWEBRTC_LIB_DEFAULT "${LLCORE_LIB_DIR}/libllwebrtc.so")
+  set(LLWEBRTC_RUNTIME_DEFAULT "${LLCORE_LIB_DIR}/libllwebrtc.so")
+endif()
+set(LLWEBRTC_LIB "${LLWEBRTC_LIB_DEFAULT}"
+    CACHE FILEPATH "Path to llwebrtc link library (libllwebrtc.so / llwebrtc.dll.lib)")
+option(LLWEBRTC_BUILD "缺失时 cargo build -p llwebrtc 兜底" ON)
+if(NOT EXISTS "${LLWEBRTC_LIB}" AND LLWEBRTC_BUILD)
+  find_program(CARGO_EXECUTABLE cargo
+    HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin")
+  if(CARGO_EXECUTABLE)
+    if(LLCORE_LIB MATCHES "release")
+      set(LLWEBRTC_CARGO_PROFILE --release)
+    else()
+      set(LLWEBRTC_CARGO_PROFILE "")
+    endif()
+    message(STATUS
+      "llwebrtc 缺失,配置期 cargo build -p llwebrtc 兜底"
+      "(${LLWEBRTC_CARGO_PROFILE})…")
+    execute_process(
+      COMMAND "${CARGO_EXECUTABLE}" build -p llwebrtc
+              ${LLWEBRTC_CARGO_PROFILE}
+      WORKING_DIRECTORY "${LL_NATIVE_DIR}"
+      RESULT_VARIABLE LLWEBRTC_CARGO_RESULT)
+    if(NOT LLWEBRTC_CARGO_RESULT EQUAL 0)
+      message(WARNING
+        "cargo build -p llwebrtc 失败(${LLWEBRTC_CARGO_RESULT}),"
+        "WebRTC 降级为不可用桩,远控/通话回退 JPEG")
+    endif()
+  else()
+    message(WARNING
+      "找不到 cargo,无法兜底构建 llwebrtc,WebRTC 降级为不可用桩")
+  endif()
+endif()
+if(EXISTS "${LLWEBRTC_LIB}")
+  set(LL_HAVE_LLWEBRTC ON)
+  get_filename_component(LLWEBRTC_LIB_DIR "${LLWEBRTC_LIB}" DIRECTORY)
+  if(WIN32)
+    set(LLWEBRTC_RUNTIME_LIB "${LLWEBRTC_LIB_DIR}/llwebrtc.dll")
+  else()
+    set(LLWEBRTC_RUNTIME_LIB "${LLWEBRTC_LIB}")
+  endif()
+  message(STATUS "llwebrtc 已链接:${LLWEBRTC_LIB}")
+else()
+  set(LL_HAVE_LLWEBRTC OFF)
+  message(WARNING
+    "缺 ${LLWEBRTC_LIB}:WebRTC 编为不可用桩,远控/通话回退 "
+    "JPEG 帧通道。先 cd ${LL_NATIVE_DIR} && cargo build "
+    "-p llwebrtc,或 -DLLWEBRTC_LIB= 指定路径。")
+endif()
+
 set(LL_QT_SOURCES
   src/main.cpp
   src/engine.cpp
   src/mainwindow.cpp
   src/dialogs.cpp
   src/media.cpp
+  src/llrtc_peer.cpp
+  src/webrtc_sessions.cpp
+  src/input_inject.cpp
   src/media.h
+  src/llrtc_peer.h
+  src/webrtc_sessions.h
   src/qrcode.cpp
   src/backup.cpp
   src/engine.h
@@ -97,8 +162,21 @@ endif()
 target_include_directories(littlelaw-qt PRIVATE
   src
   "${LL_NATIVE_DIR}/llcore/include"
+  "${LL_NATIVE_DIR}/llwebrtc/include"
 )
 target_link_libraries(littlelaw-qt PRIVATE Qt6::Widgets Qt6::Network "${LLCORE_LIB}")
+if(LL_HAVE_LLWEBRTC)
+  target_compile_definitions(littlelaw-qt PRIVATE LL_HAVE_LLWEBRTC=1)
+  target_link_libraries(littlelaw-qt PRIVATE "${LLWEBRTC_LIB}")
+endif()
+if(WIN32)
+  # Media Foundation H264 硬解(mf_h264.cpp)。
+  target_sources(littlelaw-qt PRIVATE src/mf_h264.cpp src/mf_h264.h)
+  target_link_libraries(littlelaw-qt PRIVATE mfplat mf mfuuid)
+elseif(UNIX)
+  # 输入注入 dlopen libX11/libXtst。
+  target_link_libraries(littlelaw-qt PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_compile_definitions(littlelaw-qt PRIVATE
   LL_APP_VERSION="${PROJECT_VERSION}")
 if(Qt6Multimedia_FOUND)
@@ -117,8 +195,13 @@ if(MSVC)
 endif()
 # 运行时从构建产物旁定位内核库,免装系统路径。
 # 安装布局:bin/littlelaw-qt + lib/libllcore.so(INSTALL_RPATH 相对定位)。
+if(LL_HAVE_LLWEBRTC)
+  set(LL_BUILD_RPATH "${LLCORE_LIB_DIR};${LLWEBRTC_LIB_DIR}")
+else()
+  set(LL_BUILD_RPATH "${LLCORE_LIB_DIR}")
+endif()
 set_target_properties(littlelaw-qt PROPERTIES
-  BUILD_RPATH "${LLCORE_LIB_DIR}"
+  BUILD_RPATH "${LL_BUILD_RPATH}"
   INSTALL_RPATH "$ORIGIN/../lib"
 )
 
@@ -133,6 +216,9 @@ set_target_properties(littlelaw-qt PROPERTIES
 install(TARGETS littlelaw-qt RUNTIME DESTINATION bin)
 if(WIN32)
   install(FILES "${LLCORE_RUNTIME_LIB}" DESTINATION bin)
+  if(LL_HAVE_LLWEBRTC AND EXISTS "${LLWEBRTC_RUNTIME_LIB}")
+    install(FILES "${LLWEBRTC_RUNTIME_LIB}" DESTINATION bin)
+  endif()
   find_program(WINDEPLOYQT_EXECUTABLE windeployqt
     HINTS "${Qt6_DIR}/../../../bin")
   if(WINDEPLOYQT_EXECUTABLE)
@@ -152,4 +238,7 @@ if(WIN32)
   endif()
 else()
   install(FILES "${LLCORE_RUNTIME_LIB}" DESTINATION lib)
+  if(LL_HAVE_LLWEBRTC AND EXISTS "${LLWEBRTC_RUNTIME_LIB}")
+    install(FILES "${LLWEBRTC_RUNTIME_LIB}" DESTINATION lib)
+  endif()
 endif()

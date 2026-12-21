@@ -681,7 +681,22 @@ void llcore_engine_close(llcore_engine_t *handle);
  *       peerOnline{peer{id,endpoint}}/peerOffline{id}/
  *       signal{from,payload}/pairAnswer{from,blob}/
  *       mail{id,from,envelopeBase64}/serverError{message}/
- *       error{message}/frameDropped{reason}
+ *       error{message}/frameDropped{reason}/
+ *       iceServers{iceServers,ttl,expiresAt,hasTurn,reason}
+ *   webrtc:(ICE 服务器集,通话/远控建 PeerConnection 前取)
+ *     webrtc.iceServers{nowMs?,forceRefresh?}
+ *       ->{iceServers[{urls[],username?,credential?}],ttl,
+ *         expiresAt,hasTurn,reason,pending,
+ *         rendezvousConnected,frames[]}
+ *       iceServers 直接喂 RTCConfiguration(STUN + TURN
+ *       临时凭据,服务端经已认证中转连接签发并缓存,
+ *       hello_ok 后预取、临近过期自动刷新);hasTurn=false
+ *       时 reason 说明为何无 TURN(未配置中转/未连接/服务端
+ *       未配 TURN/凭据过期),此时 iceServers 为空或仅
+ *       STUN,不伪造;pending=true 表示刷新已触发,新集经
+ *       rendezvous iceServers 事件上报(sans-IO 模式须把
+ *       outcome.frames 写 WS;transport 模式 frames 恒空,
+ *       另带 rendezvousConfigured)。ttl 为凭据剩余寿命秒。
  *   remote:(远控信令/授权,remote.rs 双状态机;画面媒体帧
  *     经 remote.sendMediaFrame/receiveMediaFrame 等帧进出
  *     facade,见下。信令载荷

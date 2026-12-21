@@ -234,7 +234,9 @@ fn facade_transport_discovery_pair_message_and_queued_redelivery() {
 
     // 4b) 文件真传输:A 发 128KiB,B 自动拉取落盘(transfer tick
     // 在真节点维护线程推进,壳无需手动 tick)。
-    let payload: Vec<u8> = (0..128 * 1024).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let payload: Vec<u8> = (0..128 * 1024)
+        .map(|i| ((i * 17 + 3) % 251) as u8)
+        .collect();
     let src = dir_a.join("payload.bin");
     std::fs::write(&src, &payload).unwrap();
     let file_out = call(
@@ -254,9 +256,7 @@ fn facade_transport_discovery_pair_message_and_queued_redelivery() {
     wait_for("B 文件落盘", Duration::from_secs(20), || {
         let out = call(
             b,
-            &format!(
-                r#"{{"method":"store.listMessages","convId":"{conv_id}","limit":50}}"#
-            ),
+            &format!(r#"{{"method":"store.listMessages","convId":"{conv_id}","limit":50}}"#),
         );
         if let Value::Array(items) = &out {
             for m in items {
@@ -693,7 +693,11 @@ fn facade_transport_oob_scan_pair_via_direct_answer() {
     let info_a = call(a, r#"{"method":"engine.info"}"#);
     let id_a = s(&info_a, "deviceId").to_string();
     let grpc_a = info_a.get("grpcPort").and_then(|x| x.as_i64()).unwrap();
-    assert!(grpc_a > 0, "grpcPort 应为实际监听端口: {}", info_a.to_json());
+    assert!(
+        grpc_a > 0,
+        "grpcPort 应为实际监听端口: {}",
+        info_a.to_json()
+    );
     let info_b = call(b, r#"{"method":"engine.info"}"#);
     let id_b = s(&info_b, "deviceId").to_string();
 

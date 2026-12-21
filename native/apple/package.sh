@@ -9,8 +9,9 @@
 #   bash package.sh all   # ios + mac + dmg
 #
 # 前置:Mac + Xcode + XcodeGen(brew install xcodegen)+ Rust 工具链。
-# Libs/<triple>/libllcore.a 缺失时自动先跑 ./build.sh xcframework
-# (交叉编译 llcore 四个 Apple target + lipo universal + XCFramework)。
+# Libs/<triple>/libllcore.a 或 libllwebrtc.a 缺失时自动先跑
+# ./build.sh xcframework(交叉编译 llcore+llwebrtc 四个 Apple
+# target + lipo universal + 两个 XCFramework)。
 #
 # 签名边界(如实):
 #   - IPA 未签名,不能直接装真机/TestFlight/上架;需用 AltStore /
@@ -40,8 +41,10 @@ require() {
 
 ensure_core() {
   if [ ! -f "$APPLE_DIR/Libs/aarch64-apple-ios/libllcore.a" ] \
-     || [ ! -f "$APPLE_DIR/Libs/universal-apple-darwin/libllcore.a" ]; then
-    echo "==> Libs/ 缺 libllcore.a,先跑 build.sh xcframework"
+     || [ ! -f "$APPLE_DIR/Libs/universal-apple-darwin/libllcore.a" ] \
+     || [ ! -f "$APPLE_DIR/Libs/aarch64-apple-ios/libllwebrtc.a" ] \
+     || [ ! -f "$APPLE_DIR/Libs/universal-apple-darwin/libllwebrtc.a" ]; then
+    echo "==> Libs/ 缺 libllcore.a/libllwebrtc.a,先跑 build.sh xcframework"
     bash "$APPLE_DIR/build.sh" xcframework
   fi
 }

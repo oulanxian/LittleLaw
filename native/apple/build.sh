@@ -6,9 +6,11 @@
 # 首次在 Mac 上跑时逐段看报错修正，不要假设一次通过。
 #
 # 用法：
-#   ./build.sh core         # cargo 交叉编译 llcore 四个 Apple target，
-#                           # 产物拷到 Libs/<triple>/libllcore.a
-#   ./build.sh xcframework  # core + 打 Libs/llcore.xcframework（供 Xcode 嵌入）
+#   ./build.sh core         # cargo 交叉编译 llcore+llwebrtc 四个
+#                           # Apple target，产物拷到 Libs/<triple>/
+#                           # libllcore.a 与 libllwebrtc.a
+#   ./build.sh xcframework  # core + 打 Libs/llcore.xcframework 与
+#                           # Libs/llwebrtc.xcframework（供 Xcode 嵌入）
 #   ./build.sh mac          # core + swift build（macOS 骨架预览）
 #   ./build.sh test         # core + swift test
 #   ./build.sh ios          # 打印 Xcode 真机步骤（无 .xcodeproj，不能自动构建）
@@ -48,20 +50,34 @@ build_core() {
     echo "==> cargo build -p llcore --$PROFILE --target $target"
     # 在 native/ workspace 根构建，产物在 native/target/<triple>/<profile>/。
     (cd "$NATIVE_DIR" && cargo build -p llcore --"$PROFILE" --target "$target")
+    echo "==> cargo build -p llwebrtc --$PROFILE --target $target"
+    # llwebrtc 须产出 staticlib（crate-type 含 "staticlib"，
+    # 头文件 llwebrtc/include/llrtc.h）；若只有 .rlib，
+    # 说明 llwebrtc 的 C ABI 产物配置未就绪，下方 cp 会
+    # 如实失败，不要拿 .rlib 冒充 .a 给链接器。
+    (cd "$NATIVE_DIR" && cargo build -p llwebrtc --"$PROFILE" --target "$target")
     mkdir -p "$LIBS_DIR/$target"
     cp "$NATIVE_DIR/target/$target/$PROFILE/libllcore.a" \
        "$LIBS_DIR/$target/libllcore.a"
     echo "    -> Libs/$target/libllcore.a"
+    cp "$NATIVE_DIR/target/$target/$PROFILE/libllwebrtc.a" \
+       "$LIBS_DIR/$target/libllwebrtc.a"
+    echo "    -> Libs/$target/libllwebrtc.a"
   done
 }
 
 build_xcframework() {
   build_core
   require xcodebuild "打 XCFramework 需要 Xcode。"
-  # 头文件目录：只放 llcore.h 一份，与仓库内唯一契约头保持同步。
+  # 头文件目录：llcore.h / llrtc.h 各一份，与仓库内
+  # 唯一契约头保持同步（两个 XCFramework 分开打，
+  # 头文件目录也分开，避免模块名串扰）。
   local headers="$LIBS_DIR/headers"
   mkdir -p "$headers"
   cp "$NATIVE_DIR/llcore/include/llcore.h" "$headers/llcore.h"
+  local rtc_headers="$LIBS_DIR/headers-llwebrtc"
+  mkdir -p "$rtc_headers"
+  cp "$NATIVE_DIR/llwebrtc/include/llrtc.h" "$rtc_headers/llrtc.h"
   # macOS 双架构先 lipo 成 universal 再进 XCFramework；
   # iOS 真机与模拟器同为 arm64 不能 lipo，靠 XCFramework 分片区分。
   mkdir -p "$LIBS_DIR/universal-apple-darwin"
@@ -69,14 +85,26 @@ build_xcframework() {
     "$LIBS_DIR/aarch64-apple-darwin/libllcore.a" \
     "$LIBS_DIR/x86_64-apple-darwin/libllcore.a" \
     -output "$LIBS_DIR/universal-apple-darwin/libllcore.a"
+  lipo -create \
+    "$LIBS_DIR/aarch64-apple-darwin/libllwebrtc.a" \
+    "$LIBS_DIR/x86_64-apple-darwin/libllwebrtc.a" \
+    -output "$LIBS_DIR/universal-apple-darwin/libllwebrtc.a"
   rm -rf "$LIBS_DIR/llcore.xcframework"
   xcodebuild -create-xcframework \
     -library "$LIBS_DIR/aarch64-apple-ios/libllcore.a" -headers "$headers" \
     -library "$LIBS_DIR/aarch64-apple-ios-sim/libllcore.a" -headers "$headers" \
     -library "$LIBS_DIR/universal-apple-darwin/libllcore.a" -headers "$headers" \
     -output "$LIBS_DIR/llcore.xcframework"
-  echo "==> 已生成 Libs/llcore.xcframework，拖入 Xcode App target 的"
-  echo "    Frameworks, Libraries, and Embedded Content（Do Not Embed，静态库）。"
+  rm -rf "$LIBS_DIR/llwebrtc.xcframework"
+  xcodebuild -create-xcframework \
+    -library "$LIBS_DIR/aarch64-apple-ios/libllwebrtc.a" -headers "$rtc_headers" \
+    -library "$LIBS_DIR/aarch64-apple-ios-sim/libllwebrtc.a" -headers "$rtc_headers" \
+    -library "$LIBS_DIR/universal-apple-darwin/libllwebrtc.a" -headers "$rtc_headers" \
+    -output "$LIBS_DIR/llwebrtc.xcframework"
+  echo "==> 已生成 Libs/llcore.xcframework 与 Libs/llwebrtc.xcframework，"
+  echo "    拖入 Xcode App target 的 Frameworks, Libraries, and"
+  echo "    Embedded Content（Do Not Embed，静态库）。工程化构建"
+  echo "    （project.yml）走 LIBRARY_SEARCH_PATHS 直链 Libs/<triple>。"
 }
 
 host_triple() {

@@ -21,16 +21,33 @@ endif()
 # build.sh 另给 libllcore.so 本身打 SONAME,双保险。
 get_filename_component(LLCORE_SO_DIR "${LLCORE_SO}" DIRECTORY)
 
-add_library(llcore_jni SHARED llcore_jni.cpp)
+add_library(llcore_jni SHARED llcore_jni.cpp llrtc_jni.cpp)
 target_link_directories(llcore_jni PRIVATE "${LLCORE_SO_DIR}")
 
 # C ABI 头是四端共同契约:native/llcore/include/llcore.h
 # 本文件位于 native/android/app/src/main/cpp,向上五级到 native/。
 target_include_directories(llcore_jni PRIVATE
-    "${CMAKE_SOURCE_DIR}/../../../../../llcore/include")
+    "${CMAKE_SOURCE_DIR}/../../../../../llcore/include"
+    "${CMAKE_SOURCE_DIR}/../../../../../llwebrtc/include")
 
 target_compile_features(llcore_jni PRIVATE cxx_std_17)
 target_compile_options(llcore_jni PRIVATE -Wall -Wextra -Werror)
 
 find_library(log-lib log)
 target_link_libraries(llcore_jni PRIVATE "-l:libllcore.so" ${log-lib})
+
+# llwebrtc(WebRTC PeerConnection,3.1.0):build.sh 用
+# cargo-ndk 产出 libllwebrtc.so 到 jniLibs/<abi>/,SONAME
+# 已打,与 llcore 同法 -l: 记文件名。缺失时不挡构建:
+# llrtc_jni.cpp 编为不可用桩,运行时如实回退 JPEG
+# (先跑 ./build.sh --core-only 产出真库)。
+set(LLWEBRTC_SO "${CMAKE_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libllwebrtc.so")
+if(EXISTS "${LLWEBRTC_SO}")
+    target_compile_definitions(llcore_jni PRIVATE LL_HAVE_LLWEBRTC=1)
+    target_link_libraries(llcore_jni PRIVATE "-l:libllwebrtc.so")
+    message(STATUS "llwebrtc 已链接:${LLWEBRTC_SO}")
+else()
+    message(WARNING
+        "缺 ${LLWEBRTC_SO}:WebRTC 桥编为不可用桩,远控/通话"
+        "回退 JPEG 帧通道。先执行 ./build.sh --core-only。")
+endif()

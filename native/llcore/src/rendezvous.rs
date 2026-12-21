@@ -18,8 +18,13 @@
 //!   sig = hex(ECDSA-P256 对 auth_digest 的 r||s 64B),
 //!   auth_digest = SHA256("littlelaw-hello-v1|" + 长度前缀字段);
 //!   服务端验签 + 指纹绑定后回 `hello_ok{serverTime}`;
-//! - hello_ok 后客户端立即 `subscribe{ids}` + `mailbox_fetch`,
+//! - hello_ok 后客户端立即 `subscribe{ids}` + `mailbox_fetch`
+//!   (+ ICE 缓存不新鲜时 `ice_servers` 预取 TURN 临时凭据),
 //!   此后每 15s 轮询邮箱;45s 无任何服务端帧判半开连接已死;
+//! - `ice_servers` 请求(仅已认证连接)回同名帧:STUN + TURN
+//!   临时凭据(coturn use-auth-secret,username=`<exp>:<deviceId>`),
+//!   状态机缓存并在凭据进入最后 1/4 寿命时经 tick 刷新;
+//!   服务端未配置 TURN 时回空/仅 STUN + `reason`,如实上报;
 //! - `signal{to,data}` / `mailbox_push{to,data}` 的 data 为
 //!   base64(SecureCodec(token) 密文),AAD = "ll-rc-v1|from|to"
 //!   绑定方向与双方;服务端只见设备 ID 与密文;
@@ -143,6 +148,90 @@ impl IceCandidate {
     }
 }
 
+/// ICE 服务器条目(STUN/TURN),形状与 WebRTC `RTCIceServer`
+/// JSON 一致:`{urls:[...],username?,credential?}`。TURN 条目
+/// 带服务端签发的临时凭据(coturn use-auth-secret,见 Go
+/// server/turn.go),STUN 条目无凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
+impl IceServer {
+    pub fn is_turn(&self) -> bool {
+        self.urls
+            .iter()
+            .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut pairs = vec![(
+            "urls".into(),
+            Value::Array(self.urls.iter().map(|u| Value::str(u.clone())).collect()),
+        )];
+        if let Some(username) = &self.username {
+            pairs.push(("username".into(), Value::str(username.clone())));
+        }
+        if let Some(credential) = &self.credential {
+            pairs.push(("credential".into(), Value::str(credential.clone())));
+        }
+        Value::Object(pairs)
+    }
+}
+
+/// 服务端下发的 ICE 服务器集(`ice_servers` 帧)。`reason`
+/// 非空表示 TURN 不可用(未配置/无凭据),此时 servers 为空或
+/// 仅 STUN——如实上报,不伪造 TURN 条目。`ttl_secs` 为签发时
+/// 凭据剩余寿命,`expires_at_unix` 为过期时刻(unix 秒,0 =
+/// 无凭据);`received_at_ms` 由状态机收到帧时填(解码为 0)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceServers {
+    pub servers: Vec<IceServer>,
+    pub ttl_secs: i64,
+    pub expires_at_unix: i64,
+    pub reason: Option<String>,
+    pub received_at_ms: i64,
+}
+
+impl IceServers {
+    pub fn has_turn(&self) -> bool {
+        self.servers.iter().any(|s| s.is_turn() && s.credential.is_some())
+    }
+
+    /// 凭据剩余寿命秒数(无凭据/已过期为 ≤0)。
+    pub fn remaining_secs(&self, now_ms: i64) -> i64 {
+        if self.expires_at_unix <= 0 {
+            return 0;
+        }
+        self.expires_at_unix - now_ms.div_euclid(1000)
+    }
+
+    /// 是否需要刷新:无 TURN(未配置,低频重试防服务端后开)
+    /// 或剩余寿命进入最后 1/4(下限 30s)。壳在建
+    /// PeerConnection 前据此决定是否等新凭据。
+    pub fn needs_refresh(&self, now_ms: i64) -> bool {
+        if !self.has_turn() {
+            return now_ms.saturating_sub(self.received_at_ms) >= ICE_RETRY_NO_TURN_MS;
+        }
+        let threshold = (self.ttl_secs / 4).max(30);
+        self.remaining_secs(now_ms) <= threshold
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::Array(self.servers.iter().map(|s| s.to_value()).collect())
+    }
+}
+
+/// 无 TURN 下发时的重试间隔(服务端可能后配置,低频即可)。
+pub const ICE_RETRY_NO_TURN_MS: i64 = 600_000;
+/// ice_servers 请求最小间隔(旧服务端不回帧时防刷)。
+pub const ICE_REQUEST_MIN_INTERVAL_MS: i64 = 60_000;
+/// 单帧 ICE 条目/URL 上限(防畸形服务端塞爆)。
+pub const MAX_ICE_SERVERS: usize = 16;
+pub const MAX_ICE_URLS_PER_SERVER: usize = 8;
+
 /// 信令明文 kind(未知 kind 原样保留,上层自行忽略,与 Dart 一致)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalKind {
@@ -224,9 +313,7 @@ pub fn payload_candidates(payload: &Value) -> Vec<IceCandidate> {
 
 /// deviceId 格式(Go `deviceIDRe`):1..=64 位字母/数字/连字符。
 pub fn valid_device_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// fingerprint 格式(Go `fingerprintRe`):64 位小写 hex。
@@ -389,6 +476,13 @@ pub fn encode_mailbox_ack(ids: &[u64]) -> Vec<u8> {
     ])
 }
 
+/// ice_servers 请求帧:已认证后请求 TURN 临时凭据(服务端按
+/// 本连接 deviceId 签发,见 Go server/turn.go)。旧服务端
+/// 不认识此 type 时静默忽略,客户端按无 TURN 处理。
+pub fn encode_ice_servers_request() -> Vec<u8> {
+    frame_bytes(vec![("type".into(), Value::str("ice_servers"))])
+}
+
 /// push_register 帧(键序 type/token/platform)。
 pub fn encode_push_register(token: &str, platform: &str) -> Vec<u8> {
     frame_bytes(vec![
@@ -411,18 +505,32 @@ pub struct MailboxItemRaw {
 /// 静默忽略,与 Dart switch 无 default 分支一致。
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboundFrame {
-    Challenge { nonce: String },
-    HelloOk { server_time_ms: Option<i64> },
+    Challenge {
+        nonce: String,
+    },
+    HelloOk {
+        server_time_ms: Option<i64>,
+    },
     Presence {
         online: Vec<PeerOnline>,
         offline: Vec<String>,
     },
     PeerOnline(PeerOnline),
     PeerOffline(String),
-    Signal { from: String, data: String },
-    Mailbox { items: Vec<MailboxItemRaw> },
-    Error { message: String },
-    Unknown { kind: String },
+    Signal {
+        from: String,
+        data: String,
+    },
+    Mailbox {
+        items: Vec<MailboxItemRaw>,
+    },
+    IceServers(IceServers),
+    Error {
+        message: String,
+    },
+    Unknown {
+        kind: String,
+    },
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -551,6 +659,7 @@ pub fn decode_inbound_frame(bytes: &[u8]) -> Result<InboundFrame> {
                 .unwrap_or_default();
             InboundFrame::Mailbox { items }
         }
+        "ice_servers" => InboundFrame::IceServers(parse_ice_servers(&f)),
         "error" => InboundFrame::Error {
             message: truncate_str(str_field(&f, "message"), 4096),
         },
@@ -558,6 +667,64 @@ pub fn decode_inbound_frame(bytes: &[u8]) -> Result<InboundFrame> {
             kind: other.to_string(),
         },
     })
+}
+
+/// 解析 ice_servers 帧:条目/URL 数与字段长度封顶,类型不对
+/// 的条目丢弃;urls 只收 stun:/turn:/turns: 前缀(防服务端
+/// 下发任意 scheme 喂给 PeerConnection)。
+fn parse_ice_servers(f: &Value) -> IceServers {
+    let mut servers = Vec::new();
+    if let Some(items) = f.get("iceServers").and_then(|v| v.as_array()) {
+        for item in items.iter().take(MAX_ICE_SERVERS) {
+            let urls: Vec<String> = item
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|u| u.as_str())
+                        .filter(|u| {
+                            u.len() <= 512
+                                && (u.starts_with("stun:")
+                                    || u.starts_with("turn:")
+                                    || u.starts_with("turns:"))
+                        })
+                        .take(MAX_ICE_URLS_PER_SERVER)
+                        .map(|u| u.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if urls.is_empty() {
+                continue;
+            }
+            let field = |key: &str| {
+                item.get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && s.len() <= 512)
+                    .map(|s| s.to_string())
+            };
+            servers.push(IceServer {
+                urls,
+                username: field("username"),
+                credential: field("credential"),
+            });
+        }
+    }
+    let reason = f
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_str(s, 512));
+    IceServers {
+        servers,
+        ttl_secs: f.get("ttl").and_then(|v| v.as_i64()).unwrap_or(0).max(0),
+        expires_at_unix: f
+            .get("expiresAt")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0),
+        reason,
+        received_at_ms: 0,
+    }
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -628,15 +795,23 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// hello_ok:已认证上线(connectionState true)。
-    Connected { server_time_ms: Option<i64> },
+    Connected {
+        server_time_ms: Option<i64>,
+    },
     /// 连接断开/停止(connectionState false;仅曾 Up 时发出)。
     Disconnected,
     PeerOnline(PeerOnline),
     PeerOffline(String),
     /// 已解密信令(payload 为明文 JSON 对象)。
-    Signal { from: String, payload: Value },
+    Signal {
+        from: String,
+        payload: Value,
+    },
     /// 配对应答引导包(pairAnswers)。
-    PairAnswer { from: String, blob: String },
+    PairAnswer {
+        from: String,
+        blob: String,
+    },
     /// 已解密离线信封(mail;落库成功后调 ack_mail 确认,
     /// 未 ack 下次拉取重投,应用层须幂等去重)。
     Mail {
@@ -644,6 +819,9 @@ pub enum Event {
         from: String,
         envelope_bytes: Vec<u8>,
     },
+    /// 服务端下发的 ICE 服务器集(STUN/TURN 临时凭据);
+    /// 状态机已缓存,壳也可经 facade webrtc.iceServers 同步取。
+    IceServers(IceServers),
     /// 服务端 error 帧(认证失败/邮箱满/限频等,errors)。
     ServerError(String),
     /// 本地错误(邮箱毒丸解密失败等,errors)。
@@ -691,6 +869,11 @@ pub struct RendezvousClient {
     last_frame_at_ms: Option<i64>,
     reconnect_at_ms: Option<i64>,
     online: Vec<PeerOnline>,
+    /// 最近一次服务端下发的 ICE 服务器集(断线不清除:
+    /// TURN 凭据在过期前跨重连仍有效)。
+    ice_servers: Option<IceServers>,
+    /// 最近一次发出 ice_servers 请求的时刻(限频防刷)。
+    ice_requested_at_ms: Option<i64>,
 }
 
 impl RendezvousClient {
@@ -727,6 +910,8 @@ impl RendezvousClient {
             last_frame_at_ms: None,
             reconnect_at_ms: None,
             online: Vec::new(),
+            ice_servers: None,
+            ice_requested_at_ms: None,
         })
     }
 
@@ -751,6 +936,40 @@ impl RendezvousClient {
     /// 新监听者先读快照,再消费后续事件)。
     pub fn online_peers(&self) -> &[PeerOnline] {
         &self.online
+    }
+
+    /// 最近下发的 ICE 服务器集缓存(从未收到为 None)。
+    pub fn ice_servers(&self) -> Option<&IceServers> {
+        self.ice_servers.as_ref()
+    }
+
+    /// ICE 缓存是否需要刷新(无缓存/无 TURN 到重试期/
+    /// 凭据进入最后 1/4 寿命)。
+    pub fn ice_servers_needs_refresh(&self, now_ms: i64) -> bool {
+        match &self.ice_servers {
+            None => true,
+            Some(ice) => ice.needs_refresh(now_ms),
+        }
+    }
+
+    /// 请求刷新 ICE 服务器集:已上线且距上次请求 ≥ 最小间隔
+    /// 时发 ice_servers 帧,否则空产出(调用方读缓存即可)。
+    /// force=true 跳过最小间隔(壳明确要新凭据时),仍须上线。
+    pub fn request_ice_servers(&mut self, now_ms: i64, force: bool) -> Outcome {
+        let mut out = Outcome::default();
+        if !self.is_connected() {
+            return out;
+        }
+        if !force {
+            if let Some(last) = self.ice_requested_at_ms {
+                if now_ms.saturating_sub(last) < ICE_REQUEST_MIN_INTERVAL_MS {
+                    return out;
+                }
+            }
+        }
+        self.ice_requested_at_ms = Some(now_ms);
+        out.frames.push(encode_ice_servers_request());
+        out
     }
 
     /// 当前退避档位(ms,诊断/测试用)。
@@ -868,6 +1087,12 @@ impl RendezvousClient {
                 }
             }
             Phase::Up => {
+                // TURN 凭据临近过期/未下发到重试期:提前刷新,
+                // 不等建 PeerConnection 时才发现凭据已死。
+                if self.ice_servers_needs_refresh(now_ms) {
+                    let refresh = self.request_ice_servers(now_ms, false);
+                    out.frames.extend(refresh.frames);
+                }
                 if matches!(self.next_poll_ms, Some(poll) if now_ms >= poll) {
                     // 半开看门狗:TCP 已死但 FIN 到不了时发送仍"成功",
                     // 投递会静默蒸发;45s 无服务端帧主动判死重连。
@@ -881,9 +1106,7 @@ impl RendezvousClient {
                 }
             }
             Phase::Backoff => {
-                if matches!(self.reconnect_at_ms, Some(due) if now_ms >= due)
-                    && !self.stopping
-                {
+                if matches!(self.reconnect_at_ms, Some(due) if now_ms >= due) && !self.stopping {
                     // Dart 在定时器触发时推进退避档位再建连:
                     // 延迟序列 1s,2s,4s,…,30s,30s。
                     self.backoff_ms = next_backoff_ms(self.backoff_ms);
@@ -898,8 +1121,7 @@ impl RendezvousClient {
     fn begin_connect(&mut self, now_ms: i64, out: &mut Outcome) {
         self.generation = self.generation.wrapping_add(1);
         self.phase = Phase::AwaitingChallenge;
-        self.handshake_deadline_ms =
-            Some(now_ms.saturating_add(self.handshake_timeout_ms as i64));
+        self.handshake_deadline_ms = Some(now_ms.saturating_add(self.handshake_timeout_ms as i64));
         self.next_poll_ms = None;
         self.reconnect_at_ms = None;
         out.actions.push(Action::Connect {
@@ -983,6 +1205,13 @@ impl RendezvousClient {
                 out.events.push(Event::Connected { server_time_ms });
                 out.frames.push(self.subscribe_frame());
                 out.frames.push(encode_mailbox_fetch());
+                // 预取 TURN 临时凭据缓存:通话/远控建
+                // PeerConnection 时同步可取,不必等一轮往返。
+                // 缓存仍新鲜时不重复请求;旧服务端忽略此帧。
+                if self.ice_servers_needs_refresh(now_ms) {
+                    self.ice_requested_at_ms = Some(now_ms);
+                    out.frames.push(encode_ice_servers_request());
+                }
             }
             InboundFrame::Presence { online, offline } => {
                 for peer in online {
@@ -1008,6 +1237,11 @@ impl RendezvousClient {
             }
             InboundFrame::Signal { from, data } => self.handle_signal(&from, &data, &mut out),
             InboundFrame::Mailbox { items } => self.handle_mailbox(&items, &mut out),
+            InboundFrame::IceServers(mut ice) => {
+                ice.received_at_ms = now_ms;
+                self.ice_servers = Some(ice.clone());
+                out.events.push(Event::IceServers(ice));
+            }
             InboundFrame::Error { message } => {
                 if !message.is_empty() {
                     out.events.push(Event::ServerError(message));
@@ -1027,21 +1261,11 @@ impl RendezvousClient {
     }
 
     /// 用身份私钥对挑战摘要签名,回 hello 帧完成认证。
-    fn answer_challenge(
-        &mut self,
-        nonce: &str,
-        now_ms: i64,
-        rand_u32: u32,
-        out: &mut Outcome,
-    ) {
+    fn answer_challenge(&mut self, nonce: &str, now_ms: i64, rand_u32: u32, out: &mut Outcome) {
         if nonce.is_empty() || nonce.len() > MAX_NONCE_BYTES {
             return;
         }
-        let digest = auth_digest(
-            &self.identity.device_id,
-            &self.identity.fingerprint,
-            nonce,
-        );
+        let digest = auth_digest(&self.identity.device_id, &self.identity.fingerprint, nonce);
         match llcrypto::p256_sign_digest(&self.private_scalar, &digest) {
             Ok(sig) => {
                 if self.phase != Phase::Up {
@@ -1301,7 +1525,9 @@ impl RendezvousClient {
             || payload.get("kind").and_then(|k| k.as_str())
                 != Some(crate::remote_public::PUBLIC_SIGNAL_KIND)
         {
-            return Err(Error::Arg("public signal payload kind must be remote_public"));
+            return Err(Error::Arg(
+                "public signal payload kind must be remote_public",
+            ));
         }
         let data = base64_encode(payload.to_json().as_bytes());
         if data.len() > MAX_DATA_B64_BYTES {
@@ -1438,8 +1664,7 @@ mod tests {
             device_id: device_id.to_string(),
             device_name: "test".to_string(),
             device_model: String::new(),
-            cert_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
-                .to_string(),
+            cert_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_string(),
             key_pem: key_pem_encode(&scalar).unwrap(),
             fingerprint: "a".repeat(64),
         }
@@ -1473,8 +1698,13 @@ mod tests {
             0,
         );
         assert!(c.is_connected());
-        // hello_ok 后立即 subscribe + mailbox_fetch。
-        assert_eq!(out.frames.len(), 2);
+        // hello_ok 后立即 subscribe + mailbox_fetch +
+        // ice_servers 预取(无缓存时)。
+        assert_eq!(out.frames.len(), 3);
+        assert_eq!(
+            frame_json(&out.frames[2]).get("type").and_then(|v| v.as_str()),
+            Some("ice_servers")
+        );
         assert_eq!(
             out.events,
             vec![Event::Connected {
@@ -1497,8 +1727,7 @@ mod tests {
                 r#"{{"type":"mailbox","items":[{{"id":{id},"from":"{from}","data":"{data}"}}]}}"#
             )
             .into_bytes(),
-            None => format!(r#"{{"type":"signal","from":"{from}","data":"{data}"}}"#)
-                .into_bytes(),
+            None => format!(r#"{{"type":"signal","from":"{from}","data":"{data}"}}"#).into_bytes(),
         }
     }
 
@@ -1558,9 +1787,7 @@ mod tests {
         let fp = "a".repeat(64);
         assert_eq!(
             auth_material("dev-a", &fp, "0123456789abcdef0123456789abcdef"),
-            format!(
-                "littlelaw-hello-v1|5:dev-a64:{fp}32:0123456789abcdef0123456789abcdef"
-            )
+            format!("littlelaw-hello-v1|5:dev-a64:{fp}32:0123456789abcdef0123456789abcdef")
         );
         assert_eq!(
             hex_encode(&auth_digest(
@@ -1753,7 +1980,12 @@ mod tests {
             Ok(true)
         );
         // hello_ok 后 subscribe ids 为对端表顺序 + 立即拉邮箱。
-        let out = c.handle_frame(generation, br#"{"type":"hello_ok","serverTime":5}"#, 1_200, 0);
+        let out = c.handle_frame(
+            generation,
+            br#"{"type":"hello_ok","serverTime":5}"#,
+            1_200,
+            0,
+        );
         assert_eq!(
             String::from_utf8(out.frames[0].clone()).unwrap(),
             r#"{"type":"subscribe","ids":["dev-b"]}"#
@@ -1803,7 +2035,10 @@ mod tests {
         for _ in 0..7 {
             seq.push(next_backoff_ms(*seq.last().unwrap()));
         }
-        assert_eq!(seq, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+        assert_eq!(
+            seq,
+            vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
+        );
         // 抖动区间 [backoff/2, backoff+backoff/2]。
         assert_eq!(backoff_delay_ms(1_000, 0), 500);
         assert_eq!(backoff_delay_ms(1_000, 500), 1_000);
@@ -1849,7 +2084,10 @@ mod tests {
         let out = c.handle_closed(generation, now, 500);
         assert!(matches!(
             out.actions.as_slice(),
-            [Action::ScheduleReconnect { after_ms: 1_000, .. }]
+            [Action::ScheduleReconnect {
+                after_ms: 1_000,
+                ..
+            }]
         ));
         assert!(out.events.contains(&Event::Disconnected));
     }
@@ -1951,7 +2189,10 @@ mod tests {
             sdp_mline_index: 0,
         };
         for (frame, kind) in [
-            (a.send_offer("dev-b", "v=0 offer", &[]).unwrap(), SignalKind::Offer),
+            (
+                a.send_offer("dev-b", "v=0 offer", &[]).unwrap(),
+                SignalKind::Offer,
+            ),
             (
                 a.send_answer("dev-b", "v=0 answer", &[]).unwrap(),
                 SignalKind::Answer,
@@ -2008,7 +2249,9 @@ mod tests {
 
         let frame = a.push_mailbox("dev-b", b"sealed-envelope").unwrap();
         assert_eq!(
-            frame_json(&frame.frames[0]).get("type").and_then(|v| v.as_str()),
+            frame_json(&frame.frames[0])
+                .get("type")
+                .and_then(|v| v.as_str()),
             Some("mailbox_push")
         );
         let server_frame = as_server_frame(&frame.frames[0], "dev-a", Some(7));
@@ -2126,11 +2369,21 @@ mod tests {
         let out = c.tick(15_000, 0);
         assert_eq!(out.frames, vec![encode_mailbox_fetch()]);
         // 20s 收到帧刷新看门狗;30s/45s 轮询照常(距上帧 10s/25s)。
-        c.handle_frame(generation, br#"{"type":"presence","online":[],"offline":[]}"#, 20_000, 0);
+        c.handle_frame(
+            generation,
+            br#"{"type":"presence","online":[],"offline":[]}"#,
+            20_000,
+            0,
+        );
         assert_eq!(c.tick(30_000, 0).frames, vec![encode_mailbox_fetch()]);
         assert_eq!(c.tick(45_000, 0).frames, vec![encode_mailbox_fetch()]);
         // 60s 轮询时距上帧 40s,未超 45s;75s 时 55s > 45s 判死。
-        assert_eq!(c.tick(60_000, 0).frames, vec![encode_mailbox_fetch()]);
+        // 60s 另带 ice_servers 重试(hello 预取后无下发,
+        // 最小请求间隔 60s 到期)。
+        assert_eq!(
+            c.tick(60_000, 0).frames,
+            vec![encode_ice_servers_request(), encode_mailbox_fetch()]
+        );
         let out = c.tick(75_000, 500);
         assert_eq!(
             out.actions,
@@ -2225,5 +2478,86 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn ice_servers_frame_cached_and_refreshed() {
+        let mut c = client("dev-a", vec![]);
+        let now = 1_700_000_000_000i64;
+        let generation = connect_up(&mut c, now);
+        assert!(c.ice_servers().is_none());
+        assert!(c.ice_servers_needs_refresh(now));
+
+        // 服务端下发 STUN+TURN 临时凭据:缓存 + 事件。
+        let frame = format!(
+            r#"{{"type":"ice_servers","iceServers":[{{"urls":["stun:turn.example.com:3478"]}},{{"urls":["turn:turn.example.com:3478?transport=udp","turns:turn.example.com:5349?transport=tcp"],"username":"1700003600:dev-a","credential":"abc123="}}],"ttl":3600,"expiresAt":1700003600}}"#
+        );
+        let out = c.handle_frame(generation, frame.as_bytes(), now, 0);
+        let ice = c.ice_servers().expect("cached").clone();
+        assert!(ice.has_turn());
+        assert_eq!(ice.servers.len(), 2);
+        assert_eq!(ice.received_at_ms, now);
+        assert!(matches!(out.events.as_slice(), [Event::IceServers(_)]));
+        assert!(!c.ice_servers_needs_refresh(now));
+
+        // 剩余寿命进入最后 1/4(900s):需要刷新,tick 发请求帧
+        // 且最小间隔内不重复发。
+        let later = now + 2_800_000;
+        assert!(c.ice_servers_needs_refresh(later));
+        // 保活帧:避免 tick 半开看门狗(45s 无帧)判死连接。
+        c.handle_frame(
+            generation,
+            br#"{"type":"presence","online":[],"offline":[]}"#,
+            later,
+            0,
+        );
+        let out = c.tick(later, 0);
+        assert!(
+            out.frames
+                .iter()
+                .any(|f| frame_json(f).get("type").and_then(|v| v.as_str())
+                    == Some("ice_servers")),
+            "tick must refresh expiring TURN credential"
+        );
+        let out = c.request_ice_servers(later + 1_000, false);
+        assert!(out.frames.is_empty(), "min interval must throttle");
+        let out = c.request_ice_servers(later + 1_000, true);
+        assert_eq!(out.frames.len(), 1, "force bypasses throttle");
+
+        // 过期后 remaining ≤0。
+        assert!(ice.remaining_secs(now + 3_700_000) <= 0);
+    }
+
+    #[test]
+    fn ice_servers_unconfigured_reason_and_sanitizing() {
+        let mut c = client("dev-a", vec![]);
+        let now = 1_700_000_000_000i64;
+        let generation = connect_up(&mut c, now);
+        // 未配置:空 + reason;重试期(10min)内不判刷新。
+        let out = c.handle_frame(
+            generation,
+            br#"{"type":"ice_servers","iceServers":[],"ttl":0,"expiresAt":0,"reason":"turn not configured on server"}"#,
+            now,
+            0,
+        );
+        assert!(matches!(out.events.as_slice(), [Event::IceServers(_)]));
+        let ice = c.ice_servers().unwrap();
+        assert!(!ice.has_turn());
+        assert_eq!(ice.reason.as_deref(), Some("turn not configured on server"));
+        assert!(!c.ice_servers_needs_refresh(now + 60_000));
+        assert!(c.ice_servers_needs_refresh(now + ICE_RETRY_NO_TURN_MS));
+
+        // 畸形条目丢弃:非 stun/turn scheme、空 urls。
+        let frame = decode_inbound_frame(
+            br#"{"type":"ice_servers","iceServers":[{"urls":["https://evil.example"]},{"urls":[]},{"urls":["stun:ok.example:3478","javascript:alert(1)"]}],"ttl":60,"expiresAt":1700000060}"#,
+        )
+        .unwrap();
+        match frame {
+            InboundFrame::IceServers(ice) => {
+                assert_eq!(ice.servers.len(), 1);
+                assert_eq!(ice.servers[0].urls, vec!["stun:ok.example:3478"]);
+            }
+            other => panic!("expected IceServers, got {other:?}"),
+        }
     }
 }

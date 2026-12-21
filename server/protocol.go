@@ -59,6 +59,19 @@ type MailboxFrame struct {
 	Items []MailboxItem `json:"items"`
 }
 
+// IceServersFrame 是 {"type":"ice_servers"} 请求的回应(仅已认证
+// 连接可请求):STUN + TURN 临时凭据(coturn use-auth-secret)。
+// ttl 为凭据剩余寿命秒数,expiresAt 为过期 unix 秒;未配置
+// TURN 时 iceServers 为空(或仅 STUN)且 reason 说明原因,
+// 不下发假凭据。签发逻辑见 turn.go。
+type IceServersFrame struct {
+	Type       string      `json:"type"` // "ice_servers"
+	IceServers []IceServer `json:"iceServers"`
+	TTL        int64       `json:"ttl"`
+	ExpiresAt  int64       `json:"expiresAt"`
+	Reason     string      `json:"reason,omitempty"`
+}
+
 // ---- C→S ----
 
 type HelloFrame struct {
@@ -100,4 +113,9 @@ type PushRegisterFrame struct {
 	Type     string `json:"type"` // "push_register"
 	Token    string `json:"token"`
 	Platform string `json:"platform"` // android / ios
+}
+
+// TURN 临时凭据请求:无字段,凭据绑定本连接已认证的 deviceId。
+type IceServersRequestFrame struct {
+	Type string `json:"type"` // "ice_servers"
 }

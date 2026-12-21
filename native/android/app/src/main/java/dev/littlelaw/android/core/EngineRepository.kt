@@ -10,6 +10,7 @@ import dev.littlelaw.android.remote.RemoteGate
 import dev.littlelaw.android.remote.RemoteInvite
 import dev.littlelaw.android.media.CallMediaController
 import dev.littlelaw.android.remote.RemoteSessionController
+import dev.littlelaw.android.webrtc.WebRtcSessionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -365,6 +366,34 @@ class EngineRepository(context: Context) {
     /** 通话媒体采集/播放(AudioRecord/AudioTrack/Camera2)。 */
     val callMedia = CallMediaController(appContext, this)
 
+    /**
+     * WebRTC 会话总控(远控/通话 PeerConnection,3.1.0):
+     * 信令经 facade 搬运,媒体双发过渡、8 秒未连通回退
+     * JPEG/PCM 帧通道。状态文案供远控/通话页展示。
+     */
+    val webrtc = WebRtcSessionManager(object : WebRtcSessionManager.Host {
+        override fun facadeCall(
+            method: String, fields: JSONObject,
+        ): JSONObject {
+            val current = engine
+                ?: throw LlCoreException(-102, method, "引擎未启动")
+            return current.call(method, fields)
+        }
+
+        override fun log(text: String) = appendRemoteLog(text)
+
+        override fun notice(text: String) = showNotice(text)
+
+        override fun injectInput(event: JSONObject) =
+            injectRemoteInput(event)
+
+        override fun onCallRemoteAudio(pcm16Le: ByteArray) =
+            callMedia.playRemotePcm(pcm16Le)
+
+        override fun captureFps(): Int =
+            this@EngineRepository.captureFps
+    })
+
     /** 被控截屏编码参数(主控工具栏 mediaConfigure 同步更新)。 */
     @Volatile var captureMaxWidth: Int = 1280
     @Volatile var captureMaxHeight: Int = 720
@@ -375,6 +404,14 @@ class EngineRepository(context: Context) {
         // 内核自动投递给主控(frameLatest jpeg),壳不搬运分片。
         RemoteSessionController.frameSink = { jpeg, w, h, seq ->
             remoteSendMediaFrame(jpeg, w, h, seq)
+        }
+        // 截屏 Bitmap 先喂 WebRTC H264 硬编;JPEG 是否还需
+        // 编码由 WebRTC 连通状态决定(真连通后停 JPEG)。
+        RemoteSessionController.bitmapSink = { bitmap, w, h ->
+            webrtc.onCaptureBitmap(bitmap, w, h)
+        }
+        RemoteSessionController.jpegNeeded = {
+            webrtc.shouldSendRemoteJpeg()
         }
         RemoteSessionController.onDisconnectRequest = { remoteEnd() }
     }
@@ -391,6 +428,8 @@ class EngineRepository(context: Context) {
     private val transferProgress = mutableMapOf<String, List<Long>>()
     private val remoteLogLines = mutableListOf<String>()
     @Volatile private var remoteInputLogged = false
+    /** DataChannel 拖动起点(pointerDown 记,pointerUp 成 swipe)。 */
+    @Volatile private var dragStart: Pair<Float, Float>? = null
     @Volatile private var refreshing = false
     @Volatile private var refreshAgain = false
 
@@ -591,8 +630,23 @@ class EngineRepository(context: Context) {
                 }
                 "callMediaFrame" -> {
                     // 对端音/视频帧:直送播放器,不触发全量 refresh
-                    // (高频事件,refresh 会把界面刷卡)。
-                    callMedia.onRemoteFrame(event)
+                    // (高频事件,refresh 会把界面刷卡)。WebRTC
+                    // 已连通时帧走 PC,facade 帧忽略防双份播放。
+                    if (!webrtc.callWebRtcConnected()) {
+                        callMedia.onRemoteFrame(event)
+                    }
+                }
+                "callActions" -> {
+                    // 内核通话状态机驱动建 PC/SDP/ICE(见
+                    // WebRtcSessionManager.handleCallActions)。
+                    event.optJSONArray("actions")?.let {
+                        webrtc.handleCallActions(it)
+                    }
+                }
+                "remoteWebRtcOffer", "remoteWebRtcAnswer",
+                "remoteWebRtcIce", "remoteWebRtcIceComplete",
+                "remoteWebRtcBye", "remoteWebRtcDropped" -> {
+                    webrtc.handleRemoteSignal(event)
                 }
                 "remoteMediaFrame" -> {
                     // 主控画面走 frameLatest 拉取,事件帧不重复渲染。
@@ -974,6 +1028,10 @@ class EngineRepository(context: Context) {
             }.getOrDefault(_callState.value)
             _callState.value = call
             callMedia.sync(call)
+            webrtc.syncCall(call)
+            webrtc.syncRemote(
+                remote, publicRemote.hostState == "active",
+            )
             if (call.state == "incoming" && call.peerId.isNotEmpty()) {
                 if (_callAlert.value != call.peerId) {
                     _callAlert.value = call.peerId
@@ -1570,6 +1628,7 @@ class EngineRepository(context: Context) {
                 )
             }.fold(
                 onSuccess = { outcome ->
+                    webrtc.handleCallOutcome(outcome)
                     val routed = outcome.optBoolean("transportRouted", true)
                     val queued = outcome.optInt("queuedSignals")
                     appendRemoteLog(
@@ -1796,6 +1855,7 @@ class EngineRepository(context: Context) {
 
     /** 断开/取消协助(remote.end 幂等;本地状态以 remote.state 为准)。 */
     fun remoteEnd() {
+        webrtc.stopRemote("本机断开协助")
         _remoteInvite.value = null
         remoteInviteRespondingPeerId = null
         // 本机被控截屏一并停(通知/门控/服务全收尾)。
@@ -1825,6 +1885,9 @@ class EngineRepository(context: Context) {
      * (移动事件高频,避免 Snackbar 刷屏),日志留原因。
      */
     fun remoteSendInput(peerId: String, event: JSONObject) {
+        // 输入优先 DataChannel(低延迟),未连通/发送失败
+        // 回退 remote.sendInput 信令通道。
+        if (webrtc.sendRemoteInput(event)) return
         val current = engine ?: return
         scope.launch {
             runCatching {
@@ -2417,9 +2480,11 @@ class EngineRepository(context: Context) {
         scope.launch {
             runCatching { current.call("call.state") }.fold(
                 onSuccess = { outcome ->
+                    webrtc.handleCallOutcome(outcome)
                     val call = parseCallState(outcome)
                     _callState.value = call
                     callMedia.sync(call)
+                    webrtc.syncCall(call)
                     if (call.state == "incoming" &&
                         call.peerId.isNotEmpty()
                     ) {
@@ -2490,7 +2555,8 @@ class EngineRepository(context: Context) {
                     JSONObject().put("peerId", peerId).put("accept", accept),
                 )
             }.fold(
-                onSuccess = {
+                onSuccess = { outcome ->
+                    webrtc.handleCallOutcome(outcome)
                     _callAlert.value = null
                     if (!accept) showNotice("已拒绝通话")
                     refreshCallState()
@@ -2507,6 +2573,7 @@ class EngineRepository(context: Context) {
     }
 
     fun callEnd(peerId: String) {
+        webrtc.stopCall("本机挂断")
         val current = engine ?: return
         scope.launch {
             runCatching {
@@ -2885,22 +2952,73 @@ class EngineRepository(context: Context) {
             } else {
                 null
             }
+            // DataChannel 直达的 UI 形状(不过内核转换):
+            // 点按在 pointerDown 注入,拖动以 swipe 近似
+            // (无障碍手势无法做持续按住拖拽,如实近似)。
+            "pointerDown" -> {
+                dragStart = x to y
+                RemoteSessionController.injectTap(sessionId, x, y)
+            }
+            "pointerMove" -> null
+            "pointerUp" -> {
+                val start = dragStart
+                dragStart = null
+                if (start != null &&
+                    (kotlin.math.abs(start.first - x) > 0.02f ||
+                        kotlin.math.abs(start.second - y) > 0.02f)
+                ) {
+                    RemoteSessionController.injectSwipe(
+                        sessionId, start.first, start.second, x, y, 300,
+                    )
+                } else {
+                    null
+                }
+            }
             "wheel" -> {
-                val dy = event.optLong("deltaYMilli") / 1000f
+                // facade 形状 deltaYMilli;DC/UI 形状 deltaY(格)。
+                val dy = if (event.has("deltaYMilli")) {
+                    event.optLong("deltaYMilli") / 1000f
+                } else {
+                    event.optDouble("deltaY", 0.0).toFloat()
+                }
                 val toY = (y - dy * 0.1f).coerceIn(0f, 1f)
                 RemoteSessionController.injectSwipe(
                     sessionId, x, y, x, toY, 300,
                 )
             }
-            "text_input" -> RemoteSessionController.injectText(
+            "text_input", "textInput" -> RemoteSessionController.injectText(
                 sessionId, event.optString("text"),
             )
+            "keyDown" -> {
+                // Qt::Key 语义:Esc=返回,其余带 text 的按键
+                // 以文本注入近似(无障碍无物理键盘注入)。
+                val text = event.optString("text")
+                when {
+                    event.optInt("key") == 0x01000000 ->
+                        RemoteSessionController.injectGlobalAction(
+                            sessionId,
+                            dev.littlelaw.android.remote
+                                .RemoteAccessibilityService
+                                .GlobalAction.BACK,
+                        )
+                    text.isNotEmpty() && text.all { it >= ' ' } ->
+                        RemoteSessionController.injectText(sessionId, text)
+                    else -> null
+                }
+            }
+            "keyUp" -> null
             "clipboard" -> {
                 if (permClipboard) {
-                    val data = android.util.Base64.decode(
-                        event.optString("dataBase64"),
-                        android.util.Base64.DEFAULT,
-                    )
+                    val data = if (event.optString("dataBase64")
+                            .isNotEmpty()
+                    ) {
+                        android.util.Base64.decode(
+                            event.optString("dataBase64"),
+                            android.util.Base64.DEFAULT,
+                        )
+                    } else {
+                        event.optString("text").toByteArray(Charsets.UTF_8)
+                    }
                     val clipboard = appContext.getSystemService(
                         android.content.ClipboardManager::class.java,
                     )
@@ -2946,6 +3064,7 @@ class EngineRepository(context: Context) {
                 ?: throw LlCoreException(-102, method, "引擎未启动或启动失败,见工作台错误提示")
             val outcome = current.call(method, fields)
             handleEvents(outcome)
+            webrtc.handleCallOutcome(outcome)
             outcome
         }
 

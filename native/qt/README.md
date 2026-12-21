@@ -98,13 +98,17 @@ QT_QPA_PLATFORM=offscreen ./native/qt/build/littlelaw-qt \
   断开/键鼠按约定形状真调用 `remote.request/respond/end/sendInput`
   (权限开关随 payload 发出),授权弹窗与状态日志齐备;`remote.*`
   facade 已落地,信令经中转加密通道真路由。主控独立横屏
-  窗口 100ms 拉 `remote.frameLatest` 显示对方 jpeg 画面,
-  键鼠/滚轮事件真发出;被控独立状态窗,QScreen 截屏降采样
-  JPEG 经 `remote.sendMediaFrame` 上行(Wayland 拒绝截屏时
-  如实报错);通话媒体(Qt Multimedia 可用时)QAudioSource
-  PCM16 16k + 摄像头 JPEG 经 `call.sendMediaFrame`,对端
-  `callMediaFrame` 播放/显示,构建未带 Multimedia 时如实
-  标注不可用。公网临时
+  窗口显示对方画面(WebRTC 首帧后走 PC:VP8 软解 I420/
+  Windows MF H264 硬解;未连通 100ms 拉
+  `remote.frameLatest` jpeg),键鼠/滚轮优先 DataChannel
+  回退 `remote.sendInput`;被控独立状态窗,QScreen 截屏
+  I420/VP8 软编经 WebRTC 上行(libvpx 缺失如实回退
+  JPEG `remote.sendMediaFrame`;Wayland 拒绝截屏时
+  如实报错),输入注入 Windows SendInput/Linux XTest;
+  通话媒体(Qt Multimedia 可用时)PCM16 16k + 摄像头
+  VP8 经 WebRTC,8 秒未连通回退 `call.sendMediaFrame`
+  JPEG/PCM,构建未带 Multimedia 时如实标注不可用。
+  公网临时
   协助(`remote.public*`:开启发码/刷新验证码/接受拒绝/关闭 +
   ID+验证码申请)已接。
 - 设置:身份真数据(`engine.info`:设备名/型号/ID/指纹/数据目录/

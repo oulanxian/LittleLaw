@@ -22,16 +22,19 @@
 
 ```
 native/apple/
-├── Package.swift                 # SPM：CLlcore / LittleLawCore / LittleLawUI /
+├── Package.swift                 # SPM：CLlcore / CLlwebrtc / LittleLawCore / LittleLawUI /
 │                                 # LittleLawApp(macOS 可执行) / LittleLawBroadcast
 ├── build.sh                      # cargo 交叉编译 + XCFramework + swift build 入口
 ├── Sources/
 │   ├── CLlcore/module.modulemap  # 直指 ../../../llcore/include/llcore.h
+│   ├── CLlwebrtc/module.modulemap # 直指 ../../../llwebrtc/include/llrtc.h
 │   ├── LittleLawCore/            # Swift 包装层（不依赖 SwiftUI）
 │   │   ├── Engine.swift          # engine create/call/close async 桥、事件分发
 │   │   ├── LlcoreError.swift     # 错误码映射（LLCORE_* -> Swift enum）
 │   │   ├── JSONValue.swift       # JSON 透传值 + EngineEvent
 │   │   ├── Models.swift          # EngineInfo/Peer/会话摘要 + 强类型方法
+│   │   ├── LlRtcPeer.swift       # llwebrtc PeerConnection 封装（回调桥/线程安全）
+│   │   ├── WebRtcSignaling.swift # webrtc.iceServers + remote.webrtc*/call.local*
 │   │   ├── TransportSettings.swift # transport 配置/UserDefaults/状态
 │   │   └── ScreenShare.swift     # 协助能力上限 + 标注模型
 │   ├── LittleLawUI/              # SwiftUI 界面（双平台共用）
@@ -41,7 +44,9 @@ native/apple/
 │   │   ├── WorkbenchDevicesViews.swift   # 工作台 + 设备 + 设备详情
 │   │   ├── MessagesFilesViews.swift      # 消息 + 聊天（媒体/语音）+ 文件
 │   │   └── AssistSettingsViews.swift     # 协助（含公网远控）+ 设置（备份/恢复）
-│   │   └── CallViews.swift       # 通话界面 + 远控画面/输入区
+│   │   ├── CallViews.swift       # 通话界面 + 远控画面/输入区
+│   │   ├── H264Codec.swift       # VideoToolbox H264 硬编/硬解（Annex-B）
+│   │   └── WebRtcCoordinator.swift # 远控/通话 WebRTC 协调（8 秒回退 JPEG/PCM）
 │   ├── LittleLawApp/LittleLawApp.swift   # @main 入口（macOS 可 swift run）
 │   └── LittleLawBroadcast/SampleHandler.swift  # ReplayKit 扩展占位（仅 iOS 编译）
 ├── Support/
@@ -87,15 +92,16 @@ native/apple/
 
 ```sh
 cd native/apple
-./build.sh core          # cargo 交叉编译 llcore 四个 Apple target
+./build.sh core          # cargo 交叉编译 llcore+llwebrtc 四个 Apple target
 ./build.sh mac           # + swift build（macOS 骨架预览）
 ./build.sh test          # + swift test
-./build.sh xcframework   # 打 Libs/llcore.xcframework 供 Xcode 嵌入
+./build.sh xcframework   # 打 Libs/llcore.xcframework + llwebrtc.xcframework
 ./build.sh ios           # 打印 iOS 真机步骤（无 .xcodeproj）
 ```
 
-`swift build` 需让链接器找到 `libllcore.a`，build.sh 用
-`LIBRARY_PATH=Libs/<host-triple>` 传入；手动跑 swift 命令时别漏。
+`swift build` 需让链接器找到 `libllcore.a` 与 `libllwebrtc.a`，
+build.sh 用 `LIBRARY_PATH=Libs/<host-triple>` 传入；手动跑
+swift 命令时别漏。
 
 ## iOS 真机步骤
 
@@ -139,8 +145,10 @@ cd native/apple
 | 群聊建群/成员/改名/退群/解散 | 已接 engine.*Group。未编译验证 | 真机建群与现版互通 |
 | 发文件/接收/进度/打开分享 | 已接 transfer + ShareLink。未真机验证 | 真机互传大文件看进度 |
 | 剪贴板同步 | 已接发送+接收落本机剪贴板+本地历史。未真机验证 | 双机互同步 |
-| 语音/视频通话 | 信令 call.* + 真实媒体：麦克风 PCM16 16k 分片、 前摄 JPEG 帧经 call.sendMediaFrame 上行，callMediaFrame 事件播放/显示；阶段呼叫中/响铃/连接中/已接通计时 | 真机双机联调音质/延迟 |
-| 协助远控 | 信令/授权/输入/标注 + 公网远控全接；被控真实采集 JPEG 上行（remote.sendMediaFrame），主控 frameLatest 后台解码显示；主控/被控界面分离 | 真机联调帧率/权限 |
+| 语音/视频通话 | 信令 call.* + WebRTC 媒体轨（callActions 建 PC，H264 硬编/硬解 + PCM16，ICE 经 webrtc.iceServers）；接通前/8 秒无连接回退 call.sendMediaFrame JPEG/PCM 信令帧。未编译未真机验证 | 真机双机联调音质/延迟/回退 |
+| 协助远控 | 信令/授权/输入/标注 + 公网远控全接；已配对会话 WebRTC H264 媒体轨（被控 offer/主控 answer，输入优先 DataChannel ll-input/ll-pointer，本地复核权限门控），8 秒无连接/无帧回退 JPEG（remote.sendMediaFrame/frameLatest）；公网远控无 webrtc 信令、继续 JPEG。未编译未真机验证 | 真机联调帧率/权限/回退 |
+| llrtc.h 签名对照 | LlRtcPeer 按契约 + llwebrtc ffi.rs 实现推定类型（event_cb NUL JSON、media_cb 九参、duration/sampleRate uint32），llrtc.h 落地后须逐项对照 | 头文件落地后 diff 本文件 C 调用 |
+| libllwebrtc.a 链接 | build.sh 四 target 同编 llwebrtc 并打 XCFramework；系统框架 VideoToolbox/CoreMedia/CoreVideo/AVFoundation 已在 Package.swift 与 project.yml 声明 | `./build.sh xcframework` + ld 报错核对 |
 | App 图标 | 现版 base64 源解码生成 AppIcon/AppIconMac，package.sh 自动解码 | 打包后看主屏/Dock 图标 |
 | ReplayKit 扩展安装与推流 | 占位计数丢帧，未推流 | 真机建扩展 target 后实测内存与帧率 |
 | 备份/恢复 | 壳侧数据目录导出/导入（停引擎拷贝、恢复留底回滚）已接，未真机验证 | 真机导出后删数据再恢复核对身份 |

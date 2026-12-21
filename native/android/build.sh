@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # LittleLaw Android 原生壳构建:
-#   1) cargo-ndk 构建 Rust 内核 libllcore.so -> app/src/main/jniLibs/<abi>/
+#   1) cargo-ndk 构建 Rust 内核 libllcore.so 与 WebRTC
+#      libllwebrtc.so -> app/src/main/jniLibs/<abi>/
 #   2) gradlew assembleDebug(JNI 桥 llcore_jni 由 CMake 链接预编译 .so)
 #
 # 用法:
@@ -17,6 +18,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ANDROID_DIR="$(pwd)"
 LLCORE_DIR="$ANDROID_DIR/../llcore"
+LLWEBRTC_DIR="$ANDROID_DIR/../llwebrtc"
 JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
 
 MODE="all"
@@ -58,16 +60,23 @@ build_core() {
     rustup target list --installed 2>/dev/null | grep -qx "$target" \
       || fail "缺 Rust target $target。执行 rustup target add $target 后重跑。"
   done
-  echo "== cargo-ndk 构建 libllcore.so(arm64-v8a/armeabi-v7a/x86_64)=="
-  # 在 llcore crate 目录构建;产物落 jniLibs/<abi>/libllcore.so。
   # --platform 26 与 minSdk 对齐写死,不靠 cargo-ndk 默认值
   # (默认若高于真机 API,加载时报符号缺失而非缺库)。
   # RUSTFLAGS 给 cdylib 打 SONAME:Rust 产物默认无 SONAME,
   # 链接它的 llcore_jni 会把构建机绝对路径写进 DT_NEEDED,
   # APK 内有 .so 真机也 dlopen 失败(code=-100 实测根因);
-  # CMake 侧另用 -l:libllcore.so 双保险。
+  # CMake 侧另用 -l:libllcore.so 双保险。llwebrtc 同理。
+  echo "== cargo-ndk 构建 libllcore.so(arm64-v8a/armeabi-v7a/x86_64)=="
   (cd "$LLCORE_DIR" && \
     RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libllcore.so" \
+    cargo ndk \
+      --platform 26 \
+      -t arm64-v8a -t armeabi-v7a -t x86_64 \
+      -o "$JNILIBS_DIR" \
+      build --release)
+  echo "== cargo-ndk 构建 libllwebrtc.so(arm64-v8a/armeabi-v7a/x86_64)=="
+  (cd "$LLWEBRTC_DIR" && \
+    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libllwebrtc.so" \
     cargo ndk \
       --platform 26 \
       -t arm64-v8a -t armeabi-v7a -t x86_64 \
@@ -85,16 +94,18 @@ build_core() {
     readelf="readelf"
   fi
   for abi in arm64-v8a armeabi-v7a x86_64; do
-    [ -f "$JNILIBS_DIR/$abi/libllcore.so" ] \
-      || fail "cargo-ndk 未产出 $JNILIBS_DIR/$abi/libllcore.so,请看上方 cargo 输出。"
-    if [ -n "$readelf" ]; then
-      "$readelf" -d "$JNILIBS_DIR/$abi/libllcore.so" 2>/dev/null \
-        | grep -q "SONAME.*\[libllcore.so\]" \
-        || fail "$abi/libllcore.so 缺 SONAME=libllcore.so(RUSTFLAGS 未生效?),真机将 dlopen 失败,中止。"
-    else
-      echo "  警告:无 readelf,未校验 $abi/libllcore.so 的 SONAME" >&2
-    fi
-    echo "  $abi/libllcore.so ($(du -h "$JNILIBS_DIR/$abi/libllcore.so" | cut -f1))"
+    for lib in libllcore.so libllwebrtc.so; do
+      [ -f "$JNILIBS_DIR/$abi/$lib" ] \
+        || fail "cargo-ndk 未产出 $JNILIBS_DIR/$abi/$lib,请看上方 cargo 输出。(libllwebrtc.so 缺失多为 llwebrtc crate 尚无 cdylib crate-type)"
+      if [ -n "$readelf" ]; then
+        "$readelf" -d "$JNILIBS_DIR/$abi/$lib" 2>/dev/null \
+          | grep -q "SONAME.*\[$lib\]" \
+          || fail "$abi/$lib 缺 SONAME=$lib(RUSTFLAGS 未生效?),真机将 dlopen 失败,中止。"
+      else
+        echo "  警告:无 readelf,未校验 $abi/$lib 的 SONAME" >&2
+      fi
+      echo "  $abi/$lib ($(du -h "$JNILIBS_DIR/$abi/$lib" | cut -f1))"
+    done
   done
 }
 
@@ -107,6 +118,8 @@ build_apk() {
   for abi in arm64-v8a armeabi-v7a x86_64; do
     [ -f "$JNILIBS_DIR/$abi/libllcore.so" ] \
       || fail "缺 $JNILIBS_DIR/$abi/libllcore.so。先跑 ./build.sh --core-only。"
+    [ -f "$JNILIBS_DIR/$abi/libllwebrtc.so" ] \
+      || echo "  警告:缺 $abi/libllwebrtc.so,WebRTC 将回退 JPEG(先跑 ./build.sh --core-only 产出)" >&2
   done
   # 图标 PNG 是生成物(base64 源解码),打 APK 前先解码。
   bash "$ANDROID_DIR/decode_icons.sh"

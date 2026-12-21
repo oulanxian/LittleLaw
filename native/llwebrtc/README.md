@@ -32,6 +32,20 @@ webrtc/tokio 运行时。只有需要真 PeerConnection 的壳才引入。
   vpx_bench`;loopback 见 `tests/vpx_loopback.rs`
   (DataChannel 信封 + 真 WebRTC 视频轨两条路,解码
   尺寸/像素 MAD 校验)。
+- `ffi`(3.1.0):llrtc C ABI,头文件 `include/llrtc.h`,
+  本 crate 产出 cdylib/staticlib 供四端壳接入。config
+  JSON 建 peer(sendVideoCodec 排 SDP 第一、音频恒
+  PCMU PT0、DataChannel ll-input 可靠有序 +
+  ll-pointer 无序不重传,offerer 建、answerer 收);
+  SDP/ICE trickle 经返回值与事件 JSON 交壳搬运;
+  H264/VP8/VP9 编码样本收发(接收侧 depacketize:
+  H264 FU-A/STAP-A/单 NAL 重组 Annex-B、VP8/VP9 剥
+  描述符),I420 经 libvpx 软编 VP8/VP9 上轨,
+  decodeVp8 时软解出 I420;PCM16 音频内部重采样
+  8k mu-law 进 PCMU 轨、接收反向。回调在每 peer
+  专用线程串行派发,壳可在回调里调本 ABI(同 peer
+  close/free 除外)。loopback 见 `tests/ffi_loopback.rs`
+  (ICE-TCP trickle 全流程)。
 
 ## 依赖评估(2026-12-20 核查 crates.io + 源码包)
 
@@ -58,8 +72,9 @@ webrtc/tokio 运行时。只有需要真 PeerConnection 的壳才引入。
   `vpx` 模块的 libvpx 提供(Linux 本机 1.14.0 实测;
   macOS/Windows dlopen 路径未验证,移动端不用本模块)。
   硬编与 H264/AV1 软编仍是平台层的事,经 llcore
-  `FallbackEncoder` 链注入;H264 FU-A/AV1 OBU depayload
-  重组未做。选型理由(为何不用 vpx-encode/env-libvpx-sys
+  `FallbackEncoder` 链注入;H264 FU-A/STAP-A depayload
+  重组已做(`H264Depacketizer`),AV1 OBU 重组未做。
+  选型理由(为何不用 vpx-encode/env-libvpx-sys
   链接期绑定、openh264/rav1e 为何不作第一条链)见
   `src/vpx.rs` 模块头。
 - loopback 测试在本机沙箱走 **ICE-TCP**(沙箱防火墙拦 UDP
@@ -73,3 +88,6 @@ webrtc/tokio 运行时。只有需要真 PeerConnection 的壳才引入。
 - 未做:simulcast、Insertable Streams、GCC 参数调优、
   TURN 凭据轮换、ICE restart 门面、RTCP PLI → 强制关键帧
   的自动联动(调用方需把 PLI 接到编码器 force_keyframe)。
+  llrtc C ABI 同样无 PLI 事件(契约未定义),壳应周期发
+  关键帧或在 connected/track 事件时发;音频只协商 PCMU,
+  对端只 offer Opus 时音频 m-line 被拒绝。

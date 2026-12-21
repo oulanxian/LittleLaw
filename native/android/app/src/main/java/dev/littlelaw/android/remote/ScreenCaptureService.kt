@@ -24,9 +24,10 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * MediaProjection 截屏服务:真实采集 -> 降采样 -> JPEG ->
- * RemoteSessionController.frameSink(EngineRepository 注册,
- * remote.sendMediaFrame codec=jpeg,内核自动投递给主控)。
+ * MediaProjection 截屏服务:真实采集 -> 降采样 -> Bitmap
+ * 双路:WebRTC H264 硬编(bitmapSink)与 JPEG 帧通道
+ * (frameSink,remote.sendMediaFrame codec=jpeg)。WebRTC
+ * 真连通后停 JPEG 编码(jpegNeeded=false)。
  *
  * 合规顺序(Android 14+ 硬要求):
  * 1. 每次会话都经系统授权弹窗,授权结果只用一次不可缓存;
@@ -142,14 +143,35 @@ class ScreenCaptureService : Service() {
                 lastFrameAtMs = now
                 sending = true
                 try {
-                    val jpeg = imageToJpeg(image.planes[0].buffer, width, height,
-                        image.planes[0].rowStride, image.planes[0].pixelStride)
-                    if (jpeg != null) {
-                        RemoteSessionController.onFrame(
-                            jpeg, width, height, sequence.incrementAndGet(),
-                        )
-                        lastError = RemoteSessionController.lastFrameError
-                            ?.let { "画面帧未送达:$it" }
+                    val bitmap = imageToBitmap(
+                        image.planes[0].buffer, width, height,
+                        image.planes[0].rowStride,
+                        image.planes[0].pixelStride,
+                    )
+                    if (bitmap != null) {
+                        try {
+                            // WebRTC H264 硬编先吃 Bitmap;
+                            // JPEG 仅在未连通/回退时编码上行。
+                            RemoteSessionController.onBitmap(
+                                bitmap, width, height,
+                            )
+                            if (RemoteSessionController.isJpegNeeded()) {
+                                val jpeg = bitmapToJpeg(bitmap)
+                                if (jpeg != null) {
+                                    RemoteSessionController.onFrame(
+                                        jpeg, width, height,
+                                        sequence.incrementAndGet(),
+                                    )
+                                    lastError = RemoteSessionController
+                                        .lastFrameError
+                                        ?.let { "画面帧未送达:$it" }
+                                }
+                            } else {
+                                lastError = null
+                            }
+                        } finally {
+                            bitmap.recycle()
+                        }
                     }
                 } finally {
                     sending = false
@@ -170,11 +192,11 @@ class ScreenCaptureService : Service() {
         lastError = null
     }
 
-    /** RGBA 平面(带 rowStride 填充)-> Bitmap -> JPEG 70。 */
-    private fun imageToJpeg(
+    /** RGBA 平面(带 rowStride 填充)-> Bitmap。 */
+    private fun imageToBitmap(
         buffer: ByteBuffer, width: Int, height: Int,
         rowStride: Int, pixelStride: Int,
-    ): ByteArray? {
+    ): Bitmap? {
         val bitmap: Bitmap = if (pixelStride == 4 && rowStride == width * 4) {
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
                 copyPixelsFromBuffer(buffer)
@@ -188,9 +210,13 @@ class ScreenCaptureService : Service() {
             if (cropped !== padded) padded.recycle()
             cropped
         }
+        return bitmap
+    }
+
+    /** Bitmap -> JPEG 70(帧通道兜底)。 */
+    private fun bitmapToJpeg(bitmap: Bitmap): ByteArray? {
         val out = ByteArrayOutputStream()
         val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
-        bitmap.recycle()
         return if (ok) out.toByteArray() else null
     }
 

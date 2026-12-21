@@ -1,13 +1,14 @@
 #pragma once
 // 真实媒体采集(Qt 壳):
 // - ScreenCapture:QScreen::grabWindow 截屏 -> 降采样 ->
-//   JPEG -> Engine::remoteSendMediaFrame(codec=jpeg,内核
-//   自动投递,主控 frameLatest 取帧)。Wayland 下 grabWindow
-//   可能返回空图,如实报错进 status,不发假帧。
+//   双路:WebRTC I420/VP8(WebRtcSessions)与 JPEG
+//   (Engine::remoteSendMediaFrame,主控 frameLatest
+//   取帧);WebRTC 真连通后停 JPEG。Wayland 下
+//   grabWindow 可能返回空图,如实报错进 status。
 // - CallMedia:Qt Multimedia 可用时 QAudioSource 采 PCM16
-//   16k 单声道 -> call.sendMediaFrame{audio,pcm16},
-//   QAudioSink 播放对端 callMediaFrame 音频;摄像头
-//   QCamera+QVideoSink 取帧 -> JPEG 视频帧。构建未带
+//   16k 单声道、QCamera+QVideoSink 取帧;WebRTC 连通前
+//   走 call.sendMediaFrame(pcm16/jpeg),连通后走 PC
+//   (PCM/VP8)。QAudioSink 播放对端音频。构建未带
 //   Multimedia 时同 API 桩,status 如实标注不可用。
 #include <QImage>
 #include <QObject>
@@ -17,11 +18,14 @@
 #include <functional>
 
 class Engine;
+class WebRtcSessions;
 
 class ScreenCapture : public QObject {
   Q_OBJECT
 public:
   explicit ScreenCapture(Engine *engine, QObject *parent = nullptr);
+  // WebRTC 会话总控:截屏帧先喂 I420/VP8,真连通后停 JPEG。
+  void setWebRtc(WebRtcSessions *webrtc) { webrtc_ = webrtc; }
   void setConfig(int maxWidth, int maxHeight, int fps);
   void start();
   void stop();
@@ -38,6 +42,7 @@ private:
   void grabOnce();
   void noteFailure(const QString &reason);
   Engine *engine_;
+  WebRtcSessions *webrtc_ = nullptr;
   QTimer timer_;
   int maxWidth_ = 1280;
   int maxHeight_ = 720;
@@ -54,6 +59,8 @@ class CallMedia : public QObject {
   Q_OBJECT
 public:
   explicit CallMedia(Engine *engine, QObject *parent = nullptr);
+  // WebRTC 会话总控:麦/摄像头连通后走 PC,连通前帧通道。
+  void setWebRtc(WebRtcSessions *webrtc) { webrtc_ = webrtc; }
   ~CallMedia() override;
 
   // 随 call.state 同步:connecting/active 采集,idle 全停。
@@ -67,10 +74,13 @@ public:
   // callMediaFrame 事件分发(音频播放/视频解码)。
   void onRemoteFrame(const QString &kind, const QString &codec,
                      const QByteArray &payload);
+  // WebRTC 对端 PCM16 播放(与帧通道同播放器)。
+  void playRemotePcm(const QByteArray &pcm16Le);
 
 private:
   struct Impl;
   Engine *engine_;
+  WebRtcSessions *webrtc_ = nullptr;
   Impl *impl_;
   bool running_ = false;
   bool video_ = false;

@@ -30,6 +30,28 @@ object RemoteSessionController {
     var frameSink: ((jpeg: ByteArray, width: Int, height: Int,
         sequence: Long) -> String?)? = null
 
+    /**
+     * 截屏 Bitmap 出口(WebRTC H264 硬编,EngineRepository
+     * 注册):每帧 JPEG 编码前调用,Bitmap 所有权仍归截屏
+     * 服务(调用后即回收,实现方不得持有引用)。
+     */
+    @Volatile
+    var bitmapSink: ((bitmap: android.graphics.Bitmap,
+        width: Int, height: Int) -> Boolean)? = null
+
+    /**
+     * 是否还需 JPEG 帧(WebRTC 真连通后为 false,截屏服务
+     * 跳过 JPEG 编码省电)。未注册时恒 true。
+     */
+    @Volatile
+    var jpegNeeded: (() -> Boolean)? = null
+
+    fun onBitmap(
+        bitmap: android.graphics.Bitmap, width: Int, height: Int,
+    ): Boolean = bitmapSink?.invoke(bitmap, width, height) ?: false
+
+    fun isJpegNeeded(): Boolean = jpegNeeded?.invoke() ?: true
+
     /** 通知栏一键断开回调(EngineRepository 注册 -> remote.end)。 */
     @Volatile
     var onDisconnectRequest: (() -> Unit)? = null
