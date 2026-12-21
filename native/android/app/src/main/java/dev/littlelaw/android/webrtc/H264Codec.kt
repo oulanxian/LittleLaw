@@ -78,7 +78,7 @@ class H264Encoder(
                 setInteger(
                     MediaFormat.KEY_LEVEL,
                     if (width * height > 1280 * 720) {
-                        MediaCodecInfo.CodecProfileLevel.AVCLevel40
+                        MediaCodecInfo.CodecProfileLevel.AVCLevel4
                     } else {
                         MediaCodecInfo.CodecProfileLevel.AVCLevel31
                     },
@@ -297,8 +297,7 @@ class H264Decoder(
     fun start(): String? {
         if (running) return null
         return try {
-            fun makeFormat(withProfile: Boolean): MediaFormat =
-            MediaFormat.createVideoFormat(
+            val format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC, nominalWidth, nominalHeight,
             )
             if (Build.VERSION.SDK_INT >= 31) {

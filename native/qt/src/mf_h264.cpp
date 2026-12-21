@@ -2,6 +2,20 @@
 
 #ifdef _WIN32
 
+// windows.h 必须在 MF 头之前(HRESULT/DWORD/GUID/TRUE 等
+// 基础类型);NOMINMAX 防 min/max 宏污染 Qt/STL。
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+// CODECAPI_AVLowLatencyMode 只在 codecapi.h 声明
+// (GUID 在 strmiids.lib,CMake 已链);缺它 MSVC 直接
+// C2065 未声明标识符——3.1.0 Windows CI 首跑即栽于此。
+#include <codecapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
@@ -9,6 +23,7 @@
 #include <objbase.h>
 #include <wmcodecdsp.h>
 
+#include <cstdint>
 #include <cstring>
 
 namespace {

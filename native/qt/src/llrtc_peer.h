@@ -18,6 +18,9 @@
 #include <QObject>
 #include <QString>
 
+#include <cstddef>
+#include <cstdint>
+
 struct llrtc_peer;
 
 class LlRtcPeer : public QObject {

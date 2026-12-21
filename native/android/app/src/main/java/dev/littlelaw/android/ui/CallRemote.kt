@@ -103,13 +103,6 @@ internal fun callReasonText(reason: String): String = when (reason) {
     else -> reason
 }
 
-/**
- * 独立通话界面:拨打(语音/视频)、来电接听/拒绝、呼叫中/
- * 连接中/通话中状态与时长、静音/摄像头开关、挂断;失败原因
- * (unavailable/lastReason)原样展示,不假装已拨通。
- * [peer] 为拨打目标;来电/进行中由 callState.peerId 对应设备补名。
- */
-@Composable
 /** H264 硬解渲染面:Surface 交 WebRtcSessionManager 的
  *  解码器,销毁时摘下。buffer 尺寸随视频尺寸更新。 */
 @Composable
@@ -166,6 +159,13 @@ internal fun WebRtcSurface(
     )
 }
 
+/**
+ * 独立通话界面:拨打(语音/视频)、来电接听/拒绝、呼叫中/
+ * 连接中/通话中状态与时长、静音/摄像头开关、挂断;失败原因
+ * (unavailable/lastReason)原样展示,不假装已拨通。
+ * [peer] 为拨打目标;来电/进行中由 callState.peerId 对应设备补名。
+ */
+@Composable
 internal fun CallScreen(
     peer: PeerInfo?,
     ready: EngineState.Ready?,

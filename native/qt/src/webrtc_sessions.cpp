@@ -5,6 +5,8 @@
 #include <QDebug>
 #include <QTimer>
 
+#include <cstdint>
+
 #include "engine.h"
 #include "llrtc_peer.h"
 #ifdef _WIN32

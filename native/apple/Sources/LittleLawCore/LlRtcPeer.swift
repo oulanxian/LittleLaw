@@ -28,7 +28,7 @@ import Foundation
 /// 为 (userdata, const char* NUL 结尾 JSON)、media_cb 为
 /// (userdata, kind, codec, keyframe, width, height,
 /// timestamp_ms i64, data, len)、is_offer/keyframe/codec/
-/// kind 为 int、duration_ms/sample_rate 为 uint32、
+/// kind 为 int、duration_ms 为 uint32、sample_rate 为 int、
 /// llrtc_last_error 为线程局部 const char* 不释放）。
 /// llrtc.h 落地后须逐项对照本文件（所有 C 调用都收在
 /// 本文件内，改动面单点）；在此之前未经 swiftc 编译验证。
@@ -228,7 +228,7 @@ public final class LlRtcPeer: @unchecked Sendable {
     ) throws {
         lock.lock(); defer { lock.unlock() }
         guard let handle else { throw Self.closedError }
-        let mline = Int32(sdpMLineIndex ?? 0)
+        let mline = Int32(sdpMLineIndex ?? -1)
         let code: Int32 = candidate.withCString { candPtr in
             if let sdpMid, !sdpMid.isEmpty {
                 return sdpMid.withCString { midPtr in
@@ -266,7 +266,8 @@ public final class LlRtcPeer: @unchecked Sendable {
         guard let handle else { throw Self.closedError }
         let code: Int32 = samples.withUnsafeBufferPointer { buffer in
             llrtc_peer_send_audio_pcm16(
-                handle, buffer.baseAddress, samples.count, sampleRate)
+                handle, buffer.baseAddress, samples.count,
+                Int32(clamping: sampleRate))
         }
         guard code == 0 else { throw Self.lastError(code: code) }
     }

@@ -66,14 +66,19 @@ build_core() {
   # 链接它的 llcore_jni 会把构建机绝对路径写进 DT_NEEDED,
   # APK 内有 .so 真机也 dlopen 失败(code=-100 实测根因);
   # CMake 侧另用 -l:libllcore.so 双保险。llwebrtc 同理。
-  echo "== cargo-ndk 构建 libllcore.so(arm64-v8a/armeabi-v7a/x86_64)=="
-  (cd "$LLCORE_DIR" && \
-    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libllcore.so" \
-    cargo ndk \
-      --platform 26 \
-      -t arm64-v8a -t armeabi-v7a -t x86_64 \
-      -o "$JNILIBS_DIR" \
-      build --release)
+  # 顺序与 SONAME 污染(实测):llwebrtc 依赖 llcore/
+  # llcrypto 且三者 crate-type 都含 cdylib,cargo-ndk 把
+  # 依赖 cdylib 一并拷进 jniLibs;而 -C link-arg 的
+  # SONAME 不进 cargo 指纹,换 RUSTFLAGS 重跑时 cargo
+  # 判 fresh 不重链,cargo-ndk 拷出的是上次构建的变体
+  # ——libllcore.so 的 SONAME 会变成 libllwebrtc.so
+  # (三 ABI 全中,下方校验中止;带缓存的 CI 同样中招)。
+  # 对策:先建 llwebrtc,再删 llcore 的 cdylib 产物
+  # 强制重链后建 llcore,保证最后落盘的 libllcore.so
+  # SONAME 正确;libllwebrtc.so 只在第一步产出、不被
+  # 第二步触碰。libllcrypto.so 无人加载(llcore/
+  # llwebrtc 均静态链入其 rlib,DT_NEEDED 无它),删掉
+  # 防错 SONAME 的杂库进 APK。
   echo "== cargo-ndk 构建 libllwebrtc.so(arm64-v8a/armeabi-v7a/x86_64)=="
   (cd "$LLWEBRTC_DIR" && \
     RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libllwebrtc.so" \
@@ -82,6 +87,24 @@ build_core() {
       -t arm64-v8a -t armeabi-v7a -t x86_64 \
       -o "$JNILIBS_DIR" \
       build --release)
+  local target_dir="${CARGO_TARGET_DIR:-$ANDROID_DIR/../target}"
+  for triple in aarch64-linux-android armv7-linux-androideabi \
+      x86_64-linux-android; do
+    rm -f "$target_dir/$triple/release/libllcore.so" \
+      "$target_dir/$triple/release/deps/"libllcore-*.so \
+      "$target_dir/$triple/release/build/llcore/"*/out/libllcore.so
+  done
+  echo "== cargo-ndk 构建 libllcore.so(arm64-v8a/armeabi-v7a/x86_64)=="
+  (cd "$LLCORE_DIR" && \
+    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libllcore.so" \
+    cargo ndk \
+      --platform 26 \
+      -t arm64-v8a -t armeabi-v7a -t x86_64 \
+      -o "$JNILIBS_DIR" \
+      build --release)
+  for abi in arm64-v8a armeabi-v7a x86_64; do
+    rm -f "$JNILIBS_DIR/$abi/libllcrypto.so"
+  done
   # 校验每个 ABI 产物存在且 SONAME 正确;readelf 取 NDK 自带
   # llvm-readelf(或系统 readelf),都缺时只警告不假装验过。
   local readelf=""

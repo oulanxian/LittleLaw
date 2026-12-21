@@ -221,9 +221,7 @@ class LlRtcPeer private constructor(
                     "${android.os.Build.SUPPORTED_ABIS.joinToString()}," +
                     "API=${android.os.Build.VERSION.SDK_INT}):${e.message}"
             }
-            if (loadError != null) {
-                Log.w(TAG, loadError)
-            }
+            loadError?.let { Log.w(TAG, it) }
             return loadError == null
         }
 

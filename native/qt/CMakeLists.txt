@@ -99,20 +99,27 @@ if(NOT EXISTS "${LLWEBRTC_LIB}" AND LLWEBRTC_BUILD)
   endif()
 endif()
 if(EXISTS "${LLWEBRTC_LIB}")
-  set(LL_HAVE_LLWEBRTC ON)
   get_filename_component(LLWEBRTC_LIB_DIR "${LLWEBRTC_LIB}" DIRECTORY)
   if(WIN32)
     set(LLWEBRTC_RUNTIME_LIB "${LLWEBRTC_LIB_DIR}/llwebrtc.dll")
   else()
     set(LLWEBRTC_RUNTIME_LIB "${LLWEBRTC_LIB}")
   endif()
+endif()
+# 链接库与运行时库必须都在才算可用:Windows 若只有
+# llwebrtc.dll.lib 而 llwebrtc.dll 缺失,链上 exe 也随包
+# 带不走 DLL,冒烟/用户机直接 0xC0000135 起不来——
+# 宁可降级不可用桩回退 JPEG,不打包坏 exe。
+if(EXISTS "${LLWEBRTC_LIB}" AND EXISTS "${LLWEBRTC_RUNTIME_LIB}")
+  set(LL_HAVE_LLWEBRTC ON)
   message(STATUS "llwebrtc 已链接:${LLWEBRTC_LIB}")
 else()
   set(LL_HAVE_LLWEBRTC OFF)
   message(WARNING
-    "缺 ${LLWEBRTC_LIB}:WebRTC 编为不可用桩,远控/通话回退 "
-    "JPEG 帧通道。先 cd ${LL_NATIVE_DIR} && cargo build "
-    "-p llwebrtc,或 -DLLWEBRTC_LIB= 指定路径。")
+    "缺 llwebrtc(链接库 ${LLWEBRTC_LIB} / 运行时 "
+    "${LLWEBRTC_RUNTIME_LIB}):WebRTC 编为不可用桩,远控/"
+    "通话回退 JPEG 帧通道。先 cd ${LL_NATIVE_DIR} && "
+    "cargo build -p llwebrtc,或 -DLLWEBRTC_LIB= 指定路径。")
 endif()
 
 set(LL_QT_SOURCES
@@ -170,9 +177,16 @@ if(LL_HAVE_LLWEBRTC)
   target_link_libraries(littlelaw-qt PRIVATE "${LLWEBRTC_LIB}")
 endif()
 if(WIN32)
-  # Media Foundation H264 硬解(mf_h264.cpp)。
+  # Media Foundation H264 硬解(mf_h264.cpp)+ 输入注入
+  # (input_inject.cpp SendInput)。库对应关系:
+  # mfplat=MFStartup/MFCreate*,mf=MF 核心,mfuuid=MF_MT_*/
+  # MFVideoFormat_*/CLSID_CMSH264DecoderMFT/IID_IMFTransform,
+  # strmiids=CODECAPI_AVLowLatencyMode GUID(缺它 LNK2001),
+  # ole32=CoCreateInstance/CoInitializeEx,user32=SendInput/
+  # VkKeyScanW(后两者虽在 MSVC 默认库里,显式链防配置差异)。
   target_sources(littlelaw-qt PRIVATE src/mf_h264.cpp src/mf_h264.h)
-  target_link_libraries(littlelaw-qt PRIVATE mfplat mf mfuuid)
+  target_link_libraries(littlelaw-qt PRIVATE
+    mfplat mf mfuuid strmiids ole32 user32)
 elseif(UNIX)
   # 输入注入 dlopen libX11/libXtst。
   target_link_libraries(littlelaw-qt PRIVATE ${CMAKE_DL_LIBS})
