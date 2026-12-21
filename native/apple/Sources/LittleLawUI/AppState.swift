@@ -354,8 +354,13 @@ public final class AppState: ObservableObject {
     /// 入队顺序即发送顺序。此前每事件独立 Task，
     /// Down/Move/Up 与 keyDown/keyUp 可乱序到达，
     /// 对方收到无按下先行的抬起等于没操作。
-    private var remoteInputContinuation:
-        AsyncStream<RemoteInputWork>.Continuation?
+    private var inputGeneration: UInt64 = 0
+    private struct QueuedInput: Sendable {
+        let generation: UInt64
+        let route: RemoteInputRoute
+        let work: RemoteInputWork
+    }
+    private var remoteInputContinuation: AsyncStream<QueuedInput>.Continuation?
     private var remoteInputConsumer: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     /// 已处理过的 answerDelivered 引导包，防事件重放重复入账
@@ -663,6 +668,7 @@ public final class AppState: ObservableObject {
     }
 
     public func stop() {
+        inputGeneration &+= 1
         tickTask?.cancel()
         tickTask = nil
         eventTask?.cancel()
@@ -1016,6 +1022,9 @@ public final class AppState: ObservableObject {
 
     func applyRemoteState(_ new: RemoteStateInfo) {
         let prev = remoteState
+        if prev.state != new.state || prev.peerId != new.peerId || prev.role != new.role {
+            inputGeneration &+= 1
+        }
         #if os(macOS)
         if new.state != "active" || new.role != "host" || new.peerId != prev.peerId {
             releaseMacButton()
@@ -1071,6 +1080,10 @@ public final class AppState: ObservableObject {
 
     func applyPublicState(_ new: PublicRemoteState) {
         let prev = publicRemote
+        if remoteState.state == "idle" &&
+            (prev.controllerState != new.controllerState || prev.controllerTarget != new.controllerTarget) {
+            inputGeneration &+= 1
+        }
         if !new.codeIssued {
             publicCode = nil
         }
@@ -2642,8 +2655,15 @@ public final class AppState: ObservableObject {
     /// 发送完成后 resume（sendRemoteInput 的 await 语义）。
     private enum RemoteInputWork: Sendable {
         case event(
-            [String: JSONValue], CheckedContinuation<Void, Never>?)
+            [String: JSONValue], CheckedContinuation<RemoteInputResult, Never>?)
         case flush(CheckedContinuation<Void, Never>?)
+
+        func finish(_ result: RemoteInputResult) {
+            switch self {
+            case .event(_, let completion): completion?.resume(returning: result)
+            case .flush(let completion): completion?.resume()
+            }
+        }
     }
 
     /// 同步入队一个主控输入事件（手势/按钮回调直接调）：
@@ -2657,42 +2677,49 @@ public final class AppState: ObservableObject {
         enqueueRemoteInputWork(.flush(nil))
     }
 
+    private func inputRoute(for work: RemoteInputWork) -> RemoteInputRoute? {
+        let kind: String
+        switch work {
+        case .event(let event, _):
+            guard let name = event["kind"]?.stringValue, name != "flush" else { return nil }
+            kind = name
+        case .flush: kind = "flush"
+        }
+        guard let route = RemoteInputRoute(paired: remoteState, temporary: publicRemote, kind: kind) else { return nil }
+        switch route {
+        case .paired: return remoteLocalEnd ? nil : route
+        case .temporary: return publicLocalEnd ? nil : route
+        }
+    }
+
     private func enqueueRemoteInputWork(_ work: RemoteInputWork) {
+        guard let route = inputRoute(for: work) else { work.finish(.failed); return }
         if remoteInputContinuation == nil {
-            let (stream, continuation) =
-                AsyncStream<RemoteInputWork>.makeStream()
+            let (stream, continuation) = AsyncStream<QueuedInput>.makeStream()
             remoteInputContinuation = continuation
             remoteInputConsumer = Task { @MainActor [weak self] in
-                for await work in stream {
-                    guard let self else {
-                        // AppState 已释放：仍要 resume，
-                        // 否则 await 方永久挂起。
-                        switch work {
-                        case .event(_, let completion),
-                             .flush(let completion):
-                            completion?.resume()
-                        }
+                for await item in stream {
+                    guard let self, item.generation == self.inputGeneration,
+                          self.inputRoute(for: item.work) == item.route else {
+                        item.work.finish(.failed)
                         continue
                     }
-                    switch work {
-                    case .event(let event, let completion):
-                        await self.performSendRemoteInput(event: event)
-                        completion?.resume()
-                    case .flush(let completion):
-                        await self.performFlushRemoteInput()
-                        completion?.resume()
+                    switch item.work {
+                    case .event(let event, _):
+                        let result = await self.performSendRemoteInput(event: event, route: item.route)
+                        item.work.finish(result)
+                    case .flush:
+                        await self.performFlushRemoteInput(route: item.route)
+                        item.work.finish(.sent)
                     }
                 }
             }
         }
-        remoteInputContinuation?.yield(work)
+        remoteInputContinuation?.yield(QueuedInput(generation: inputGeneration, route: route, work: work))
     }
 
-    /// 主控输入（已配对走 remote.sendInput，公网走
-    /// remote.publicSendInput）。ViewOnly/未授权时内核报错，
-    /// 如实提示一次，不逐事件刷 toast。经串行链发送，
-    /// await 到本事件真正发出才返回。
-    public func sendRemoteInput(event: [String: JSONValue]) async {
+    @discardableResult
+    public func sendRemoteInput(event: [String: JSONValue]) async -> RemoteInputResult {
         await withCheckedContinuation { completion in
             enqueueRemoteInputWork(.event(event, completion))
         }
@@ -2705,47 +2732,35 @@ public final class AppState: ObservableObject {
     }
 
     private func performSendRemoteInput(
-        event: [String: JSONValue]
-    ) async {
-        // 输入优先 DataChannel（ll-input/ll-pointer，低延迟）；
-        // 通道未开/发送失败回退 remote.sendInput 信令。
-        // 对方只授查看权限时不走 DataChannel 绕门控，
-        // 交内核报错如实提示（与既有口径一致）。
-        // 注：pointerMove/wheel 按既有设计走无序
-        // ll-pointer（丢旧帧无妨），Down/Up/键盘走可靠
-        // 有序 ll-input；串行链保证本地发出顺序，
-        // 跨通道 Move 抢先到达只移光标、Down 自带坐标
-        // 补正，不影响点击成立。
-        let kind = event["kind"]?.stringValue
-        let allowed = kind == "clipboard" ? remoteState.grantedClipboard
-            : kind == "annotation" ? remoteState.grantedAnnotation : remoteState.grantedInput
-        if remoteState.state == "active" && (remoteState.role != "controller" || remoteLocalEnd || allowed != true) { return }
-        if allowed == true, webRtc.sendRemoteInput(event: event) {
-            return
-        }
-        guard let engine else { return }
+        event: [String: JSONValue], route: RemoteInputRoute
+    ) async -> RemoteInputResult {
+        guard let engine else { return .failed }
         do {
-            if publicRemote.controllerState == "active" {
-                _ = try await engine.remotePublicSendInput(event: event)
-            } else if let peerId = remoteState.peerId {
-                _ = try await engine.remoteSendInput(
-                    peerId: peerId, event: event)
+            let response: JSONValue
+            switch route {
+            case .paired(let peerId):
+                if webRtc.sendRemoteInput(event: event) { return .sent }
+                response = try await engine.remoteSendInput(peerId: peerId, event: event)
+            case .temporary:
+                response = try await engine.remotePublicSendInput(event: event)
             }
+            return RemoteInputResult(response: response)
         } catch {
             if !remoteInputLogged {
                 remoteInputLogged = true
-                appendRemoteLog(failureText("发送操作事件", error)
-                    + "；对方可能只授予了查看权限")
-                showNotice("操作未发出：对方可能只授予了查看权限")
+                appendRemoteLog(failureText("发送操作事件", error))
+                showNotice("操作未发出，请检查连接和授权")
             }
+            return .failed
         }
     }
 
-    private func performFlushRemoteInput() async {
-        // DataChannel 输入即时送达，无节流合并可冲刷。
-        if webRtc.isRemoteControllerLive { return }
+    private func performFlushRemoteInput(route: RemoteInputRoute) async {
         guard let engine else { return }
-        _ = try? await engine.remoteFlushInput()
+        switch route {
+        case .paired: try? await engine.remoteFlushInput()
+        case .temporary: _ = try? await engine.call(method: "remote.publicFlushInput")
+        }
     }
 
     // MARK: - 通话（约定 call.*；内核未上线如实失败）
@@ -2929,12 +2944,16 @@ public final class AppState: ObservableObject {
             showNotice("本机剪贴板没有文本，未同步", seconds: 6)
             return
         }
-        await sendRemoteInput(event: [
+        let result = await sendRemoteInput(event: [
             "kind": .string("clipboard"),
             "format": .string("text"),
             "text": .string(text),
         ])
-        showNotice("剪贴板已同步到对方")
+        switch result {
+        case .sent: showNotice("剪贴板文本已发出")
+        case .queued: showNotice("剪贴板文本已排队，等待连接")
+        case .failed: showNotice("剪贴板未发出，请检查连接和剪贴板授权")
+        }
     }
 
     // MARK: - 备份 / 恢复（壳侧数据目录，含身份私钥）
