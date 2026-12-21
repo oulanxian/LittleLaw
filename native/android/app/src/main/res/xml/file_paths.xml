@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 路径:只暴露 App 私有 files 目录(已收文件在
+     files/littlelaw 下),不暴露外部存储根。 -->
+<paths>
+    <files-path name="app_files" path="." />
+</paths>

@@ -1,0 +1,4 @@
+build/
+# 图标二进制由 decode_icons.sh 从 base64 源解码生成,不入库
+resources/icon.png
+resources/app_icon.ico

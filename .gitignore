@@ -60,4 +60,5 @@ shots/
 app/tool/goldens/
 
 # Rust 原生核心构建产物(hook 构建期生成,不入库)
+native/target/
 native/llcrypto/target/

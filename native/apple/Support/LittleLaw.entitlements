@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 主 App entitlements 模板（未验证，无 Xcode/真机跑过）。
+     - App Group：主 App 与 Broadcast Extension 共享容器传帧/会话状态，
+       group id 须在 Apple Developer 后台注册后改成真实值，
+       扩展 target 用同一 group。
+     - 组播：discovery 走 UDP 组播 239.255.42.99:47521，
+       iOS 上需要 com.apple.developer.networking.multicast，
+       该 entitlement 需向 Apple 申请批准后才能下发，
+       没批之前真机组播发现会失败（广播/单播探测可作降级，待联调）。
+       申请未批时先删掉这一项再签名，否则 provisioning 会报错。 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.cc.joywiki.littlelaw</string>
+	</array>
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,40 @@
+[package]
+name = "llcore"
+version = "3.1.1"
+edition = "2021"
+description = "LittleLaw Rust core kernel (identity/crypto/oob/store over llcrypto, C ABI)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# 复用 llcrypto 的 P-256/SHA-256 实现,不重复引入密码学依赖。
+llcrypto = { path = "../llcrypto" }
+# OOB:LLB3 LZMA-alone(纯 Rust)与 LLB2 gzip 兼容解(miniz 纯 Rust 后端)。
+lzma-rs = "0.3"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# store 层:与 Dart package:sqlite3 同为 SQLite 单连接;bundled 静态
+# 编入 amalgamation,各平台不依赖系统 libsqlite3。
+rusqlite = { version = "0.32", features = ["bundled"] }
+# transport 层:gRPC-over-TLS,与 Dart grpc 版互通。rustls 只用 ring
+# 后端(证书校验走自定义指纹 pinning verifier,不引 webpki 根);
+# h2/http 是 gRPC 的 HTTP/2 载体;futures 只用 channel/select 原语,
+# 驱动靠自研轮询 executor,不引入异步运行时。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+# wss 中转校验根兜底:Mozilla 根集内嵌。iOS/Android 无可读
+# CA 文件、壳注入也未必齐全,缺根时用它,不让中转连不上。
+webpki-roots = "0.26"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+# h2 的 IO trait 是 tokio::io::AsyncRead/AsyncWrite(h2 自身就依赖
+# tokio io-util),这里只借 trait 定义给 TLS 适配层用:不开 rt/net
+# 等任何运行时 feature,执行器是 transport.rs 里的自研轮询 drive()。
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+# 测试里手工建老 schema / 刷新样本时间戳用(与正式依赖同版本)。
+rusqlite = { version = "0.32", features = ["bundled"] }

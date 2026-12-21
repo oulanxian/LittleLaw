@@ -1,0 +1,10 @@
+# build.sh / package.sh 生成物,不入库(可重新生成)
+Libs/
+build/
+dist/
+# XcodeGen 由 App/project.yml 生成的工程与扩展 Info.plist
+App/*.xcodeproj/
+App/BroadcastExtension-Info.plist
+.build/
+# AppIcon PNG 由 decode_icons.sh 从 base64 源解码生成,不入库
+App/Assets.xcassets/**/*.png

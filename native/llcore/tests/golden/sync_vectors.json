@@ -1,0 +1,1517 @@
+{
+  "version": 1,
+  "_meta": {
+    "generated_by": "core/tool/gen_sync_golden.dart (Dart 现版实现)",
+    "note": "全部为固定测试种子,非真实用户材料。信封/op payload 已解码重编码逐字节自验;op payload 已经真实 Store 落库取回自验;场景期望由真实 Store/SyncEngine 跑出并与手工推导常量断言。随机信封 UUID/本机 epoch/消息 UUID 与创建时间不记录。",
+    "seeds": {
+      "me_id": "device-me",
+      "friend_id": "device-friend",
+      "self_id": "device-self",
+      "group_id": "group-1",
+      "timestamp_ms": 1735689600000
+    },
+    "known_quirks": [
+      "receipt/reaction 转发落库 payload 保留来源 op_seq,不归零",
+      "入向镜像转发 ChatMessage 只带子集字段,无 entities/expire/album/spoiler/edited/read",
+      "空 ProfileUpdate(名称与头像皆空)不推进游标,形成空洞",
+      "同 op_seq 换新 msg_id 重投业务仍落库,去重键是 msg_id",
+      "created_ms=0 的 delete op 永不过期,不变 noop"
+    ]
+  },
+  "envelopes": [
+    {
+      "name": "hello_cursor_epoch",
+      "hex": "0a16656e762d68656c6c6f2d637572736f722d65706f63681209082a10cb89ec8ff723",
+      "fields": {
+        "id": "env-hello-cursor-epoch",
+        "payload": "hello",
+        "applied_peer_seq": 42,
+        "epoch": 1234567890123
+      }
+    },
+    {
+      "name": "hello_default_empty",
+      "hex": "0a17656e762d68656c6c6f2d64656661756c742d656d7074791200",
+      "fields": {
+        "id": "env-hello-default-empty",
+        "payload": "hello",
+        "applied_peer_seq": 0,
+        "epoch": 0
+      }
+    },
+    {
+      "name": "envelope_empty",
+      "hex": "",
+      "fields": {
+        "id": "",
+        "payload": "not_set"
+      }
+    },
+    {
+      "name": "chat_full_fields",
+      "hex": "0a14656e762d636861742d66756c6c2d6669656c64731ae3010a0c6d73672d66756c6c2d303031100b18072080f8a5f9c1322802321163617074696f6e20e585a8e5ad97e6aeb53a0866696c652d303031420ae68aa5e5918a2e7064664887ad4b5240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465665a0d6465766963652d667269656e6462096465766963652d6d656a0767726f75702d3170e121780182011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5d8801901c920107616c62756d2d31980101a00101",
+      "fields": {
+        "id": "env-chat-full-fields",
+        "payload": "chat",
+        "msg_id": "msg-full-001",
+        "op_seq": 11,
+        "lamport": 7,
+        "created_at_ms": 1735689600000,
+        "kind": 2,
+        "text": "caption 全字段",
+        "file_id": "file-001",
+        "file_name": "报告.pdf",
+        "file_size": 1234567,
+        "file_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "conv_peer": "device-friend",
+        "sender": "device-me",
+        "group_id": "group-1",
+        "duration_ms": 4321,
+        "read": true,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 3600,
+        "album_id": "album-1",
+        "spoiler": true,
+        "edited": true
+      }
+    },
+    {
+      "name": "chat_text_plain",
+      "hex": "0a13656e762d636861742d746578742d706c61696e1a4f0a0c6d73672d746578742d303031100118012080f8a5f9c13228003215e4bda0e5a5bd204c6974746c654c617720f09f918b82011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5d",
+      "fields": {
+        "id": "env-chat-text-plain",
+        "payload": "chat",
+        "msg_id": "msg-text-001",
+        "op_seq": 1,
+        "lamport": 1,
+        "created_at_ms": 1735689600000,
+        "kind": 0,
+        "text": "你好 LittleLaw 👋",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "chat_file",
+      "hex": "0a0d656e762d636861742d66696c651a85010a0c6d73672d66696c652d3030311002180220e8ffa5f9c1322802320ce69687e4bbb6e8afb4e6988e3a0866696c652d3030324208646174612e62696e48b1d1f9d603524030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566",
+      "fields": {
+        "id": "env-chat-file",
+        "payload": "chat",
+        "msg_id": "msg-file-001",
+        "op_seq": 2,
+        "lamport": 2,
+        "created_at_ms": 1735689601000,
+        "kind": 2,
+        "text": "文件说明",
+        "file_id": "file-002",
+        "file_name": "data.bin",
+        "file_size": 987654321,
+        "file_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "chat_voice",
+      "hex": "0a0e656e762d636861742d766f6963651a7a0a0d6d73672d766f6963652d3030311003180320d087a6f9c13228043a0866696c652d3030334209766f6963652e6d346148b1a80352403031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656670e432",
+      "fields": {
+        "id": "env-chat-voice",
+        "payload": "chat",
+        "msg_id": "msg-voice-001",
+        "op_seq": 3,
+        "lamport": 3,
+        "created_at_ms": 1735689602000,
+        "kind": 4,
+        "text": "",
+        "file_id": "file-003",
+        "file_name": "voice.m4a",
+        "file_size": 54321,
+        "file_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 6500,
+        "read": false,
+        "entities": "",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "chat_edited",
+      "hex": "0a0f656e762d636861742d6564697465641a5c0a0c6d73672d746578742d303031100418012080f8a5f9c1322800321fe4bda0e5a5bd204c6974746c654c617728e5b7b2e7bc96e8be9129f09f918b82011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5da00101",
+      "fields": {
+        "id": "env-chat-edited",
+        "payload": "chat",
+        "msg_id": "msg-text-001",
+        "op_seq": 4,
+        "lamport": 1,
+        "created_at_ms": 1735689600000,
+        "kind": 0,
+        "text": "你好 LittleLaw(已编辑)👋",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": true
+      }
+    },
+    {
+      "name": "chat_mirror_conv_peer_sender",
+      "hex": "0a0f656e762d636861742d6d6972726f721a650a0e6d73672d6d6972726f722d3030311005180420b88fa6f9c1322800320ce9959ce5838fe6b688e681af5a0d6465766963652d667269656e6462096465766963652d6d6582011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5d88013c",
+      "fields": {
+        "id": "env-chat-mirror",
+        "payload": "chat",
+        "msg_id": "msg-mirror-001",
+        "op_seq": 5,
+        "lamport": 4,
+        "created_at_ms": 1735689603000,
+        "kind": 0,
+        "text": "镜像消息",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "device-friend",
+        "sender": "device-me",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 60,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "chat_group",
+      "hex": "0a0e656e762d636861742d67726f75701a3f0a0d6d73672d67726f75702d3030311006180520a097a6f9c13228003209e7bea4e6b688e681af620d6465766963652d667269656e646a0767726f75702d31",
+      "fields": {
+        "id": "env-chat-group",
+        "payload": "chat",
+        "msg_id": "msg-group-001",
+        "op_seq": 6,
+        "lamport": 5,
+        "created_at_ms": 1735689604000,
+        "kind": 0,
+        "text": "群消息",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "",
+        "sender": "device-friend",
+        "group_id": "group-1",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "chat_deleted_single",
+      "hex": "0a17656e762d636861742d64656c657465642d73696e676c6522100807120c6d73672d746578742d303031",
+      "fields": {
+        "id": "env-chat-deleted-single",
+        "payload": "chat_deleted",
+        "op_seq": 7,
+        "msg_ids": [
+          "msg-text-001"
+        ],
+        "clear_all": false,
+        "conv_peer": "",
+        "group_id": ""
+      }
+    },
+    {
+      "name": "chat_deleted_clear_all",
+      "hex": "0a1a656e762d636861742d64656c657465642d636c6561722d616c6c22200808120c6d73672d746578742d303031120c6d73672d66696c652d3030311801",
+      "fields": {
+        "id": "env-chat-deleted-clear-all",
+        "payload": "chat_deleted",
+        "op_seq": 8,
+        "msg_ids": [
+          "msg-text-001",
+          "msg-file-001"
+        ],
+        "clear_all": true,
+        "conv_peer": "",
+        "group_id": ""
+      }
+    },
+    {
+      "name": "chat_deleted_mirror",
+      "hex": "0a17656e762d636861742d64656c657465642d6d6972726f7222210809120e6d73672d6d6972726f722d303031220d6465766963652d667269656e64",
+      "fields": {
+        "id": "env-chat-deleted-mirror",
+        "payload": "chat_deleted",
+        "op_seq": 9,
+        "msg_ids": [
+          "msg-mirror-001"
+        ],
+        "clear_all": false,
+        "conv_peer": "device-friend",
+        "group_id": ""
+      }
+    },
+    {
+      "name": "chat_deleted_group",
+      "hex": "0a16656e762d636861742d64656c657465642d67726f7570221a080a120d6d73672d67726f75702d3030312a0767726f75702d31",
+      "fields": {
+        "id": "env-chat-deleted-group",
+        "payload": "chat_deleted",
+        "op_seq": 10,
+        "msg_ids": [
+          "msg-group-001"
+        ],
+        "clear_all": false,
+        "conv_peer": "",
+        "group_id": "group-1"
+      }
+    },
+    {
+      "name": "group_sync",
+      "hex": "0a0e656e762d67726f75702d73796e639a01610a0767726f75702d311209e98791e6a087e7bea41a096465766963652d6d651a0d6465766963652d667269656e641a0b6465766963652d73656c662080f8a5f9c132321b89504e470d0a1a0a676f6c64656e2d67726f75702d617661746172380b",
+      "fields": {
+        "id": "env-group-sync",
+        "payload": "group_sync",
+        "group_id": "group-1",
+        "name": "金标群",
+        "member_ids": [
+          "device-me",
+          "device-friend",
+          "device-self"
+        ],
+        "created_at_ms": 1735689600000,
+        "dissolved": false,
+        "avatar_png_hex": "89504e470d0a1a0a676f6c64656e2d67726f75702d617661746172",
+        "avatar_png_len": 27,
+        "op_seq": 11
+      }
+    },
+    {
+      "name": "group_sync_dissolved",
+      "hex": "0a18656e762d67726f75702d73796e632d646973736f6c7665649a01460a0767726f75702d311209e98791e6a087e7bea41a096465766963652d6d651a0d6465766963652d667269656e641a0b6465766963652d73656c662080f8a5f9c1322801380c",
+      "fields": {
+        "id": "env-group-sync-dissolved",
+        "payload": "group_sync",
+        "group_id": "group-1",
+        "name": "金标群",
+        "member_ids": [
+          "device-me",
+          "device-friend",
+          "device-self"
+        ],
+        "created_at_ms": 1735689600000,
+        "dissolved": true,
+        "avatar_png_hex": "",
+        "avatar_png_len": 0,
+        "op_seq": 12
+      }
+    },
+    {
+      "name": "read_receipt",
+      "hex": "0a10656e762d726561642d72656365697074a201380a0d6465766963652d667269656e6412096465766963652d6d65220c6d73672d746578742d303031220c6d73672d66696c652d303031280d",
+      "fields": {
+        "id": "env-read-receipt",
+        "payload": "read_receipt",
+        "reader": "device-friend",
+        "conv_peer": "device-me",
+        "group_id": "",
+        "msg_ids": [
+          "msg-text-001",
+          "msg-file-001"
+        ],
+        "op_seq": 13
+      }
+    },
+    {
+      "name": "read_receipt_group",
+      "hex": "0a16656e762d726561642d726563656970742d67726f7570a201290a0d6465766963652d667269656e641a0767726f75702d31220d6d73672d67726f75702d303031280e",
+      "fields": {
+        "id": "env-read-receipt-group",
+        "payload": "read_receipt",
+        "reader": "device-friend",
+        "conv_peer": "",
+        "group_id": "group-1",
+        "msg_ids": [
+          "msg-group-001"
+        ],
+        "op_seq": 14
+      }
+    },
+    {
+      "name": "reaction_set",
+      "hex": "0a10656e762d7265616374696f6e2d736574aa01340a0c6d73672d746578742d3030311a0d6465766963652d667269656e64220d6465766963652d667269656e642a04f09f918d300f",
+      "fields": {
+        "id": "env-reaction-set",
+        "payload": "reaction",
+        "msg_id": "msg-text-001",
+        "group_id": "",
+        "conv_peer": "device-friend",
+        "device_id": "device-friend",
+        "emoji": "👍",
+        "op_seq": 15
+      }
+    },
+    {
+      "name": "reaction_clear",
+      "hex": "0a12656e762d7265616374696f6e2d636c656172aa01300a0c6d73672d746578742d3030311a0d6465766963652d667269656e64220d6465766963652d667269656e642a003010",
+      "fields": {
+        "id": "env-reaction-clear",
+        "payload": "reaction",
+        "msg_id": "msg-text-001",
+        "group_id": "",
+        "conv_peer": "device-friend",
+        "device_id": "device-friend",
+        "emoji": "",
+        "op_seq": 16
+      }
+    },
+    {
+      "name": "reaction_group",
+      "hex": "0a12656e762d7265616374696f6e2d67726f7570aa01310a0d6d73672d67726f75702d303031120767726f75702d31220d6465766963652d667269656e642a06e29da4efb88f3011",
+      "fields": {
+        "id": "env-reaction-group",
+        "payload": "reaction",
+        "msg_id": "msg-group-001",
+        "group_id": "group-1",
+        "conv_peer": "",
+        "device_id": "device-friend",
+        "emoji": "❤️",
+        "op_seq": 17
+      }
+    },
+    {
+      "name": "profile_update_avatar",
+      "hex": "0a19656e762d70726f66696c652d7570646174652d617661746172b201270a0ce98791e6a087e8aebee5a487121589504e470d0a1a0a676f6c64656e2d6176617461721812",
+      "fields": {
+        "id": "env-profile-update-avatar",
+        "payload": "profile_update",
+        "device_name": "金标设备",
+        "avatar_png_hex": "89504e470d0a1a0a676f6c64656e2d617661746172",
+        "avatar_png_len": 21,
+        "op_seq": 18
+      }
+    },
+    {
+      "name": "profile_update_name_only",
+      "hex": "0a1c656e762d70726f66696c652d7570646174652d6e616d652d6f6e6c79b201100a0ce98791e6a087e8aebee5a4871813",
+      "fields": {
+        "id": "env-profile-update-name-only",
+        "payload": "profile_update",
+        "device_name": "金标设备",
+        "avatar_png_hex": "",
+        "avatar_png_len": 0,
+        "op_seq": 19
+      }
+    },
+    {
+      "name": "noop",
+      "hex": "0a08656e762d6e6f6f70ba01020814",
+      "fields": {
+        "id": "env-noop",
+        "payload": "noop",
+        "op_seq": 20
+      }
+    },
+    {
+      "name": "noop_default_empty",
+      "hex": "0a16656e762d6e6f6f702d64656661756c742d656d707479ba0100",
+      "fields": {
+        "id": "env-noop-default-empty",
+        "payload": "noop",
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "sync_ack_engine_form",
+      "hex": "0a18656e762d73796e632d61636b2d656e67696e652d666f726d4a021015",
+      "fields": {
+        "id": "env-sync-ack-engine-form",
+        "payload": "sync_ack",
+        "envelope_ids": [],
+        "applied_peer_seq": 21
+      }
+    },
+    {
+      "name": "sync_ack_with_envelope_ids",
+      "hex": "0a1e656e762d73796e632d61636b2d776974682d656e76656c6f70652d6964734a260a13656e762d636861742d746578742d706c61696e0a0d656e762d636861742d66696c651016",
+      "fields": {
+        "id": "env-sync-ack-with-envelope-ids",
+        "payload": "sync_ack",
+        "envelope_ids": [
+          "env-chat-text-plain",
+          "env-chat-file"
+        ],
+        "applied_peer_seq": 22
+      }
+    },
+    {
+      "name": "clipboard_sync",
+      "hex": "0a12656e762d636c6970626f6172642d73796e632a1d0a14e589aae8b4b4e69dbfe98791e6a08720f09f938b10889fa6f9c132",
+      "fields": {
+        "id": "env-clipboard-sync",
+        "payload": "clipboard",
+        "text": "剪贴板金标 📋",
+        "at_ms": 1735689605000
+      }
+    },
+    {
+      "name": "heartbeat",
+      "hex": "0a0d656e762d686561727462656174520708f0a6a6f9c132",
+      "fields": {
+        "id": "env-heartbeat",
+        "payload": "heartbeat",
+        "at_ms": 1735689606000,
+        "reply": false
+      }
+    },
+    {
+      "name": "heartbeat_reply",
+      "hex": "0a13656e762d6865617274626561742d7265706c79520908f0a6a6f9c1321001",
+      "fields": {
+        "id": "env-heartbeat-reply",
+        "payload": "heartbeat",
+        "at_ms": 1735689606000,
+        "reply": true
+      }
+    }
+  ],
+  "opPayloads": [
+    {
+      "name": "msg_text",
+      "type": "msg",
+      "hex": "0a0c6d73672d746578742d30303118012080f8a5f9c13228003215e4bda0e5a5bd204c6974746c654c617720f09f918b82011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5d",
+      "fields": {
+        "msg_id": "msg-text-001",
+        "op_seq": 0,
+        "lamport": 1,
+        "created_at_ms": 1735689600000,
+        "kind": 0,
+        "text": "你好 LittleLaw 👋",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "msg_file",
+      "type": "msg",
+      "hex": "0a0c6d73672d66696c652d303031180220e8ffa5f9c1322802320ce69687e4bbb6e8afb4e6988e3a0866696c652d3030324208646174612e62696e48b1d1f9d603524030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566",
+      "fields": {
+        "msg_id": "msg-file-001",
+        "op_seq": 0,
+        "lamport": 2,
+        "created_at_ms": 1735689601000,
+        "kind": 2,
+        "text": "文件说明",
+        "file_id": "file-002",
+        "file_name": "data.bin",
+        "file_size": 987654321,
+        "file_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "msg_edited",
+      "type": "msg",
+      "hex": "0a0c6d73672d746578742d30303118012080f8a5f9c1322800321fe4bda0e5a5bd204c6974746c654c617728e5b7b2e7bc96e8be9129f09f918b82011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5da00101",
+      "fields": {
+        "msg_id": "msg-text-001",
+        "op_seq": 0,
+        "lamport": 1,
+        "created_at_ms": 1735689600000,
+        "kind": 0,
+        "text": "你好 LittleLaw(已编辑)👋",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "",
+        "sender": "",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": true
+      }
+    },
+    {
+      "name": "msg_mirror_outbound",
+      "type": "msg",
+      "hex": "0a0e6d73672d6d6972726f722d303031180420b88fa6f9c1322800320ce9959ce5838fe6b688e681af5a0d6465766963652d667269656e6462096465766963652d6d6582011a5b7b2274223a22626f6c64222c226f223a302c226c223a327d5d88013c",
+      "fields": {
+        "msg_id": "msg-mirror-001",
+        "op_seq": 0,
+        "lamport": 4,
+        "created_at_ms": 1735689603000,
+        "kind": 0,
+        "text": "镜像消息",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "device-friend",
+        "sender": "device-me",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "[{\"t\":\"bold\",\"o\":0,\"l\":2}]",
+        "expire_after_sec": 60,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "msg_mirror_inbound_forward",
+      "type": "msg",
+      "hex": "0a0f6d73672d696e626f756e642d303031180620d8aea6f9c1322800320ce585a5e59091e9959ce5838f5a0d6465766963652d667269656e64620d6465766963652d667269656e64",
+      "fields": {
+        "msg_id": "msg-inbound-001",
+        "op_seq": 0,
+        "lamport": 6,
+        "created_at_ms": 1735689607000,
+        "kind": 0,
+        "text": "入向镜像",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "device-friend",
+        "sender": "device-friend",
+        "group_id": "",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "msg_group",
+      "type": "msg",
+      "hex": "0a0d6d73672d67726f75702d303031180520a097a6f9c13228003209e7bea4e6b688e681af62096465766963652d6d656a0767726f75702d31",
+      "fields": {
+        "msg_id": "msg-group-001",
+        "op_seq": 0,
+        "lamport": 5,
+        "created_at_ms": 1735689604000,
+        "kind": 0,
+        "text": "群消息",
+        "file_id": "",
+        "file_name": "",
+        "file_size": 0,
+        "file_sha256": "",
+        "conv_peer": "",
+        "sender": "device-me",
+        "group_id": "group-1",
+        "duration_ms": 0,
+        "read": false,
+        "entities": "",
+        "expire_after_sec": 0,
+        "album_id": "",
+        "spoiler": false,
+        "edited": false
+      }
+    },
+    {
+      "name": "delete_single",
+      "type": "delete",
+      "hex": "120c6d73672d746578742d303031",
+      "fields": {
+        "op_seq": 0,
+        "msg_ids": [
+          "msg-text-001"
+        ],
+        "clear_all": false,
+        "conv_peer": "",
+        "group_id": ""
+      }
+    },
+    {
+      "name": "delete_clear_all",
+      "type": "delete",
+      "hex": "120c6d73672d746578742d303031120c6d73672d66696c652d3030311801",
+      "fields": {
+        "op_seq": 0,
+        "msg_ids": [
+          "msg-text-001",
+          "msg-file-001"
+        ],
+        "clear_all": true,
+        "conv_peer": "",
+        "group_id": ""
+      }
+    },
+    {
+      "name": "delete_mirror",
+      "type": "delete",
+      "hex": "120e6d73672d6d6972726f722d303031220d6465766963652d667269656e64",
+      "fields": {
+        "op_seq": 0,
+        "msg_ids": [
+          "msg-mirror-001"
+        ],
+        "clear_all": false,
+        "conv_peer": "device-friend",
+        "group_id": ""
+      }
+    },
+    {
+      "name": "delete_group",
+      "type": "delete",
+      "hex": "120d6d73672d67726f75702d3030312a0767726f75702d31",
+      "fields": {
+        "op_seq": 0,
+        "msg_ids": [
+          "msg-group-001"
+        ],
+        "clear_all": false,
+        "conv_peer": "",
+        "group_id": "group-1"
+      }
+    },
+    {
+      "name": "group_sync",
+      "type": "group",
+      "hex": "0a0767726f75702d311209e98791e6a087e7bea41a096465766963652d6d651a0d6465766963652d667269656e641a0b6465766963652d73656c662080f8a5f9c132321b89504e470d0a1a0a676f6c64656e2d67726f75702d617661746172",
+      "fields": {
+        "group_id": "group-1",
+        "name": "金标群",
+        "member_ids": [
+          "device-me",
+          "device-friend",
+          "device-self"
+        ],
+        "created_at_ms": 1735689600000,
+        "dissolved": false,
+        "avatar_png_hex": "89504e470d0a1a0a676f6c64656e2d67726f75702d617661746172",
+        "avatar_png_len": 27,
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "group_sync_dissolved",
+      "type": "group",
+      "hex": "0a0767726f75702d311209e98791e6a087e7bea41a096465766963652d6d651a0d6465766963652d667269656e641a0b6465766963652d73656c662080f8a5f9c1322801",
+      "fields": {
+        "group_id": "group-1",
+        "name": "金标群",
+        "member_ids": [
+          "device-me",
+          "device-friend",
+          "device-self"
+        ],
+        "created_at_ms": 1735689600000,
+        "dissolved": true,
+        "avatar_png_hex": "",
+        "avatar_png_len": 0,
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "receipt_direct",
+      "type": "receipt",
+      "hex": "0a096465766963652d6d65120d6465766963652d667269656e64220f6d73672d696e626f756e642d303031",
+      "fields": {
+        "reader": "device-me",
+        "conv_peer": "device-friend",
+        "group_id": "",
+        "msg_ids": [
+          "msg-inbound-001"
+        ],
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "receipt_group",
+      "type": "receipt",
+      "hex": "0a096465766963652d6d651a0767726f75702d31220d6d73672d67726f75702d303031",
+      "fields": {
+        "reader": "device-me",
+        "conv_peer": "",
+        "group_id": "group-1",
+        "msg_ids": [
+          "msg-group-001"
+        ],
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "receipt_forwarded_keeps_source_op_seq",
+      "type": "receipt",
+      "hex": "0a0d6465766963652d667269656e6412096465766963652d6d65220c6d73672d746578742d3030312805",
+      "fields": {
+        "reader": "device-friend",
+        "conv_peer": "device-me",
+        "group_id": "",
+        "msg_ids": [
+          "msg-text-001"
+        ],
+        "op_seq": 5
+      }
+    },
+    {
+      "name": "reaction_set",
+      "type": "reaction",
+      "hex": "0a0f6d73672d696e626f756e642d3030311a0d6465766963652d667269656e6422096465766963652d6d652a04f09f918d",
+      "fields": {
+        "msg_id": "msg-inbound-001",
+        "group_id": "",
+        "conv_peer": "device-friend",
+        "device_id": "device-me",
+        "emoji": "👍",
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "reaction_clear",
+      "type": "reaction",
+      "hex": "0a0f6d73672d696e626f756e642d3030311a0d6465766963652d667269656e6422096465766963652d6d652a00",
+      "fields": {
+        "msg_id": "msg-inbound-001",
+        "group_id": "",
+        "conv_peer": "device-friend",
+        "device_id": "device-me",
+        "emoji": "",
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "reaction_forwarded_keeps_source_op_seq",
+      "type": "reaction",
+      "hex": "0a0c6d73672d746578742d3030311a0d6465766963652d667269656e64220d6465766963652d667269656e642a06e29da4efb88f3006",
+      "fields": {
+        "msg_id": "msg-text-001",
+        "group_id": "",
+        "conv_peer": "device-friend",
+        "device_id": "device-friend",
+        "emoji": "❤️",
+        "op_seq": 6
+      }
+    },
+    {
+      "name": "profile_avatar",
+      "type": "profile",
+      "hex": "0a0ce98791e6a087e8aebee5a487121589504e470d0a1a0a676f6c64656e2d617661746172",
+      "fields": {
+        "device_name": "金标设备",
+        "avatar_png_hex": "89504e470d0a1a0a676f6c64656e2d617661746172",
+        "avatar_png_len": 21,
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "profile_name_only",
+      "type": "profile",
+      "hex": "0a0ce98791e6a087e8aebee5a487",
+      "fields": {
+        "device_name": "金标设备",
+        "avatar_png_hex": "",
+        "avatar_png_len": 0,
+        "op_seq": 0
+      }
+    },
+    {
+      "name": "noop_empty",
+      "type": "noop",
+      "hex": "",
+      "fields": {
+        "payload_empty": true
+      }
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "cursor_contiguous_prefix_gap",
+      "steps": [
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 3,
+          "msg_id": "msg-gap-3",
+          "expected": {
+            "my_applied_seq": 0,
+            "msg_exists": true,
+            "outgoing": [
+              {
+                "payload": "hello",
+                "applied_peer_seq": 0,
+                "epoch_positive_lt_2_62": true
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-gap-1",
+          "expected": {
+            "my_applied_seq": 1,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 2,
+          "msg_id": "msg-gap-2",
+          "expected": {
+            "my_applied_seq": 3,
+            "all_msgs_exist": true,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 3
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "my_applied_seq": 3
+      }
+    },
+    {
+      "name": "duplicate_op_dedup",
+      "steps": [
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-dup-1",
+          "expected": {
+            "my_applied_seq": 1,
+            "conv_msg_count": 1,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat_redeliver_same_op",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-dup-1",
+          "expected": {
+            "my_applied_seq": 1,
+            "conv_msg_count": 1,
+            "outgoing": []
+          }
+        },
+        {
+          "action": "incoming_chat_same_op_seq_new_msg_id",
+          "peer": "device-friend",
+          "op_seq": 2,
+          "msg_id": "msg-dup-2-alt",
+          "expected": {
+            "my_applied_seq": 2,
+            "conv_msg_count": 3,
+            "alt_msg_exists": true,
+            "outgoing": []
+          }
+        }
+      ],
+      "expected": {
+        "my_applied_seq": 2,
+        "conv_msg_count": 3
+      }
+    },
+    {
+      "name": "epoch_first_record_no_reset",
+      "steps": [
+        {
+          "action": "incoming_hello",
+          "peer": "device-friend",
+          "applied_peer_seq": 0,
+          "epoch": 111,
+          "preset_my_applied_seq": 5,
+          "expected": {
+            "peer_epoch": 111,
+            "my_applied_seq": 5,
+            "peer_applied_seq": 0,
+            "outgoing": [
+              {
+                "payload": "chat",
+                "op_seq": 1
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "peer_epoch": 111,
+        "my_applied_seq": 5
+      }
+    },
+    {
+      "name": "epoch_change_resets_cursors",
+      "steps": [
+        {
+          "action": "incoming_hello",
+          "peer": "device-friend",
+          "applied_peer_seq": 99,
+          "epoch": 222,
+          "preset_peer_epoch": 111,
+          "preset_my_applied_seq": 5,
+          "preset_peer_applied_seq": 5,
+          "expected": {
+            "peer_epoch": 222,
+            "my_applied_seq": 0,
+            "peer_applied_seq": 0,
+            "outgoing": [
+              {
+                "payload": "hello",
+                "applied_peer_seq": 0,
+                "epoch_positive_lt_2_62": true
+              },
+              {
+                "payload": "chat",
+                "op_seq": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-new-era-1",
+          "expected": {
+            "my_applied_seq": 1,
+            "msg_exists": true,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 1
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "peer_epoch": 222,
+        "my_applied_seq": 1,
+        "peer_applied_seq": 0
+      }
+    },
+    {
+      "name": "epoch_zero_or_negative_legacy_ignored",
+      "steps": [
+        {
+          "action": "incoming_hello",
+          "peer": "device-friend",
+          "applied_peer_seq": 0,
+          "epoch": 0,
+          "preset_peer_epoch": 111,
+          "preset_my_applied_seq": 5,
+          "expected": {
+            "peer_epoch": 111,
+            "my_applied_seq": 5
+          }
+        },
+        {
+          "action": "incoming_hello",
+          "peer": "device-friend",
+          "applied_peer_seq": 0,
+          "epoch": -7,
+          "preset_peer_epoch": 111,
+          "preset_my_applied_seq": 5,
+          "expected": {
+            "peer_epoch": 111,
+            "my_applied_seq": 5
+          }
+        }
+      ],
+      "expected": {
+        "peer_epoch": 111,
+        "my_applied_seq": 5
+      }
+    },
+    {
+      "name": "epoch_change_clears_applied_set",
+      "steps": [
+        {
+          "action": "epoch_change_after_gap",
+          "peer": "device-friend",
+          "seen_op_seq_before_change": 2,
+          "epoch_from": 111,
+          "epoch_to": 222,
+          "expected": {
+            "peer_epoch": 222,
+            "my_applied_seq": 0,
+            "outgoing": [
+              {
+                "payload": "hello",
+                "applied_peer_seq": 0,
+                "epoch_positive_lt_2_62": true
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-era-new-1",
+          "expected": {
+            "my_applied_seq": 1,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 2,
+          "msg_id": "msg-era-new-2",
+          "expected": {
+            "my_applied_seq": 2,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 2
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "peer_epoch": 222,
+        "my_applied_seq": 2
+      }
+    },
+    {
+      "name": "oversized_and_negative_cursor_rejected",
+      "steps": [
+        {
+          "action": "clamp_peer_cursor",
+          "peer": "device-friend",
+          "max_issued_seq": 1,
+          "expected": {
+            "clamp_999999": 1,
+            "clamp_2": 1,
+            "clamp_1": 1,
+            "clamp_0": 0,
+            "clamp_-5": 0
+          }
+        },
+        {
+          "action": "incoming_hello_oversized_cursor",
+          "peer": "device-friend",
+          "applied_peer_seq": 999999,
+          "epoch": 0,
+          "expected": {
+            "peer_applied_seq": 0,
+            "ops_remaining": 1,
+            "send_state": 1,
+            "outgoing": []
+          }
+        },
+        {
+          "action": "incoming_sync_ack_negative_cursor",
+          "peer": "device-friend",
+          "applied_peer_seq": -5,
+          "expected": {
+            "peer_applied_seq": 0,
+            "ops_remaining": 1,
+            "send_state": 1,
+            "outgoing": []
+          }
+        },
+        {
+          "action": "incoming_sync_ack_oversized_cursor",
+          "peer": "device-friend",
+          "applied_peer_seq": 2,
+          "max_issued_seq": 1,
+          "expected": {
+            "peer_applied_seq": 0,
+            "ops_remaining": 1,
+            "send_state": 1
+          }
+        },
+        {
+          "action": "incoming_sync_ack_valid_cursor",
+          "peer": "device-friend",
+          "applied_peer_seq": 1,
+          "expected": {
+            "peer_applied_seq": 1,
+            "ops_remaining": 0,
+            "send_state": 0
+          }
+        }
+      ],
+      "expected": {
+        "peer_applied_seq": 1,
+        "ops_remaining": 0
+      }
+    },
+    {
+      "name": "lamport_observe_next",
+      "steps": [
+        {
+          "action": "store_next_observe_sequence",
+          "conv_id": "device-friend:device-me",
+          "observe_values": [
+            10,
+            5,
+            -3
+          ],
+          "expected": {
+            "next_lamport_returns": [
+              1,
+              2,
+              11,
+              12,
+              13
+            ]
+          }
+        },
+        {
+          "action": "incoming_chat_then_clear",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-lamport-20",
+          "lamport": 20,
+          "expected": {
+            "next_after_incoming": 21,
+            "msg_exists_after_clear": false,
+            "next_after_clear": 22
+          }
+        }
+      ],
+      "expected": {
+        "next_lamport_after_clear": 22
+      }
+    },
+    {
+      "name": "tombstone_no_resurrect",
+      "steps": [
+        {
+          "action": "incoming_chat_then_delete",
+          "peer": "device-friend",
+          "msg_id": "msg-tomb-1",
+          "chat_op_seq": 1,
+          "delete_op_seq": 2,
+          "expected": {
+            "my_applied_seq": 2,
+            "msg_exists": false
+          }
+        },
+        {
+          "action": "incoming_chat_redeliver_after_delete",
+          "peer": "device-friend",
+          "op_seq": 3,
+          "msg_id": "msg-tomb-1",
+          "expected": {
+            "my_applied_seq": 3,
+            "msg_exists": false,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 3
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_delete_before_chat",
+          "peer": "device-friend",
+          "msg_id": "msg-late-1",
+          "delete_op_seq": 4,
+          "chat_op_seq": 5,
+          "expected": {
+            "my_applied_seq": 5,
+            "msg_exists": false,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 5
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "my_applied_seq": 5,
+        "msg_tomb_1_exists": false,
+        "msg_late_1_exists": false
+      }
+    },
+    {
+      "name": "expired_delete_ops_since_noop",
+      "steps": [
+        {
+          "action": "store_ops_since",
+          "peer": "device-friend",
+          "since_seq": 0,
+          "delete_op_ttl_ms": 172800000,
+          "backdated_seqs": [
+            1,
+            2,
+            3
+          ],
+          "legacy_created_ms_zero_seq": 4,
+          "expected": {
+            "ops": [
+              {
+                "seq": 1,
+                "type": "msg",
+                "payload_empty": false,
+                "payload_len": 42
+              },
+              {
+                "seq": 2,
+                "type": "noop",
+                "payload_empty": true,
+                "payload_len": 0
+              },
+              {
+                "seq": 3,
+                "type": "noop",
+                "payload_empty": true,
+                "payload_len": 0
+              },
+              {
+                "seq": 4,
+                "type": "delete",
+                "payload_empty": false,
+                "payload_len": 14
+              },
+              {
+                "seq": 5,
+                "type": "delete",
+                "payload_empty": false,
+                "payload_len": 13
+              }
+            ]
+          }
+        },
+        {
+          "action": "store_ops_since",
+          "peer": "device-friend",
+          "since_seq": 2,
+          "expected": {
+            "ops": [
+              {
+                "seq": 3,
+                "type": "noop",
+                "payload_empty": true,
+                "payload_len": 0
+              },
+              {
+                "seq": 4,
+                "type": "delete",
+                "payload_empty": false,
+                "payload_len": 14
+              },
+              {
+                "seq": 5,
+                "type": "delete",
+                "payload_empty": false,
+                "payload_len": 13
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_hello_replay_expired_ops",
+          "peer": "device-friend",
+          "applied_peer_seq": 0,
+          "epoch": 0,
+          "expected": {
+            "outgoing": [
+              {
+                "payload": "chat",
+                "op_seq": 1
+              },
+              {
+                "payload": "noop",
+                "op_seq": 2
+              },
+              {
+                "payload": "noop",
+                "op_seq": 3
+              },
+              {
+                "payload": "chat_deleted",
+                "op_seq": 4
+              },
+              {
+                "payload": "chat_deleted",
+                "op_seq": 5
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "ops_since_0_types": [
+          "msg",
+          "noop",
+          "noop",
+          "delete",
+          "delete"
+        ]
+      }
+    },
+    {
+      "name": "op_seq_zero_no_cursor_advance",
+      "steps": [
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 0,
+          "msg_id": "msg-zero-seq",
+          "expected": {
+            "my_applied_seq": 0,
+            "msg_exists": true,
+            "outgoing": []
+          }
+        },
+        {
+          "action": "incoming_chat",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "msg_id": "msg-seq-1",
+          "expected": {
+            "my_applied_seq": 1,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 1
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "my_applied_seq": 1
+      }
+    },
+    {
+      "name": "empty_profile_no_cursor_advance",
+      "steps": [
+        {
+          "action": "incoming_profile_update_empty",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "device_name": "",
+          "avatar_empty": true,
+          "expected": {
+            "my_applied_seq": 0,
+            "outgoing": []
+          }
+        },
+        {
+          "action": "incoming_profile_update_named",
+          "peer": "device-friend",
+          "op_seq": 1,
+          "device_name": "Friend",
+          "expected": {
+            "my_applied_seq": 1,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "incoming_empty_profile_seq3_then_named_seq2",
+          "peer": "device-friend",
+          "empty_op_seq": 3,
+          "named_op_seq": 2,
+          "expected": {
+            "my_applied_seq": 2,
+            "outgoing": [
+              {
+                "payload": "sync_ack",
+                "applied_peer_seq": 2
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "my_applied_seq": 2
+      }
+    }
+  ]
+}

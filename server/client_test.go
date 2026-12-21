@@ -139,7 +139,7 @@ func TestUnauthedDeadlineFromConnect(t *testing.T) {
 		if err != nil {
 			return
 		}
-		client := newClient(hub, m, nil, nil, conn, limiter)
+		client := newClient(hub, m, nil, nil, conn, limiter, nil)
 		// 模拟连接已建立超过 authTimeout 仍未 hello。
 		client.connectedAt = time.Now().Add(-authTimeout - time.Second)
 		go client.writePump()

@@ -27,7 +27,8 @@ type Client struct {
 	authed      bool
 	connectedAt time.Time // 连接建立时刻(未认证 deadline 从此起算)
 	limiter     *Limiter
-	msgs        msgWindow // 每客户端消息窗口(防刷屏)
+	turn        *TurnIssuer // TURN 临时凭据签发(可 nil = 未配置)
+	msgs        msgWindow   // 每客户端消息窗口(防刷屏)
 
 	closeOnce sync.Once
 }
@@ -55,7 +56,7 @@ var fingerprintRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // FCM 令牌:可见 ASCII,排除控制字符。
 var tokenRe = regexp.MustCompile(`^[\x21-\x7e]+$`)
 
-func newClient(h *Hub, mb *Mailbox, push *PushService, reg *Registry, conn *websocket.Conn, limiter *Limiter) *Client {
+func newClient(h *Hub, mb *Mailbox, push *PushService, reg *Registry, conn *websocket.Conn, limiter *Limiter, turn *TurnIssuer) *Client {
 	return &Client{
 		hub:         h,
 		mailbox:     mb,
@@ -65,6 +66,7 @@ func newClient(h *Hub, mb *Mailbox, push *PushService, reg *Registry, conn *webs
 		send:        make(chan []byte, 64),
 		done:        make(chan struct{}),
 		limiter:     limiter,
+		turn:        turn,
 		connectedAt: time.Now(),
 	}
 }
@@ -320,6 +322,19 @@ func (c *Client) handleFrame(message []byte) {
 				log.Printf("mailbox ack: %v", err)
 			}
 		}
+	case "ice_servers":
+		// TURN 临时凭据:handleFrame 只在 hello 验签 + TOFU
+		// 绑定通过后分发,凭据绑定本连接 deviceId;请求频率
+		// 受上方双层消息窗口约束,重复请求回缓存凭据。
+		if c.turn == nil {
+			c.sendJSON(IceServersFrame{
+				Type:       "ice_servers",
+				IceServers: []IceServer{},
+				Reason:     "turn not configured on server",
+			})
+			return
+		}
+		c.sendJSON(c.turn.Issue(c.deviceID, time.Now()))
 	}
 }
 

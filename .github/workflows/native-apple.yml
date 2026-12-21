@@ -1,0 +1,173 @@
+# LittleLaw Apple 原生壳 CI(macOS runner 编 Swift 壳 + Rust llcore 交叉编译)
+#
+# 【启用方法 — 本文件目前只在本地 feat/rust-core 分支,尚未推送】
+# Muse 的 GitHub App 没有 workflows 写入权限,无法推送 .github/workflows/
+# 下的文件。用户本人手动启用,二选一:
+#   1) 本地:git add .github/workflows/native-apple.yml 后 commit 并 push
+#      到 feat/rust-core(或合并进 main);
+#   2) GitHub 网页:仓库 Actions 页 / Add file 新建同名文件,粘贴本文件内容提交。
+# 推送到 feat/rust-core 后,下方 push/pull_request 路径触发即可验证;
+# workflow_dispatch 的手动运行按钮通常要文件进入默认分支(main)后才在
+# Actions 页出现,届时可选择分支运行。无需任何 Secrets。
+#
+# 【产物与签名】三个 artifact,全部未正式签名:
+#   - littlelaw-ios-unsigned-ipa:未签名 IPA,需 AltStore/Sideloadly 重签
+#     或 Xcode 选 Team 正式签名才能装真机(重签剥 App Group/组播权限);
+#   - littlelaw-macos-unsigned-app:macOS .app zip,仅 ad-hoc 签名、
+#     未公证,下载后首次打开需右键「打开」或去 quarantine;
+#   - llcore-xcframework-unsigned:静态库分片。
+# 工程由 native/apple/App/project.yml(XcodeGen spec)生成,不入库;
+# 打包逻辑在 native/apple/package.sh,CI 只调用它。
+#
+# 【未验证】swift build/test 已在远程跑通;XcodeGen 生成工程 +
+# xcodebuild 打 IPA/.app 尚未真跑,首次运行按报错修正(重点:本地
+# SPM 包引用、LIBRARY_SEARCH_PATHS、扩展 Info.plist 生成)。
+
+name: native-apple
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/rust-core, main]
+    paths:
+      - "native/apple/**"
+      - "native/llcore/**"
+      - "native/llcrypto/**"
+      - "native/Cargo.toml"
+      - "native/Cargo.lock"
+      - ".github/workflows/native-apple.yml"
+  pull_request:
+    paths:
+      - "native/apple/**"
+      - "native/llcore/**"
+      - "native/llcrypto/**"
+      - "native/Cargo.toml"
+      - "native/Cargo.lock"
+      - ".github/workflows/native-apple.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-apple-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple-macos:
+    name: llcore 交叉编译 + swift build/test + 未签名打包(IPA/.app)
+    # macos-latest 取最新镜像:Xcode 需够新,代码里 .glassEffect 是
+    # iOS 26/macOS 26 SDK API(#available 守卫不解决旧 SDK 无此符号的问题)。
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 打印 Xcode / Swift 版本(排障先看这里)
+        run: |
+          xcodebuild -version
+          swift --version
+          uname -m
+
+      # 如默认 Xcode 太旧、需指定版本时,取消下面注释并改版本号
+      # (或用 latest-stable);改完先在本地 Mac 对齐验证再推。
+      # - uses: maxim-lobanov/setup-xcode@v1
+      #   with:
+      #     xcode-version: latest-stable
+
+      - name: 安装 Rust 工具链 + Apple 四个 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # 与 native/apple/build.sh 的 TARGETS 保持一致:
+          # iOS 真机 / iOS 模拟器(Apple Silicon)/ macOS arm64 / macOS x86_64。
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 缓存 Cargo 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: native-apple
+          cache-on-failure: true
+
+      # 复用仓库自带脚本,不在 CI 里另抄一份交叉编译命令:
+      # build.sh xcframework = 四个 target cargo build -p llcore --release
+      # + lipo macOS universal + xcodebuild -create-xcframework。
+      # ring/rusqlite bundled 需要 Xcode clang/SDK,runner 自带。
+      - name: 交叉编译 llcore 并打包 XCFramework
+        working-directory: native/apple
+        run: bash ./build.sh xcframework
+
+      - name: 列出 llcore 产物
+        run: |
+          ls -lh native/apple/Libs/*/libllcore.a
+          ls native/apple/Libs/llcore.xcframework
+
+      # SPM systemLibrary 只声明库名,搜索路径靠 LIBRARY_PATH 传给链接器
+      # (与 build.sh mac/test 同法;此处直接跑 swift 避免 build.sh 重编 core)。
+      # runner 为 arm64 时 host triple 是 aarch64-apple-darwin,按 uname 现算。
+      - name: swift build(macOS 壳,未签名)
+        working-directory: native/apple
+        run: |
+          case "$(uname -m)" in
+            arm64) HOST_TRIPLE=aarch64-apple-darwin ;;
+            x86_64) HOST_TRIPLE=x86_64-apple-darwin ;;
+            *) echo "未知主机架构 $(uname -m)" >&2; exit 1 ;;
+          esac
+          LIBRARY_PATH="$PWD/Libs/$HOST_TRIPLE" swift build
+
+      - name: swift test(LittleLawCoreTests)
+        working-directory: native/apple
+        run: |
+          case "$(uname -m)" in
+            arm64) HOST_TRIPLE=aarch64-apple-darwin ;;
+            x86_64) HOST_TRIPLE=x86_64-apple-darwin ;;
+            *) echo "未知主机架构 $(uname -m)" >&2; exit 1 ;;
+          esac
+          LIBRARY_PATH="$PWD/Libs/$HOST_TRIPLE" swift test
+
+      # 打包:iOS 未签名 IPA + macOS .app(ad-hoc 签名)zip。
+      # package.sh 内部:xcodegen generate(App/project.yml)-> xcodebuild
+      # Release CODE_SIGNING_ALLOWED=NO -> Payload 组装 IPA / ditto 打 zip,
+      # 并校验包内可执行文件。Libs/ 已由上面 xcframework 步骤生成,
+      # 脚本不会重复交叉编译。
+      - name: 安装 XcodeGen(缺失时)
+        run: command -v xcodegen || brew install xcodegen
+
+      - name: 打包 iOS 未签名 IPA
+        id: pkg_ios
+        run: bash native/apple/package.sh ios
+
+      - name: 打包 macOS .app
+        if: always()
+        run: bash native/apple/package.sh mac
+
+      - name: 上传打包日志(排障)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-apple-package-logs
+          path: native/apple/dist/package-*.log
+          if-no-files-found: warn
+
+      - name: 上传 iOS 未签名 IPA(需重签才能装真机)
+        if: always() && hashFiles('native/apple/dist/LittleLaw-unsigned.ipa') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-ios-unsigned-ipa
+          path: native/apple/dist/LittleLaw-unsigned.ipa
+          if-no-files-found: error
+
+      - name: 上传 macOS .app(ad-hoc 签名,未公证)
+        if: always() && hashFiles('native/apple/dist/LittleLaw-macOS-unsigned.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: littlelaw-macos-unsigned-app
+          path: native/apple/dist/LittleLaw-macOS-unsigned.zip
+          if-no-files-found: error
+
+      - name: 上传 llcore.xcframework(未签名静态库)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llcore-xcframework-unsigned
+          path: native/apple/Libs/llcore.xcframework
+          if-no-files-found: warn
