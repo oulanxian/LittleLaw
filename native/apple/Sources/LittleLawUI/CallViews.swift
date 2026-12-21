@@ -251,7 +251,7 @@ struct RemoteFrameView: View {
     /// 最近一次 Down/Move 的归一化坐标：切模式/界面
     /// 消失时补发 Up 用，避免对方鼠标卡在按下状态。
     @State private var lastPointerPoint = (x: 0.5, y: 0.5)
-    /// 画面缩放/平移：双指捏合缩放（操作模式下也可），
+    /// 画面缩放/平移：仅在缩放模式处理捏合，
     /// 「缩放」模式单指拖动平移，双击复位。默认完整
     /// 适配不裁切（scaledToFit letterbox）。
     @State private var zoom: CGFloat = 1
@@ -298,7 +298,7 @@ struct RemoteFrameView: View {
 
     @State private var pinchStart: CGFloat?
     private func applyZoom(_ factor: CGFloat) {
-        if factor < zoom || factor <= 1.01 { pan = .zero; panStart = .zero }
+        if factor <= 1 { pan = .zero; panStart = .zero }
         zoom = max(1, min(5, factor))
     }
 
@@ -366,16 +366,19 @@ struct RemoteFrameView: View {
     @ViewBuilder
     private var frameArea: some View {
         GeometryReader { geometry in
+            let viewport = RemoteViewport(
+                bounds: geometry.size,
+                image: state.remoteFrameImage.map { CGSize(width: $0.width, height: $0.height) } ?? .zero,
+                zoom: zoom)
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color.black.opacity(0.88))
                 if let image = state.remoteFrameImage {
                     Image(decorative: image, scale: 1)
                         .resizable()
-                        .scaledToFit()
-                        .scaleEffect(zoom)
-                        .offset(pan)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .frame(width: viewport.fitted.width, height: viewport.fitted.height)
+                        .scaleEffect(viewport.zoom)
+                        .offset(viewport.clamped(pan))
                 } else {
                     Text(state.remoteFrameNote
                         ?? "正在等待对方共享屏幕…")
@@ -408,20 +411,18 @@ struct RemoteFrameView: View {
                     .onChanged { value in
                         if zoomMode {
                             guard zoom > 1 else { return }
-                            let limitX = geometry.size.width * (zoom - 1) / 2
-                            let limitY = geometry.size.height * (zoom - 1) / 2
-                            pan = CGSize(
-                                width: min(limitX, max(-limitX, panStart.width + value.translation.width)),
-                                height: min(limitY, max(-limitY, panStart.height + value.translation.height)))
+                            pan = viewport.clamped(CGSize(
+                                width: panStart.width + value.translation.width,
+                                height: panStart.height + value.translation.height))
                         } else {
-                            handleDrag(value, in: geometry.size, ended: false)
+                            handleDrag(value, in: viewport, ended: false)
                         }
                     }
                     .onEnded { value in
                         if zoomMode {
                             panStart = pan
                         } else {
-                            handleDrag(value, in: geometry.size, ended: true)
+                            handleDrag(value, in: viewport, ended: true)
                         }
                     })
             .simultaneousGesture(
@@ -433,45 +434,18 @@ struct RemoteFrameView: View {
                     }
                     .onEnded { _ in pinchStart = nil })
             .onTapGesture(count: 2) { if zoomMode { resetZoom() } }
-            .clipped()
+            .onChange(of: viewport) { previous, current in
+                if previous.fitted != current.fitted || previous.bounds != current.bounds {
+                    releasePointerIfNeeded()
+                }
+                pan = current.clamped(pan)
+                panStart = pan
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .frame(
             minHeight: frameHeight ?? 80,
             maxHeight: frameHeight ?? .infinity)
-    }
-
-    /// 画面实际显示矩形（scaledToFit 的 letterbox 区域），
-    /// 坐标映射以它为准，黑边点按不偏移。
-    private func displayRect(in size: CGSize) -> CGRect {
-        guard let image = state.remoteFrameImage,
-              image.width > 0, image.height > 0 else {
-            return CGRect(origin: .zero, size: size)
-        }
-        let scale = min(
-            size.width / CGFloat(image.width),
-            size.height / CGFloat(image.height))
-        let width = CGFloat(image.width) * scale
-        let height = CGFloat(image.height) * scale
-        return CGRect(
-            x: (size.width - width) / 2,
-            y: (size.height - height) / 2,
-            width: width, height: height)
-    }
-
-    private func normalized(
-        _ point: CGPoint, in size: CGSize
-    ) -> (x: Double, y: Double)? {
-        let rect = displayRect(in: size)
-        guard state.remoteFrameImage != nil, rect.width > 0, rect.height > 0 else { return nil }
-        // 反变换缩放/平移：画面以容器中心为锚 scale+offset。
-        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-        let content = CGPoint(
-            x: center.x + (point.x - center.x - pan.width) / zoom,
-            y: center.y + (point.y - center.y - pan.height) / zoom)
-        guard rect.contains(content) else { return nil }
-        return (
-            min(1, max(0, Double((content.x - rect.minX) / rect.width))),
-            min(1, max(0, Double((content.y - rect.minY) / rect.height))))
     }
 
     /// button 用 Qt::MouseButton 数字（1 左 / 2 右 /
@@ -490,14 +464,16 @@ struct RemoteFrameView: View {
     }
 
     private func handleDrag(
-        _ value: DragGesture.Value, in size: CGSize, ended: Bool
+        _ value: DragGesture.Value, in viewport: RemoteViewport, ended: Bool
     ) {
         guard canControl || annotationMode,
-              let start = normalized(value.startLocation, in: size),
-              let current = normalized(value.location, in: size) else {
+              let origin = viewport.normalized(value.startLocation, pan: pan),
+              let location = viewport.normalized(value.location, pan: pan, continuing: dragPointerDown) else {
             if ended { releasePointerIfNeeded() }
             return
         }
+        let start = (x: Double(origin.x), y: Double(origin.y))
+        let current = (x: Double(location.x), y: Double(location.y))
         if annotationMode {
             guard ended else { return }
             state.enqueueRemoteInput(event: [
