@@ -142,7 +142,7 @@ struct WorkbenchView: View {
         } else {
             ForEach(state.pendingPairRequests) { request in
                 NavigationLink {
-                    AssistView()
+                    DevicesView()
                 } label: {
                     pendingRow(
                         title: "配对请求 · \(request.displayName)",
@@ -353,8 +353,45 @@ struct DevicesView: View {
     @State private var showingMyCode = false
     @State private var showingManual = false
 
+    /// 待确认配对请求（pairing.pendingRequests 真数据；
+    /// 弹窗之外在这里也能处理，弹窗关掉不丢）。
+    @ViewBuilder
+    private var pendingPairSection: some View {
+        if !state.pendingPairRequests.isEmpty {
+            Section("待确认配对请求") {
+                ForEach(state.pendingPairRequests) { request in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("\(request.displayName) 请求与你配对")
+                            .font(.headline)
+                        Text("安全码 \(Format.pin(request.pin)) · 请与对方核对一致后再确认")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            Button("确认配对") {
+                                Task {
+                                    await state.respondPair(
+                                        request: request, accept: true)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("拒绝") {
+                                Task {
+                                    await state.respondPair(
+                                        request: request, accept: false)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
     var body: some View {
         List {
+            pendingPairSection
             Section("本机地址") {
                 if state.localAddresses.isEmpty {
                     Text("未检测到局域网 IP（未连 Wi-Fi/局域网时手动配对不可用）")
@@ -680,66 +717,12 @@ struct DeviceDetailView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            // 远控双模式入口，与协助页同一套文案口径：
-            // 邀请控制=本机被控（分享我的屏幕给对方操作，
-            // 对方发起后本机授权）；请求控制=本机主控
-            // （向对方发申请，操作对方屏幕）。
-            Section("远程协助") {
-                if let waiting = state.remoteInvitePeer {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label(
-                            "已邀请 \(waiting.displayName) 控制本机",
-                            systemImage: "hourglass")
-                            .font(.headline)
-                        Text("等待对方点「请求控制」发起；对方发起后本机弹授权窗，你点「允许」才开始共享你的屏幕")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Button("取消等待邀请", role: .destructive) {
-                            state.cancelRemoteInvite()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .padding(.vertical, 4)
-                }
-                Button {
-                    Task { await state.remoteInvite(peer: peer) }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        IconLabel(title: "邀请控制（请对方控制我）", systemImage: "display")
-                        Text(inviteSubtitle)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(remoteBusy)
-                Button {
-                    Task { await state.remoteRequest(peer: peer) }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        IconLabel(
-                            title: "请求控制（我控制对方）",
-                            systemImage: "cursorarrow.click")
-                        Text("请求操作对方屏幕：向对方发申请，对方授权后我来操作")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(remoteBusy)
-                if state.remoteState.state != "idle" {
-                    Text("已有协助会话进行中，断开后才能再邀请或请求（会话在协助页/远控界面管理）")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+            Section {
                 NavigationLink {
-                    AssistView(targetPeer: peer)
+                    AssistView(targetPeer: livePeer)
                 } label: {
-                    IconLabel(
-                        title: "协助设置与记录",
-                        systemImage: "person.wave.2")
+                    IconLabel(title: "远程协助", systemImage: "display")
                 }
-                Text("被协助权限（操作/剪贴板/文件）、无人值守密码与公网远控在协助页设置")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
             Section("连接操作") {
                 Button {
@@ -804,25 +787,6 @@ struct DeviceDetailView: View {
         } message: {
             Text("本机将删除该设备的配对记录并通知对方。")
         }
-    }
-
-    private var remoteBusy: Bool {
-        !state.engineReady
-            || state.remoteState.state != "idle"
-            || state.remoteInvitePeer != nil
-    }
-
-    /// 与协助页邀请按钮同一口径：方向文案固定，能力/
-    /// 权限上限如实补一句。
-    private var inviteSubtitle: String {
-        let base = "分享我的屏幕，邀请对方操作：对方发起后由我授权"
-        #if os(iOS)
-        return base + "（iOS 只能共享看屏指导，对方不能注入操作）"
-        #else
-        return state.permInput
-            ? base
-            : base + "（当前「允许对方操作」未开，对方只能查看，可在协助页打开）"
-        #endif
     }
 
     private var routeExplanation: String {

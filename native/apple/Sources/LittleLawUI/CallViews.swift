@@ -237,6 +237,7 @@ struct RemoteFrameView: View {
     /// 独立远控界面传 nil 撑满可用高度；协助页内嵌用固定高。
     var frameHeight: CGFloat? = 260
     var showKeyboard: Bool = true
+    var showControls = true
     private var canControl: Bool { state.remoteState.grantedInput == true }
     @State private var annotationMode = false
     @State private var keyboardText = ""
@@ -261,31 +262,44 @@ struct RemoteFrameView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             frameArea
-            HStack(spacing: 12) {
-                Picker("操作模式", selection: modeSelection) {
-                    if canControl { Text("操作").tag(0) }
-                    if state.remoteState.grantedAnnotation == true { Text("标注").tag(1) }
-                    Text("缩放").tag(2)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 240)
-                if zoom > 1.01 {
-                    Button("复位") { resetZoom() }
-                        .font(.caption)
-                }
-                Spacer()
-                if let atMs = state.remoteFrameAtMs {
-                    Text("帧 \(Format.timeMs(atMs))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            if showControls && state.remoteFrameImage != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if canControl || state.remoteState.grantedAnnotation == true {
+                            Picker("操作模式", selection: modeSelection) {
+                                if canControl { Text("操作").tag(0) }
+                                if state.remoteState.grantedAnnotation == true { Text("标注").tag(1) }
+                                Text("缩放").tag(2)
+                            }.pickerStyle(.segmented).fixedSize()
+                        }
+                        if zoomMode {
+                            keyButton("缩小") { applyZoom(zoom / 1.25) }
+                            keyButton("放大") { applyZoom(zoom * 1.25) }
+                            if zoom > 1.01 { keyButton("复位") { resetZoom() } }
+                        } else if canControl && !annotationMode && !androidHost {
+                            keyButton("右键") { sendRightClick() }
+                            keyButton("上滚") { sendWheel(deltaY: 3) }
+                            keyButton("下滚") { sendWheel(deltaY: -3) }
+                        }
+                    }
                 }
             }
-            if showKeyboard && canControl {
+            if showKeyboard && canControl && state.remoteFrameImage != nil {
                 keyboardSection
             }
         }
         .onAppear { if !canControl { zoomMode = true } }
         .onDisappear { releasePointerIfNeeded() }
+    }
+
+    private var androidHost: Bool {
+        state.peers.first(where: { $0.deviceId == state.remoteState.peerId })?.platform?.lowercased() == "android"
+    }
+
+    @State private var pinchStart: CGFloat?
+    private func applyZoom(_ factor: CGFloat) {
+        if factor < zoom || factor <= 1.01 { pan = .zero; panStart = .zero }
+        zoom = max(1, min(5, factor))
     }
 
     private var modeSelection: Binding<Int> {
@@ -330,15 +344,10 @@ struct RemoteFrameView: View {
         // 特殊键一行横滚：窄屏/竖屏也不挤成竖排。
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                keyButton("右键") { sendRightClick() }
-                keyButton("滚轮↑") { sendWheel(deltaY: -3) }
-                keyButton("滚轮↓") { sendWheel(deltaY: 3) }
-                ForEach(
-                    ["Return", "Tab", "Escape", "Backspace",
-                     "Up", "Down", "Left", "Right"],
-                    id: \.self
-                ) { key in
-                    keyButton(key) { sendSpecialKey(key) }
+                ForEach(androidHost ? ["Escape"] :
+                        ["Return", "Tab", "Escape", "Backspace", "Up", "Down", "Left", "Right"],
+                        id: \.self) { key in
+                    keyButton(androidHost ? "返回" : key) { sendSpecialKey(key) }
                 }
             }
             .padding(.vertical, 2)
@@ -369,7 +378,7 @@ struct RemoteFrameView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 } else {
                     Text(state.remoteFrameNote
-                        ?? "等待 WebRTC 远控画面…（H264 首帧到达后显示在这里；远控只走 WebRTC）")
+                        ?? "正在等待对方共享屏幕…")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
@@ -398,9 +407,12 @@ struct RemoteFrameView: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         if zoomMode {
+                            guard zoom > 1 else { return }
+                            let limitX = geometry.size.width * (zoom - 1) / 2
+                            let limitY = geometry.size.height * (zoom - 1) / 2
                             pan = CGSize(
-                                width: panStart.width + value.translation.width,
-                                height: panStart.height + value.translation.height)
+                                width: min(limitX, max(-limitX, panStart.width + value.translation.width)),
+                                height: min(limitY, max(-limitY, panStart.height + value.translation.height)))
                         } else {
                             handleDrag(value, in: geometry.size, ended: false)
                         }
@@ -415,13 +427,16 @@ struct RemoteFrameView: View {
             .simultaneousGesture(
                 MagnificationGesture()
                     .onChanged { value in
-                        zoom = min(5, max(1, value))
-                        if zoom <= 1.01 { pan = .zero; panStart = .zero }
-                    })
-            .onTapGesture(count: 2) { resetZoom() }
+                        guard zoomMode else { return }
+                        if pinchStart == nil { pinchStart = zoom }
+                        applyZoom((pinchStart ?? 1) * value)
+                    }
+                    .onEnded { _ in pinchStart = nil })
+            .onTapGesture(count: 2) { if zoomMode { resetZoom() } }
+            .clipped()
         }
         .frame(
-            minHeight: frameHeight ?? 240,
+            minHeight: frameHeight ?? 80,
             maxHeight: frameHeight ?? .infinity)
     }
 
@@ -754,7 +769,7 @@ struct PairConfirmView: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
-            Button("稍后处理（协助页里也能确认）") {
+            Button("稍后在设备页处理") {
                 state.pairAlert = nil
             }
             .font(.footnote)
@@ -878,7 +893,7 @@ struct RemoteSessionView: View {
     @ViewBuilder
     private var controllingBody: some View {
         RemoteFrameView(
-            frameHeight: nil, showKeyboard: keyboardShown)
+            frameHeight: nil, showKeyboard: keyboardShown, showControls: toolbarExpanded)
         if toolbarExpanded {
             toolbar
         } else {
@@ -900,35 +915,28 @@ struct RemoteSessionView: View {
         // 工具栏一行横滚：竖屏窄宽不挤压、不竖排。
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                Button {
-                    Task { await state.sendRemoteClipboard() }
-                } label: {
-                    Label("剪贴板", systemImage: "doc.on.clipboard")
+                if state.remoteState.grantedInput == true {
+                    Button { keyboardShown.toggle() } label: {
+                        Label("键盘", systemImage: keyboardShown ? "keyboard.fill" : "keyboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(state.remoteFrameImage == nil)
                 }
-                .buttonStyle(.bordered)
-                .disabled(state.remoteState.grantedClipboard != true)
-                Button {
-                    showingFileImporter = true
-                } label: {
-                    Label("文件", systemImage: "doc.badge.plus")
+                if state.remoteState.grantedClipboard == true || state.remoteState.grantedFile == true {
+                    Menu {
+                        if state.remoteState.grantedClipboard == true {
+                            Button("发送剪贴板文本") { Task { await state.sendRemoteClipboard() } }
+                        }
+                        if peerId != nil && state.remoteState.grantedFile == true {
+                            Button("选择文件") { showingFileImporter = true }
+                        }
+                    } label: { Label("发送", systemImage: "square.and.arrow.up") }
                 }
-                .buttonStyle(.bordered)
-                .disabled(peerId == nil || state.remoteState.grantedFile != true)
-                Button {
-                    keyboardShown.toggle()
-                } label: {
-                    Label(
-                        "键盘",
-                        systemImage: keyboardShown
-                            ? "keyboard.fill" : "keyboard")
-                }
-                .buttonStyle(.bordered)
-                .disabled(state.remoteState.grantedInput != true)
                 Button {
                     toolbarExpanded = false
                     keyboardShown = false
                 } label: {
-                    Label("收起", systemImage: "chevron.down")
+                    Label("隐藏工具", systemImage: "chevron.down")
                 }
                 .buttonStyle(.bordered)
             }

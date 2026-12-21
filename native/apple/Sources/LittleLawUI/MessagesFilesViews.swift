@@ -684,19 +684,8 @@ struct ChatView: View {
                   let peer = state.peers.first(
                     where: { $0.deviceId == peerId }) {
             ToolbarItem {
-                Menu {
-                    Button {
-                        Task { await state.remoteRequest(peer: peer) }
-                    } label: {
-                        Label("请求控制（我控制对方）",
-                              systemImage: "cursorarrow.click")
-                    }
-                    Button {
-                        Task { await state.remoteInvite(peer: peer) }
-                    } label: {
-                        Label("邀请控制（请对方控制我）",
-                              systemImage: "display")
-                    }
+                NavigationLink {
+                    AssistView(targetPeer: peer)
                 } label: {
                     Image(systemName: "display")
                 }
@@ -1355,13 +1344,13 @@ struct MessageBubble: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label("远程协助邀请", systemImage: "display")
                     .font(.headline)
-                Text("对方邀请你控制他的屏幕。点下方按钮发起请求，对方点「允许」授权后开始共享")
+                Text("对方邀请你协助，连接范围由对方授权决定。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Button {
                     Task { await state.remoteRequest(peer: peer) }
                 } label: {
-                    Label("请求控制", systemImage: "cursorarrow.click")
+                    Label(peer.viewOnlyHost ? "申请查看" : "申请操作", systemImage: "cursorarrow.click")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)

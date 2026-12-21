@@ -60,22 +60,22 @@ struct AssistView: View {
 
     var body: some View {
         List {
-            if state.remoteState.state != "idle" || state.remoteSessionLive { sessionSection }
-            pendingPairSection
-            dualModeSection
-            #if os(macOS)
-            Section("共享此 Mac 前") { MacPermissionPanel() }
-            #endif
-            publicSection
-            Section("本机被协助") {
-                Text(AssistCapability.local.userDescription)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            if state.remoteSessionLive || state.remoteState.state != "idle" {
+                Section("当前协助") {
+                    Text(state.remoteState.state == "idle" ? "临时连接中" : sessionStateText)
+                    if state.remoteState.queuedSignals > 0 { Text("正在等待网络恢复").foregroundStyle(.secondary) }
+                }
+            } else {
+                dualModeSection
+            }
+            Section {
+                DisclosureGroup("共享权限") {
                 #if os(iOS)
                 Text("iOS 仅共享应用内画面，切到后台或锁屏后暂停。你可以申请操作其他设备。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 #else
+                MacPermissionPanel()
                 Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
                     .disabled(!state.inputAllowed)
                 #endif
@@ -93,27 +93,32 @@ struct AssistView: View {
                     .onChange(of: state.permFile) { _, _ in
                         Task { await state.configureRemote() }
                     }
-            }
-            if !state.remoteLog.isEmpty {
-                Section("协助状态日志") {
-                    ForEach(state.remoteLog.indices, id: \.self) { index in
-                        Text(state.remoteLog[index])
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
                 }
             }
-            if !state.publicAudit.isEmpty {
-                Section("临时协助记录") {
-                    ForEach(state.publicAudit.indices, id: \.self) { index in
-                        Text(state.publicAudit[index])
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+            publicSection
+            if !state.remoteLog.isEmpty || !state.publicAudit.isEmpty {
+                Section {
+                    DisclosureGroup("协助记录") {
+                        ForEach(state.remoteLog.indices.reversed(), id: \.self) { index in
+                            Text(state.remoteLog[index]).font(.footnote)
+                        }
+                        if !state.publicAudit.isEmpty {
+                            Text("临时连接").font(.headline)
+                            ForEach(state.publicAudit.indices, id: \.self) { index in
+                                Text(state.publicAudit[index]).font(.footnote)
+                            }
+                        }
                     }
                 }
             }
         }
-        .navigationTitle("协助")
+        .navigationTitle("远程协助")
+        .onAppear { selectInitialDevice() }
+        .onChange(of: state.peers.map(\.deviceId)) { _, _ in selectInitialDevice() }
+        .onChange(of: selectedID) { _, _ in unattendedPassword = "" }
+        .onChange(of: state.publicRemote.hostState) { _, value in
+            if value != "idle" { showTemporary = true }
+        }
         .refreshable {
             await state.refresh()
             await state.loadPublicAudit()
@@ -121,106 +126,45 @@ struct AssistView: View {
         .task { await state.loadPublicAudit() }
     }
 
-    /// 待确认配对请求（pairing.pendingRequests 真数据；
-    /// 弹窗之外在这里也能处理，弹窗关掉不丢）。
-    @ViewBuilder
-    private var pendingPairSection: some View {
-        if !state.pendingPairRequests.isEmpty {
-            Section("待确认配对请求") {
-                ForEach(state.pendingPairRequests) { request in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("\(request.displayName) 请求与你配对")
-                            .font(.headline)
-                        Text("安全码 \(Format.pin(request.pin)) · 请与对方核对一致后再确认")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            Button("确认配对") {
-                                Task {
-                                    await state.respondPair(
-                                        request: request, accept: true)
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            Button("拒绝") {
-                                Task {
-                                    await state.respondPair(
-                                        request: request, accept: false)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
+    @State private var selectedID: String?
+    @State private var showTemporary = false
+
+    private func selectInitialDevice() {
+        if selectedID == nil {
+            selectedID = targetPeer?.deviceId
+                ?? state.peers.first(where: { state.isOnline(peerId: $0.deviceId) })?.deviceId
+                ?? state.peers.first?.deviceId
+        }
+        if state.publicRemote.codeIssued || state.publicRemote.hostState != "idle" {
+            showTemporary = true
         }
     }
 
-    /// 远控双模式入口，方向必须一眼分清：
-    /// - 邀请控制（本机被控）：分享我的屏幕，邀请对方操作。
-    ///   先上报本机能力/权限上限并给对方发邀请消息，对方
-    ///   点「请求控制」发起后，本机弹授权窗点允许才共享。
-    /// - 请求控制（本机主控）：请求操作对方屏幕。直接向
-    ///   对方发 remote.request 申请，对方授权后我来操作。
-    @ViewBuilder
     private var dualModeSection: some View {
-        Section("选择协助设备") {
-            Text("选择要操作的设备，或邀请对方协助你。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+        Section("协助设备") {
             if let waiting = state.remoteInvitePeer {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(
-                        "已邀请 \(waiting.displayName) 控制本机",
-                        systemImage: "hourglass")
-                        .font(.headline)
-                    Text("对方发起申请后，请核对设备和权限，确认后才开始共享。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("取消等待邀请", role: .destructive) {
-                        state.cancelRemoteInvite()
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .padding(.vertical, 4)
-            }
-            if let targetPeer {
-                LabeledContent("目标设备", value: targetPeer.displayName)
-                LabeledContent(
-                    "链路", value: state.linkText(peerId: targetPeer.deviceId))
-                modeButtons(peer: targetPeer)
+                Label("等待 \(waiting.displayName) 响应", systemImage: "hourglass")
+                Text("对方发起申请后，由你确认本次共享权限。").font(.footnote)
+                Button("取消等待", role: .destructive) { state.cancelRemoteInvite() }
             } else if state.peers.isEmpty {
-                EmptyStateView(
-                    title: "还没有可协助的设备",
-                    message: "先在设备页配对一台设备，再从这里邀请对方控制本机、或请求控制对方")
+                NavigationLink("去设备页配对") { DevicesView() }
             } else {
-                ForEach(state.peers) { peer in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(peer.displayName)
-                            Spacer()
-                            RouteBadge(
-                                route: state.routeInfo(
-                                    peerId: peer.deviceId).route,
-                                label: state.routeInfo(
-                                    peerId: peer.deviceId).label,
-                                compact: true)
-                        }
-                        modeButtons(peer: peer)
+                Picker("设备", selection: $selectedID) {
+                    if !state.peers.contains(where: { $0.deviceId == selectedID }) {
+                        Text("请选择设备").tag(nil as String?)
                     }
-                    .padding(.vertical, 4)
+                    ForEach(state.peers) { peer in
+                        Text("\(peer.displayName) · \(peer.deviceId.suffix(5))")
+                            .tag(Optional(peer.deviceId))
+                    }
                 }
-            }
-            if state.remoteState.state != "idle" {
-                Text("请先结束上方会话，再发起新请求。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            if !state.peers.isEmpty {
-                DisclosureGroup("高级连接选项") {
-                    SecureField("对方预先设置的无人值守密码", text: $unattendedPassword)
-                    Text("仅在对方已配置无人值守时使用。").font(.caption).foregroundStyle(.secondary)
+                .pickerStyle(.menu)
+                if let peer = state.peers.first(where: { $0.deviceId == selectedID }) {
+                    LabeledContent("连接", value: state.linkText(peerId: peer.deviceId))
+                    modeButtons(peer: peer)
+                    DisclosureGroup("高级连接选项") {
+                        SecureField("已预设的无人值守密码", text: $unattendedPassword)
+                    }
                 }
             }
         }
@@ -281,177 +225,108 @@ struct AssistView: View {
         .padding(.vertical, 4)
     }
 
-    @ViewBuilder
-    private var sessionSection: some View {
-        Section("远控会话") {
-            LabeledContent("状态", value: sessionStateText)
-            if state.remoteState.queuedSignals > 0 {
-                LabeledContent(
-                    "排队信令",
-                    value: "\(state.remoteState.queuedSignals) 条（中转连上后自动发出）")
-            }
-            if state.remoteState.state != "idle" {
-                Button(
-                    state.remoteState.state == "requesting" ? "取消申请" : "断开",
-                    role: .destructive
-                ) {
-                    Task { await state.remoteEnd() }
-                }
-            }
-            if state.remoteSessionLive {
-                Button("打开远控界面") {
-                    state.remoteSessionPresented = true
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            // 画面只在独立远控界面显示（主控/被控分开），
-            // 协助页不再内嵌一份重复画面区。
-            if state.remoteState.state == "active" {
-                Text(isControlling
-                    ? "主控会话进行中，点上方「打开远控界面」看画面与操作。"
-                    : "点上方「打开远控界面」管理权限或断开。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            // 被控采集诊断在协助页也可见可重试，不必先
-            // 打开远控界面才发现画面根本没共享出去。
-            if !isControlling,
-               state.remoteState.state == "active"
-                || state.publicRemote.hostState == "active" {
-                if let status = state.screenCaptureStatus {
-                    Text(status.message)
-                        .font(.footnote)
-                        .foregroundStyle(
-                            status.phase == .capturing ? Color.green : Color.orange)
-                }
-                if let sendNote = state.screenFrameSendNote {
-                    Text(sendNote)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-                if state.screenCaptureStatus?.canRetry == true {
-                    Button {
-                        state.retryScreenCapture()
-                    } label: {
-                        #if os(iOS)
-                        Label(
-                            "重新授权并开始共享",
-                            systemImage: "record.circle")
-                        #else
-                        Label("重试采集", systemImage: "arrow.clockwise")
-                        #endif
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-        }
-    }
-
-    /// 本机是主控且会话已建立（已配对或公网任一）。
-    private var isControlling: Bool {
-        (state.remoteState.state == "active"
-            && state.remoteState.role == "controller")
-            || state.publicRemote.controllerState == "active"
-    }
-
     /// 公网远控（remote.public* 真 facade）：本机 ID/验证码
     /// 被控开关 + 拨号未配对设备。默认关、验证码一次性、
     /// 点按确认双因子（关掉须明示风险）。
     @ViewBuilder
     private var publicSection: some View {
-        Section("公网远控（未配对临时协助）") {
-            LabeledContent(
-                "本机设备 ID",
-                value: state.publicRemote.publicId.isEmpty
-                    ? "—" : state.publicRemote.publicId)
-            if state.publicRemote.hostState == "idle"
-                && !state.publicRemote.codeIssued {
-                Button("开启公网远控（生成验证码）") {
-                    Task { await state.publicEnable() }
-                }
-                .disabled(!state.engineReady)
-                Text("默认关闭。开启后对方凭 9 位 ID + 一次性验证码拨入，你点按确认后才建立会话；关闭即撤销验证码。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else {
-                if let code = state.publicCode {
-                    LabeledContent("验证码") {
-                        Text(code)
-                            .font(.title3.monospacedDigit().weight(.semibold))
-                    }
-                }
+        Section {
+            DisclosureGroup("临时连接", isExpanded: $showTemporary) {
+                Text("验证码仅用于建立临时连接。实时画面需要先配对设备。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 LabeledContent(
-                    "状态",
-                    value: publicHostStateText)
-                if let expires = state.publicRemote.codeExpiresMs {
-                    LabeledContent(
-                        "验证码过期", value: Format.timeMs(expires))
-                }
-                Toggle(
-                    "拨入时需我点按确认",
-                    isOn: Binding(
-                        get: { state.publicRemote.requireClickConfirm },
-                        set: { newValue in
-                            Task {
-                                await state.publicSetClickConfirm(newValue)
-                            }
-                        }))
-                if !state.publicRemote.requireClickConfirm {
-                    Text("已关闭点按确认：任何人凭验证码即可连入，请保管好验证码、用完立即关闭")
+                    "本机设备 ID",
+                    value: state.publicRemote.publicId.isEmpty
+                        ? "—" : state.publicRemote.publicId)
+                if state.publicRemote.hostState == "idle"
+                    && !state.publicRemote.codeIssued {
+                    Button("生成一次性验证码") {
+                        Task { await state.publicEnable() }
+                    }
+                    .disabled(!state.engineReady)
+                    Text("默认关闭。开启后对方凭 9 位 ID + 一次性验证码拨入，你点按确认后才建立会话；关闭即撤销验证码。")
                         .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-                HStack(spacing: 12) {
-                    Button("刷新验证码") {
-                        Task { await state.publicIssueCode() }
-                    }
-                    .buttonStyle(.bordered)
-                    Button("关闭公网远控", role: .destructive) {
-                        Task { await state.publicDisable() }
-                    }
-                    .buttonStyle(.bordered)
-                }
-                if state.publicRemote.hostState == "incoming" {
-                    HStack(spacing: 12) {
-                        Button("允许") {
-                            Task { await state.publicRespond(accept: true) }
+                        .foregroundStyle(.secondary)
+                } else {
+                    if let code = state.publicCode {
+                        LabeledContent("验证码") {
+                            Text(code)
+                                .font(.title3.monospacedDigit().weight(.semibold))
                         }
-                        .buttonStyle(.borderedProminent)
-                        Button("拒绝") {
-                            Task { await state.publicRespond(accept: false) }
+                    }
+                    LabeledContent(
+                        "状态",
+                        value: publicHostStateText)
+                    if let expires = state.publicRemote.codeExpiresMs {
+                        LabeledContent(
+                            "验证码过期", value: Format.timeMs(expires))
+                    }
+                    Toggle(
+                        "拨入时需我点按确认",
+                        isOn: Binding(
+                            get: { state.publicRemote.requireClickConfirm },
+                            set: { newValue in
+                                Task {
+                                    await state.publicSetClickConfirm(newValue)
+                                }
+                            }))
+                    if !state.publicRemote.requireClickConfirm {
+                        Text("已关闭点按确认：任何人凭验证码即可连入，请保管好验证码、用完立即关闭")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    HStack(spacing: 12) {
+                        Button("刷新验证码") {
+                            Task { await state.publicIssueCode() }
+                        }
+                        .buttonStyle(.bordered)
+                        Button("关闭临时连接", role: .destructive) {
+                            Task { await state.publicDisable() }
                         }
                         .buttonStyle(.bordered)
                     }
-                }
-            }
-            Divider()
-            TextField("对方设备 ID（9 位）", text: $publicTargetId)
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .keyboardType(.numbersAndPunctuation)
-                #endif
-            SecureField("对方验证码", text: $publicTargetCode)
-                #if os(iOS)
-                .keyboardType(.numberPad)
-                #endif
-            if state.publicRemote.controllerState == "idle"
-                || state.publicRemote.controllerState == "done" {
-                Button("拨号协助对方") {
-                    Task {
-                        await state.publicRequest(
-                            deviceId: publicTargetId,
-                            code: publicTargetCode)
+                    if state.publicRemote.hostState == "incoming" {
+                        HStack(spacing: 12) {
+                            Button("允许") {
+                                Task { await state.publicRespond(accept: true) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("拒绝") {
+                                Task { await state.publicRespond(accept: false) }
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                 }
-                .disabled(!state.engineReady
-                    || publicTargetId.isEmpty || publicTargetCode.isEmpty)
-            } else {
-                LabeledContent(
-                    "拨号状态",
-                    value: state.publicRemote.controllerState == "active"
-                        ? "协助中" : "等待对方确认")
-                Button("断开公网远控", role: .destructive) {
-                    Task { await state.publicEnd() }
+                Divider()
+                TextField("对方设备 ID（9 位）", text: $publicTargetId)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .keyboardType(.numbersAndPunctuation)
+                    #endif
+                SecureField("对方验证码", text: $publicTargetCode)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                if state.publicRemote.controllerState == "idle"
+                    || state.publicRemote.controllerState == "done" {
+                    Button("申请临时连接") {
+                        Task {
+                            await state.publicRequest(
+                                deviceId: publicTargetId,
+                                code: publicTargetCode)
+                        }
+                    }
+                    .disabled(!state.engineReady
+                        || publicTargetId.isEmpty || publicTargetCode.isEmpty)
+                } else {
+                    LabeledContent(
+                        "拨号状态",
+                        value: state.publicRemote.controllerState == "active"
+                            ? "协助中" : "等待对方确认")
+                    Button("断开公网远控", role: .destructive) {
+                        Task { await state.publicEnd() }
+                    }
                 }
             }
         }
