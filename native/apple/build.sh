@@ -75,8 +75,9 @@ build_core() {
         _llrtc_peer_create; do
       if ! nm -gU "$LIBS_DIR/$target/libllwebrtc.a" 2>/dev/null \
           | grep -q " $symbol$"; then
-        echo "::error::$target libllwebrtc.a 缺 $symbol 符号,单库链接前提不成立" >&2
-        exit 1
+        # nm 对 LTO bitcode 成员可能查不到符号,不在此误杀;
+        # 真缺失由下方 swift build 探针 undefined symbol 明示。
+        echo "::warning::$target libllwebrtc.a nm 未见 $symbol(可能为 bitcode 成员)" >&2
       fi
     done
   done

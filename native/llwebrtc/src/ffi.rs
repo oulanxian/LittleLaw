@@ -2379,12 +2379,12 @@ mod tests {
 mod apple_llcore_reexports {
     use std::ffi::{c_int, c_void};
 
-    #[no_mangle]
+    #[export_name = "llcore_abi_version"]
     pub extern "C" fn llcore_abi_version() -> u32 {
         llcore::llcore_abi_version()
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_engine_create"]
     pub unsafe extern "C" fn llcore_engine_create(
         config: *const u8,
         config_len: usize,
@@ -2393,12 +2393,12 @@ mod apple_llcore_reexports {
         llcore::facade_ffi::llcore_engine_create(config, config_len, out_handle)
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_engine_close"]
     pub unsafe extern "C" fn llcore_engine_close(handle: *mut c_void) {
         llcore::facade_ffi::llcore_engine_close(handle)
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_engine_call"]
     pub unsafe extern "C" fn llcore_engine_call(
         handle: *mut c_void,
         request: *const u8,
@@ -2412,7 +2412,7 @@ mod apple_llcore_reexports {
         )
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_oob_encode"]
     pub unsafe extern "C" fn llcore_oob_encode(
         api_json: *const u8,
         api_json_len: usize,
@@ -2423,7 +2423,7 @@ mod apple_llcore_reexports {
         llcore::ffi::llcore_oob_encode(api_json, api_json_len, out, out_cap, out_len)
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_oob_decode"]
     pub unsafe extern "C" fn llcore_oob_decode(
         encoded: *const u8,
         encoded_len: usize,
@@ -2434,7 +2434,7 @@ mod apple_llcore_reexports {
         llcore::ffi::llcore_oob_decode(encoded, encoded_len, out, out_cap, out_len)
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_qr_split"]
     pub unsafe extern "C" fn llcore_qr_split(
         payload: *const u8,
         payload_len: usize,
@@ -2448,7 +2448,7 @@ mod apple_llcore_reexports {
         )
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_qr_parse_frame"]
     pub unsafe extern "C" fn llcore_qr_parse_frame(
         frame: *const u8,
         frame_len: usize,
@@ -2459,7 +2459,7 @@ mod apple_llcore_reexports {
         llcore::ffi::llcore_qr_parse_frame(frame, frame_len, out, out_cap, out_len)
     }
 
-    #[no_mangle]
+    #[export_name = "llcore_qr_reassemble"]
     pub unsafe extern "C" fn llcore_qr_reassemble(
         frames_json: *const u8,
         frames_json_len: usize,
