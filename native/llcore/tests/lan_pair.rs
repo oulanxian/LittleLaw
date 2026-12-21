@@ -231,8 +231,8 @@ fn facade_lan_pair_code_roundtrip() {
     let dir_b = temp_dir("fb");
     let cfg = |dir: &PathBuf, name: &str| {
         format!(
-            r#"{{"dataDir":"{}","deviceName":"{}","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false}}}}"#,
-            dir.display(),
+            r#"{{"dataDir":{},"deviceName":"{}","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false}}}}"#,
+            Value::str(dir.to_string_lossy()).to_json(),
             name
         )
     };

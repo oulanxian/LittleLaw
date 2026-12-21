@@ -1,7 +1,6 @@
 //! 设备身份:X.509 自签证书 / SEC1 私钥 / identity 三文件。
 //!
-//! 逐字节兼容 Dart 现版(basic_utils 自签 + CryptoUtils SEC1 PEM),
-//! 规格经金标向量冻结(native/llcore/tests/golden/vectors.json):
+//! 设备身份格式。新建身份使用定长 P-256 私钥，旧版 Rust 身份仍可读取。
 //! - 证书 v3,serial = 毫秒时间戳,签名算法 ecdsa-with-SHA256 且
 //!   AlgorithmIdentifier 带 NULL 参数(TBS 内与外层两处);
 //! - issuer = subject,RDN 顺序 CN(deviceId)/O(LittleLaw)/
@@ -10,7 +9,7 @@
 //! - 扩展顺序 EKU(serverAuth,clientAuth) 在前、SAN(dNSName
 //!   littlelaw.local) 在后,均非 critical;无 keyUsage/basicConstraints;
 //! - 证书 PEM:base64 64 字符行、行间 CRLF、头尾 LF、无尾随换行;
-//! - 私钥 SEC1 PEM:全 LF、标量最小编码(剥前导零);
+//! - 私钥 SEC1 PEM:全 LF、标量按 32 字节定长写入;
 //! - 指纹 = SHA256(cert DER) 小写 hex;SAS 见 compute_sas_pin。
 //!
 //! DER 手写编码保证同构;解析侧接受带/不带 NULL 的算法标识、
@@ -218,7 +217,7 @@ pub fn cert_pem_encode(cert_der: &[u8]) -> String {
     pem_encode("CERTIFICATE", cert_der, true)
 }
 
-/// 私钥 SEC1 PEM:全 LF、无尾随换行(CryptoUtils 形态)。
+/// 私钥 SEC1 PEM:全 LF、无尾随换行。
 pub fn key_pem_encode(priv_scalar: &[u8; 32]) -> Result<String> {
     Ok(pem_encode(
         "EC PRIVATE KEY",
@@ -249,20 +248,43 @@ pub fn der_of_cert_pem(pem: &str) -> Result<Vec<u8>> {
 
 // ---------------------------------------------------------------- SEC1/PKCS8
 
-/// SEC1 ECPrivateKey DER:SEQ{1, OCTET(标量最小编码),
+/// SEC1 ECPrivateKey DER:SEQ{1, OCTET(32 字节定长标量),
 /// [0] prime256v1 OID, [1] BIT STRING 公钥点}。
 pub fn sec1_der_encode(priv_scalar: &[u8; 32]) -> Result<Vec<u8>> {
     let pub65 = llcrypto::p256_public_from_scalar(priv_scalar).ok_or(Error::Key)?;
-    let mut start = 0;
-    while start + 1 < 32 && priv_scalar[start] == 0 {
-        start += 1;
-    }
     Ok(seq(&[
         der_integer_be(&[1]),
-        tlv(0x04, &priv_scalar[start..]),
+        tlv(0x04, priv_scalar),
         tlv(0xa0, &der_oid(OID_PRIME256V1)),
         tlv(0xa1, &tlv(0x03, &[&[0u8][..], &pub65[..]].concat())),
     ]))
+}
+
+/// 部分旧版 Rust 身份文件省去了前导零。仅在交给 rustls 时将显式
+/// prime256v1 的 OCTET STRING 补到 32 字节，保留曲线、公钥和原文件。
+pub(crate) fn sec1_for_tls(der: Vec<u8>) -> Result<Vec<u8>> {
+    let root = Der::parse_full(&der)?;
+    if root.tag != 0x30 {
+        return Err(Error::Format("SEC1 key is not a SEQUENCE"));
+    }
+    let parts = root.children()?;
+    if parts.len() < 3
+        || parts[1].tag != 0x04
+        || !(1..32).contains(&parts[1].content.len())
+        || parts[2].tag != 0xa0
+        || parts[2].content != der_oid(OID_PRIME256V1)
+    {
+        return Ok(der);
+    }
+    let scalar = parts[1].content;
+    let mut padded = [0; 32];
+    padded[32 - scalar.len()..].copy_from_slice(scalar);
+    let mut content = parts[0].full.to_vec();
+    content.extend(tlv(0x04, &padded));
+    for part in &parts[2..] {
+        content.extend_from_slice(part.full);
+    }
+    Ok(tlv(0x30, &content))
 }
 
 /// 解析私钥 PEM(SEC1 或 PKCS#8)→ 标量 32B。
@@ -996,13 +1018,20 @@ mod tests {
     }
 
     #[test]
-    fn key_pem_minimal_scalar() {
+    fn key_pem_preserves_all_leading_zeroes() {
         let mut scalar = [0u8; 32];
         scalar[31] = 1;
         let pem = key_pem_encode(&scalar).unwrap();
         assert_eq!(key_pem_parse(&pem).unwrap(), scalar);
-        // 标量最小编码:OCTET STRING 只剩 1 字节。
         let der = pem_decode(&pem).unwrap();
-        assert!(der.windows(3).any(|w| w == [0x04, 0x01, 0x01]));
+        let fields = Der::parse_full(&der).unwrap().children().unwrap();
+        assert_eq!(fields[1].content, &scalar[..]);
+        let old_der = seq(&[
+            fields[0].full.to_vec(),
+            tlv(0x04, &[1]),
+            fields[2].full.to_vec(),
+            fields[3].full.to_vec(),
+        ]);
+        assert_eq!(sec1_for_tls(old_der).unwrap(), der);
     }
 }

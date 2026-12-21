@@ -110,12 +110,12 @@ fn facade_engine_smoke() {
     let dir_a = temp_dir("a");
     let dir_b = temp_dir("b");
     let a = create(&format!(
-        r#"{{"dataDir":"{}","deviceName":"Alice","grpcPort":47520}}"#,
-        dir_a.display()
+        r#"{{"dataDir":{},"deviceName":"Alice","grpcPort":47520}}"#,
+        Value::str(dir_a.to_string_lossy()).to_json()
     ));
     let b = create(&format!(
-        r#"{{"dataDir":"{}","deviceName":"Bob","grpcPort":47522}}"#,
-        dir_b.display()
+        r#"{{"dataDir":{},"deviceName":"Bob","grpcPort":47522}}"#,
+        Value::str(dir_b.to_string_lossy()).to_json()
     ));
 
     let info_a = call(a, r#"{"method":"engine.info"}"#);
@@ -369,7 +369,11 @@ fn facade_engine_smoke() {
         ),
     );
     assert!(has_event(&up, "connected"));
-    assert_eq!(arr(&up, "frames").len(), 2, "subscribe + mailbox_fetch");
+    let types: Vec<_> = arr(&up, "frames").iter().map(|frame| {
+        let message = json::parse(s(frame, "frameText")).unwrap();
+        s(&message, "type").to_string()
+    }).collect();
+    assert_eq!(types, ["subscribe", "mailbox_fetch", "ice_servers"]);
 
     let state = call(a, r#"{"method":"rendezvous.state"}"#);
     assert_eq!(s(&state, "phase"), "up");

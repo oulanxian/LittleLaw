@@ -78,8 +78,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn swift_config(dir: &PathBuf, platform: &str, name: &str, model: &str) -> String {
     format!(
-        r#"{{"dataDir":"{}","platform":"{}","grpcPort":47520,"deviceName":"{}","deviceModel":"{}","transport":{{"enabled":true,"grpcPort":47520,"bindIp":"127.0.0.1","discoveryPort":47521,"discoveryEnabled":false,"announceIntervalMs":3000,"scanIntervalMs":15000,"heartbeatIntervalMs":15000,"autoAcceptFiles":true,"rendezvousUrl":"wss://127.0.0.1:9/ws"}}}}"#,
-        dir.display(),
+        r#"{{"dataDir":{},"platform":"{}","grpcPort":47520,"deviceName":"{}","deviceModel":"{}","transport":{{"enabled":true,"grpcPort":47520,"bindIp":"127.0.0.1","discoveryPort":47521,"discoveryEnabled":false,"announceIntervalMs":3000,"scanIntervalMs":15000,"heartbeatIntervalMs":15000,"autoAcceptFiles":true,"rendezvousUrl":"wss://127.0.0.1:9/ws"}}}}"#,
+        Value::str(dir.to_string_lossy()).to_json(),
         platform,
         name,
         model

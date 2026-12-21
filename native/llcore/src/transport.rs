@@ -618,7 +618,7 @@ fn server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>> {
     let cert_der = pem_decode(cert_pem)?;
     let key_der = pem_decode(key_pem)?;
     let key: PrivateKeyDer<'static> = if key_pem.contains("BEGIN EC PRIVATE KEY") {
-        PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(key_der))
+        PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(crate::identity::sec1_for_tls(key_der)?))
     } else if key_pem.contains("BEGIN RSA PRIVATE KEY") {
         PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key_der))
     } else if key_pem.contains("BEGIN PRIVATE KEY") {
@@ -634,6 +634,19 @@ fn server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>> {
         .map_err(|e| Error::Io(format!("tls certificate/key rejected: {e}")))?;
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(config))
+}
+
+#[test]
+fn tls_loads_leading_zero_identity() {
+    use crate::identity::{build_cert_der, cert_pem_encode, key_pem_encode};
+
+    let mut scalar = [0x11; 32];
+    scalar[0] = 0;
+    let cert = cert_pem_encode(&build_cert_der(&scalar, "tls-test", 1, 1_700_000_000).unwrap());
+    let key = key_pem_encode(&scalar).unwrap();
+    server_config(&cert, &key).expect("fixed-width SEC1 identity must load");
+    let other_key = key_pem_encode(&[0x22; 32]).unwrap();
+    assert!(server_config(&cert, &other_key).is_err());
 }
 
 /// 阻塞完成 TLS 握手(socket 此时为阻塞模式且已设超时),

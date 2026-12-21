@@ -156,8 +156,8 @@ fn facade_start_auto_migrates_and_reports_in_engine_info() {
     let dir = temp_dir("facade");
     let (enc, plain) = seed_legacy_vault(&dir);
     let handle = facade_create(&format!(
-        r#"{{"dataDir":"{}","deviceName":"Facade"}}"#,
-        dir.display()
+        r#"{{"dataDir":{},"deviceName":"Facade"}}"#,
+        Value::str(dir.to_string_lossy()).to_json()
     ));
     assert_eq!(std::fs::read(&plain).unwrap(), b"\xff\xd8fake-jpeg");
     assert!(!enc.exists());
@@ -182,8 +182,8 @@ fn facade_explicit_use_vault_keeps_llenc() {
     let dir = temp_dir("facade-vault");
     let (enc, plain) = seed_legacy_vault(&dir);
     let handle = facade_create(&format!(
-        r#"{{"dataDir":"{}","deviceName":"Facade","useVault":true}}"#,
-        dir.display()
+        r#"{{"dataDir":{},"deviceName":"Facade","useVault":true}}"#,
+        Value::str(dir.to_string_lossy()).to_json()
     ));
     assert!(enc.exists(), "显式 useVault 不自动迁移");
     assert!(!plain.exists());

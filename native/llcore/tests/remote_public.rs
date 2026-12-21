@@ -88,8 +88,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn config(dir: &PathBuf, name: &str, rendezvous_url: &str) -> String {
     format!(
-        r#"{{"dataDir":"{}","deviceName":"{}","deviceModel":"test","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false,"rendezvousUrl":"{}"}}}}"#,
-        dir.display(),
+        r#"{{"dataDir":{},"deviceName":"{}","deviceModel":"test","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false,"rendezvousUrl":"{}"}}}}"#,
+        Value::str(dir.to_string_lossy()).to_json(),
         name,
         rendezvous_url
     )
@@ -857,12 +857,12 @@ fn dual_engine_public_remote_via_public_relay() {
     let host_dir = temp_dir("public-host");
     let ctrl_dir = temp_dir("public-ctrl");
     let host_handle = create(&format!(
-        r#"{{"dataDir":"{}","deviceName":"public-host","deviceModel":"test","useVault":false}}"#,
-        host_dir.display()
+        r#"{{"dataDir":{},"deviceName":"public-host","deviceModel":"test","useVault":false}}"#,
+        Value::str(host_dir.to_string_lossy()).to_json()
     ));
     let ctrl_handle = create(&format!(
-        r#"{{"dataDir":"{}","deviceName":"public-ctrl","deviceModel":"test","useVault":false}}"#,
-        ctrl_dir.display()
+        r#"{{"dataDir":{},"deviceName":"public-ctrl","deviceModel":"test","useVault":false}}"#,
+        Value::str(ctrl_dir.to_string_lossy()).to_json()
     ));
 
     // 被控 publicEnable 发码 + 别名注册。

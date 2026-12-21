@@ -2057,7 +2057,7 @@ impl RemoteHost {
         (cap, perm)
     }
 
-    fn reject_outcome(
+    pub(crate) fn reject_outcome(
         &mut self,
         now_ms: i64,
         req: &RemoteRequest,
@@ -2504,7 +2504,7 @@ impl RemoteHost {
         ))
     }
 
-    fn expire_pending(&mut self, now_ms: i64) -> HostOutcome {
+    pub(crate) fn expire_pending(&mut self, now_ms: i64) -> HostOutcome {
         let expired = matches!(&self.pending, Some(p) if now_ms >= p.deadline_ms);
         if !expired {
             return HostOutcome::default();

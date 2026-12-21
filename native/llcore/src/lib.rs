@@ -6,10 +6,10 @@
 //!
 //! 阶段 1 骨架:生成身份密钥对 → 签名 → 验签、公钥派生、身份 ID。
 //! 阶段 2:身份文件/证书(identity)、SecureCodec/FileVault/LLBK/
-//! 令牌轮换(crypto)、OOB LLB/LLT/Base45/QR(oob),与 Dart 现版
-//! 逐字节兼容,金标向量见 tests/golden/vectors.json。
-//! 阶段 3:SQLite store 层(store,rusqlite bundled),与 Dart Store
-//! 同库互读,样本库见 tests/golden/store_sample.db。
+//! 令牌轮换(crypto)、OOB LLB/LLT/Base45/QR(oob)，
+//! 回归向量见 tests/golden/vectors.json。
+//! 阶段 3:SQLite store 层(store,rusqlite bundled)，
+//! 迁移样本见 tests/golden/store_sample.sql。
 //! 阶段 4:sync 同步引擎(sync,sans-IO)+ 手写 protobuf 编解码
 //! (proto,与 Dart 生成代码逐字节兼容),金标见
 //! tests/golden/sync_vectors.json。

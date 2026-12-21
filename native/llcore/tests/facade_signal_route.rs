@@ -87,8 +87,8 @@ fn config(dir: &PathBuf, name: &str) -> String {
 
 fn config_enc(dir: &PathBuf, name: &str, encrypt: bool) -> String {
     format!(
-        r#"{{"dataDir":"{}","deviceName":"{}","deviceModel":"test","transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false,"heartbeatIntervalMs":2000,"encryptFilesAtRest":{encrypt}}}}}"#,
-        dir.display(),
+        r#"{{"dataDir":{},"deviceName":"{}","deviceModel":"test","transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false,"heartbeatIntervalMs":2000,"encryptFilesAtRest":{encrypt}}}}}"#,
+        Value::str(dir.to_string_lossy()).to_json(),
         name
     )
 }
@@ -438,9 +438,9 @@ fn multi_file_send_progress_done_for_last_file() {
         let out = call(
             p.a,
             &format!(
-                r#"{{"method":"transfer.sendFile","peerId":"{}","path":"{}"}}"#,
+                r#"{{"method":"transfer.sendFile","peerId":"{}","path":{}}}"#,
                 p.id_b,
-                src.display()
+                Value::str(src.to_string_lossy()).to_json()
             ),
         );
         let msg = out.get("message").unwrap();
@@ -570,9 +570,9 @@ fn receive_defaults_plaintext_and_forward_works() {
     let out = call(
         p.a,
         &format!(
-            r#"{{"method":"transfer.sendFile","peerId":"{}","path":"{}"}}"#,
+            r#"{{"method":"transfer.sendFile","peerId":"{}","path":{}}}"#,
             p.id_b,
-            src.display()
+            Value::str(src.to_string_lossy()).to_json()
         ),
     );
     let msg_id = s(out.get("message").unwrap(), "msgId").to_string();
@@ -655,9 +655,9 @@ fn vault_encrypted_receive_then_migrate_to_plaintext() {
     let out = call(
         p.a,
         &format!(
-            r#"{{"method":"transfer.sendFile","peerId":"{}","path":"{}"}}"#,
+            r#"{{"method":"transfer.sendFile","peerId":"{}","path":{}}}"#,
             p.id_b,
-            src.display()
+            Value::str(src.to_string_lossy()).to_json()
         ),
     );
     let msg_id = s(out.get("message").unwrap(), "msgId").to_string();
@@ -679,8 +679,8 @@ fn vault_encrypted_receive_then_migrate_to_plaintext() {
     let export = call(
         p.b,
         &format!(
-            r#"{{"method":"transfer.vaultDecryptExport","path":"{}"}}"#,
-            enc_path
+            r#"{{"method":"transfer.vaultDecryptExport","path":{}}}"#,
+            Value::str(enc_path.clone()).to_json()
         ),
     );
     assert_eq!(export.get("ok"), Some(&Value::Bool(true)), "{}", export.to_json());

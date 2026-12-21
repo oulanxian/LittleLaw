@@ -20,7 +20,11 @@ use llcore::json::{self, Value};
 fn create(config: &str) -> *mut c_void {
     let mut handle: *mut c_void = ptr::null_mut();
     let code = unsafe { llcore_engine_create(config.as_ptr(), config.len(), &mut handle) };
-    assert_eq!(code, 0, "engine create failed: {config}");
+    assert_eq!(
+        code, 0,
+        "engine create failed: {config}: {}",
+        llcore::error::last_error_message()
+    );
     assert!(!handle.is_null());
     handle
 }
@@ -89,8 +93,8 @@ fn free_udp_port() -> u16 {
 
 fn config(dir: &PathBuf, name: &str, discovery_port: u16, target_port: u16) -> String {
     format!(
-        r#"{{"dataDir":"{}","deviceName":"{}","deviceModel":"test","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryPort":{},"discoveryTargets":["127.0.0.1:{}"],"announceIntervalMs":500,"scanIntervalMs":5000,"heartbeatIntervalMs":2000}}}}"#,
-        dir.display(),
+        r#"{{"dataDir":{},"deviceName":"{}","deviceModel":"test","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryPort":{},"discoveryTargets":["127.0.0.1:{}"],"announceIntervalMs":500,"scanIntervalMs":5000,"heartbeatIntervalMs":2000}}}}"#,
+        Value::str(dir.to_string_lossy()).to_json(),
         name,
         discovery_port,
         target_port
@@ -242,8 +246,8 @@ fn facade_transport_discovery_pair_message_and_queued_redelivery() {
     let file_out = call(
         a,
         &format!(
-            r#"{{"method":"transfer.sendFile","peerId":"{id_b}","path":"{}"}}"#,
-            src.display()
+            r#"{{"method":"transfer.sendFile","peerId":"{id_b}","path":{}}}"#,
+            Value::str(src.to_string_lossy()).to_json()
         ),
     );
     let file_msg_id = file_out
@@ -534,8 +538,8 @@ fn config_rv(dir: &PathBuf, name: &str, rendezvous_url: Option<&str>) -> String 
         .map(|u| format!(r#","rendezvousUrl":"{u}""#))
         .unwrap_or_default();
     format!(
-        r#"{{"dataDir":"{}","deviceName":"{}","deviceModel":"test","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false{rv}}}}}"#,
-        dir.display(),
+        r#"{{"dataDir":{},"deviceName":"{}","deviceModel":"test","useVault":false,"transport":{{"enabled":true,"grpcPort":0,"bindIp":"127.0.0.1","discoveryEnabled":false{rv}}}}}"#,
+        Value::str(dir.to_string_lossy()).to_json(),
         name
     )
 }
@@ -570,16 +574,15 @@ fn facade_transport_remote_signal_true_routed() {
         s(&info_a, "deviceId").to_string(),
         s(&info_b, "deviceId").to_string(),
     );
-    // 已配对入账(共享令牌+真指纹);send_signal 冲刷时
-    // 令牌表跟随 store,无需重启。
-    upsert_peer(a, &id_b, "远控B", s(&info_b, "fingerprint"));
-    upsert_peer(b, &id_a, "远控A", s(&info_a, "fingerprint"));
     wait_for("中转双连", Duration::from_secs(10), || {
         [a, b].iter().all(|h| {
             call(*h, r#"{"method":"engine.info"}"#).get("rendezvousConnected")
                 == Some(&Value::Bool(true))
         })
     });
+    // 先连中转再入账，验证接收方在首次主动发信前也能处理新设备。
+    upsert_peer(a, &id_b, "远控B", s(&info_b, "fingerprint"));
+    upsert_peer(b, &id_a, "远控A", s(&info_a, "fingerprint"));
 
     // A 申请协助:transport 模式真路由,transportRouted=true。
     let out = call(
@@ -828,8 +831,8 @@ fn identity_auto_name_adopted_from_shell() {
     let dir = temp_dir("name-adopt");
     let cfg = |name: &str, model: &str| {
         format!(
-            r#"{{"dataDir":"{}","deviceName":"{name}","deviceModel":"{model}","useVault":false}}"#,
-            dir.display()
+            r#"{{"dataDir":{},"deviceName":"{name}","deviceModel":"{model}","useVault":false}}"#,
+            Value::str(dir.to_string_lossy()).to_json()
         )
     };
     let h = create(&cfg("苹果-Unknown", "Unknown"));

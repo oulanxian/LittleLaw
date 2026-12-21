@@ -110,7 +110,7 @@ int llcore_cert_device_id(const uint8_t *cert_der, size_t cert_der_len,
 int llcore_sas_pin(const uint8_t *fingerprint_a64,
                    const uint8_t *fingerprint_b64, uint8_t *out6);
 
-/* 私钥标量 -> SEC1 PEM。变长输出三元组。 */
+/* 私钥标量 -> SEC1 PEM。标量保留 32 字节，变长输出三元组。 */
 int llcore_key_pem_encode(const uint8_t *priv32, uint8_t *out, size_t out_cap,
                           size_t *out_len);
 
@@ -717,10 +717,11 @@ void llcore_engine_close(llcore_engine_t *handle);
  *       password?,reason?,nowMs?}->{state:"requesting",signals,
  *       frames,transportRouted,queuedSignals}
  *       (peerId 须已配对;input=false 申请 viewOnly)
- *     remote.respond{peerId,accept,permissions{view,input,
+ *     remote.respond{peerId,requestKey?,accept,permissions{view,input,
  *       clipboard,file},nowMs?}->{state,accepted,signals,...}
- *       (无待授权/peerId 不符报错;accept 按 permissions 收紧
- *       授予,input=false 降 viewOnly)
+ *       (新客户端须原样回传 pendingRequest.requestKey 十进制字符串，
+ *       避免 JSON 数值精度丢失。无待授权或请求不匹配时报错。
+ *       以 accepted 和 session.permissions 为准，input=false 仅查看。)
  *     remote.end{peerId,nowMs?}->{ended,state,signals,...}
  *       (主控取消/断开、被控一键断开、待授权时等价拒绝;幂等)
  *     remote.sendInput{peerId,event{kind:"pointerDown"|

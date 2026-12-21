@@ -50,14 +50,11 @@ UTF-8 指针+长度,变长输出走 (out, out_cap, out_len) 三元组
   `llcore_store_call` JSON 方法分发(peers/messages/ops/groups/
   unpair outbox 全 CRUD,方法表见 llcore.h)。句柄是 ABI 唯一所有权
   转移;store_call 有副作用,探长后须同请求连续重试(回放缓存结果,
-  不重复执行)。Rust 侧 `llcore::store::Store` 与 Dart Store 同库
-  互读:基础 DDL + 增量迁移顺序/回填原样复刻,单连接 Mutex 等价
-  Dart 同步语义。样本库 `llcore/tests/golden/store_sample.db` 由
-  `core/tool/gen_store_sample.dart` 用现版 Dart Store 生成
-  (须 `dart run`,sqlite3 走 native assets hook)。
+  不重复执行)。仓库内的 `llcore/tests/golden/store_sample.sql`
+  由 Rust 测试直接载入临时 SQLite 库，运行测试无需 Dart。
 - 证书/私钥:`llcore_cert_build/pem_encode/pem_decode/fingerprint/
   public_key/device_id`、`llcore_sas_pin`、`llcore_key_pem_encode/parse`
-  (SEC1 写、SEC1/PKCS#8 读)
+  (SEC1 定长写、SEC1/PKCS#8 读)。新身份写入 32 字节 P-256 标量，旧版 Rust 省略前导零的身份仍可加载。
 - 身份文件:`llcore_identity_load_or_create`(三文件原子写,JSON 输出)、
   `llcore_identity_rename`
 - 加密:`llcore_ecdh`、`llcore_sign_digest`、`llcore_token_rotate`、
@@ -67,7 +64,7 @@ UTF-8 指针+长度,变长输出走 (out, out_cap, out_len) 三元组
   进出)、`llcore_lan_oob_encode/decode`(LLT1)、`llcore_base45_*`、
   `llcore_qr_split/parse_frame/reassemble`(LLQ3 写、LLQ2 兼容读)
 
-字节格式与 Dart 现版逐字节兼容,由金标向量冻结:
+旧格式回归测试使用仓库内已有向量，新写入的私钥统一使用定长编码。
 `core/tool/gen_golden.dart` 用现 Dart core + 固定种子生成
 `llcore/tests/golden/vectors.json`(生成时 Dart 解码侧回读自验),
 `llcore/tests/golden.rs` 校验 Rust 解 Dart 产物与 Rust 产物一致性

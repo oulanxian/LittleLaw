@@ -1705,6 +1705,11 @@ fn dispatch_live(engine: &Engine, module: &str, name: &str, v: &Value) -> Result
         // 节点连接为准,避免双连接读到未提交快照差异)。
         // peer 列表/详情额外注入 route/routeLabel(实际链路)。
         ("store", "allPeers") | ("store", "getPeer") => Ok(peers_with_route(engine, name, v)),
+        ("store", "upsertPeer" | "removePeer") => {
+            let result = crate::store_ffi::dispatch(&node.store(), &rewritten(v, name))?;
+            node.refresh_rendezvous_peers();
+            Ok(result)
+        }
         ("store", _) => crate::store_ffi::dispatch(&node.store(), &rewritten(v, name)),
         // 纯函数/无状态方法放行既有 sans-IO 分发。
         ("discovery", "parseAnnounce")
@@ -3676,6 +3681,23 @@ impl RemoteFacade {
 
     fn queue_messages(&mut self, to_peer_id: &str, messages: &[RemoteMessage]) {
         for msg in messages {
+            // 离线期间用户撤回/超时：重连不能先弹旧申请再发取消。
+            if let RemoteMessage::End(end) = msg {
+                self.outbox.retain(|(to, payload, channel)| {
+                    if *channel != SignalChannel::Paired || to != to_peer_id || !is_remote_signal(payload) {
+                        return true;
+                    }
+                    let queued = payload.get("messageBase64").and_then(Value::as_str)
+                        .and_then(|s| base64_decode(s).ok())
+                        .and_then(|bytes| RemoteMessage::decode(&bytes).ok());
+                    match queued {
+                        Some(RemoteMessage::Request(_)) => false,
+                        Some(RemoteMessage::Input(input)) => input.session_id != end.session_id,
+                        Some(RemoteMessage::KeepAlive(ping)) => ping.session_id != end.session_id,
+                        _ => true,
+                    }
+                });
+            }
             match remote_signal_payload(msg) {
                 Ok(payload) => {
                     self.outbox.push((
@@ -3799,8 +3821,9 @@ fn parse_permissions(v: Option<&Value>) -> (bool, Permissions) {
     (input, perms)
 }
 
-fn permissions_json(p: Permissions) -> Value {
+fn permissions_json(p: Permissions, capability: Capability) -> Value {
     obj(vec![
+        ("input", bv(capability.allows_input())),
         ("view", bv(true)),
         (
             "clipboard",
@@ -3866,7 +3889,7 @@ fn session_json(info: &SessionInfo, peer_id: Option<&str>) -> Value {
         ("peerName", sv(&info.peer_name)),
         ("peerFingerprint", sv(&info.peer_fingerprint)),
         ("capability", sv(capability_str(info.capability))),
-        ("permissions", permissions_json(info.permissions)),
+        ("permissions", permissions_json(info.permissions, info.capability)),
         ("startedMs", iv(info.started_ms)),
         ("unattended", bv(info.unattended)),
         ("safetyCode", sv(&info.safety_code)),
@@ -4131,16 +4154,17 @@ fn host_event_json(engine: &Engine, remote: &RemoteFacade, event: &HostEvent) ->
             ("shortFingerprint", sv(&p.short_fingerprint)),
             ("safetyCode", sv(&p.safety_code)),
             ("requestId", uv(p.request.request_id)),
+            ("requestKey", sv(&p.request.request_id.to_string())),
             (
                 "requestedCapability",
                 sv(capability_str(p.request.requested_capability)),
             ),
             (
                 "requestedPermissions",
-                permissions_json(p.request.requested_permissions),
+                permissions_json(p.request.requested_permissions, p.request.requested_capability),
             ),
             ("capability", sv(capability_str(p.granted_capability))),
-            ("permissions", permissions_json(p.granted_permissions)),
+            ("permissions", permissions_json(p.granted_permissions, p.granted_capability)),
             ("reason", sv(&p.request.reason)),
             ("deadlineMs", iv(p.deadline_ms)),
         ]),
@@ -4499,19 +4523,50 @@ fn handle_remote_signal(
     };
     let mut events = Vec::new();
     if to_host {
-        if matches!(msg, RemoteMessage::Request(_)) {
-            remote.host_peer_id = Some(from_peer_id.to_string());
+        // 先向旧申请人回超时，避免 on_request 把旧 Reject 发给新设备。
+        if let RemoteMessage::Request(req) = &msg {
+            let expired = remote.host.expire_pending(now);
+            if let Some(peer) = remote.host_peer_id.clone() {
+                remote.queue_messages(&peer, &expired.send);
+            }
+            for e in &expired.events {
+                events.push(host_event_json(engine, &remote, e));
+                remote.host_peer_id = None;
+            }
+            // 三端只有一个远控窗口。主控侧请求期间也不能切换为被控。
+            if !remote.controller.is_idle() {
+                let busy = remote.host.reject_outcome(now, req, remote::RejectReason::Busy, "busy");
+                remote.queue_messages(from_peer_id, &busy.send);
+                return events;
+            }
         }
         let out = remote.host.on_message(&auth_fp, msg, now);
         for e in &out.events {
+            // 仅状态机确认进入待授权或已连接时绑定；Busy 等拒绝不改当前对象。
+            if matches!(e, HostEvent::RequestReceived(_) | HostEvent::SessionStarted(_)) {
+                remote.host_peer_id = Some(from_peer_id.to_string());
+            }
             events.push(host_event_json(engine, &remote, e));
-            if matches!(e, HostEvent::SessionEnded { .. }) {
+            if matches!(e, HostEvent::SessionEnded { .. } | HostEvent::RequestCancelled { .. }) {
                 remote.host_peer_id = None;
             }
         }
         remote.queue_messages(from_peer_id, &out.send);
     } else {
+        let waiting = remote.controller.is_waiting();
         let out = remote.controller.on_message(&auth_fp, msg, now);
+        // 手动投递成功后回执已到，撤掉同一对端尚在重试的申请。
+        if waiting && !remote.controller.is_waiting() {
+            remote.outbox.retain(|(to, payload, channel)| {
+                if *channel != SignalChannel::Paired || to != from_peer_id || !is_remote_signal(payload) {
+                    return true;
+                }
+                !matches!(payload.get("messageBase64").and_then(Value::as_str)
+                    .and_then(|s| base64_decode(s).ok())
+                    .and_then(|bytes| RemoteMessage::decode(&bytes).ok()),
+                    Some(RemoteMessage::Request(_)))
+            });
+        }
         for e in &out.events {
             events.push(controller_event_json(engine, &remote, e));
             if matches!(
@@ -4707,10 +4762,10 @@ fn public_event_json(engine: &Engine, remote: &RemoteFacade, event: &PublicEvent
             ),
             (
                 "requestedPermissions",
-                permissions_json(pending.request.requested_permissions),
+                permissions_json(pending.request.requested_permissions, pending.request.requested_capability),
             ),
             ("capability", sv(capability_str(pending.granted_capability))),
-            ("permissions", permissions_json(pending.granted_permissions)),
+            ("permissions", permissions_json(pending.granted_permissions, pending.granted_capability)),
             ("reason", sv(&pending.request.reason)),
             ("deadlineMs", iv(pending.deadline_ms)),
             ("clickRequired", bv(*click_required)),
@@ -4865,6 +4920,7 @@ fn public_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
             match host.pending_request() {
                 Some(p) => obj(vec![
                     ("requestId", uv(p.request.request_id)),
+                    ("requestKey", sv(&p.request.request_id.to_string())),
                     ("peerName", sv(&p.request.controller_name)),
                     ("peerFingerprint", sv(&p.request.controller_fingerprint)),
                     ("safetyCode", sv(&p.safety_code)),
@@ -4958,7 +5014,7 @@ fn remote_tick(engine: &Engine, now: i64) -> Vec<Value> {
     }
     for e in &host_out.events {
         events.push(host_event_json(engine, &remote, e));
-        if matches!(e, HostEvent::SessionEnded { .. }) {
+        if matches!(e, HostEvent::SessionEnded { .. } | HostEvent::RequestExpired { .. }) {
             remote.host_peer_id = None;
         }
     }
@@ -5334,6 +5390,7 @@ fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
             match remote.host.pending_request() {
                 Some(p) => obj(vec![
                     ("requestId", uv(p.request.request_id)),
+                    ("requestKey", sv(&p.request.request_id.to_string())),
                     (
                         "peerId",
                         remote
@@ -5356,7 +5413,7 @@ fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
                     ),
                     (
                         "requestedPermissions",
-                        permissions_json(p.request.requested_permissions),
+                        permissions_json(p.request.requested_permissions, p.request.requested_capability),
                     ),
                     ("reason", sv(&p.request.reason)),
                 ]),
@@ -5493,6 +5550,9 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             {
                 return Err(Error::Arg("public remote controller busy"));
             }
+            if remote.host.pending_request().is_some() || remote.host.session_info().is_some() {
+                return Err(Error::Arg("remote host busy"));
+            }
             let out = remote.controller.request(&fingerprint, options, now)?;
             remote.controller_peer_id = Some(peer_id.clone());
             let events: Vec<Value> = out
@@ -5520,20 +5580,19 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 .host
                 .pending_request()
                 .ok_or(Error::Arg("no pending remote request"))?;
-            if let Some(peer_id) = &peer_id {
-                let pending_peer =
-                    peer_id_of_fingerprint(engine, &pending.request.controller_fingerprint);
-                if pending_peer.as_deref() != Some(peer_id.as_str())
-                    && remote.host_peer_id.as_deref() != Some(peer_id.as_str())
-                {
-                    return Err(Error::Arg("remote respond peerId mismatch"));
+            let to_peer = remote.host_peer_id.clone()
+                .ok_or(Error::Arg("pending request peer unknown"))?;
+            if peer_id.as_ref().is_some_and(|id| id != &to_peer)
+                || resolve_peer(engine, &to_peer)?.0 != pending.request.controller_fingerprint
+            {
+                return Err(Error::Arg("remote respond peerId mismatch"));
+            }
+            // 数字 requestId 在旧 JSON 桥中可能被截断，额外传递十进制字符串。
+            if let Some(key) = v.get("requestKey") {
+                if key.as_str() != Some(pending.request.request_id.to_string().as_str()) {
+                    return Err(Error::Arg("remote request changed"));
                 }
             }
-            let to_peer = remote
-                .host_peer_id
-                .clone()
-                .or_else(|| peer_id_of_fingerprint(engine, &pending.request.controller_fingerprint))
-                .ok_or(Error::Arg("pending request peer unknown"))?;
             let out = if accept {
                 // 按壳 permissions 收紧授予:input=false 降
                 // ViewOnly,剪贴板/文件按开关;accept 时复核。
@@ -5555,7 +5614,8 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             } else {
                 remote.host.reject(now)?
             };
-            if !accept {
+            let accepted = out.events.iter().any(|e| matches!(e, HostEvent::SessionStarted(_)));
+            if !accepted {
                 remote.host_peer_id = None;
             }
             let events: Vec<Value> = out
@@ -5568,7 +5628,7 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 engine,
                 &mut remote,
                 events,
-                vec![("peerId", sv(&to_peer)), ("accepted", bv(accept))],
+                vec![("peerId", sv(&to_peer)), ("accepted", bv(accepted))],
             ))
         }
         "end" => {
@@ -5609,7 +5669,9 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 }
                 remote.host_peer_id = None;
                 ended = true;
-            } else if remote.host.pending_request().is_some() {
+            } else if remote.host.pending_request().is_some()
+                && peer_id.as_ref().map_or(true, |id| remote.host_peer_id.as_ref() == Some(id))
+            {
                 let out = remote.host.reject(now)?;
                 if let Some(to) = remote.host_peer_id.clone() {
                     remote.queue_messages(&to, &out.send);
@@ -9307,6 +9369,11 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                         "transport 模式运行中不能立即恢复(会换掉正在用的数据库),请用默认 onRestart 模式并重启应用",
                     ));
                 }
+                if let Err(err) = engine.store.detach_for_restore() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Ok(backup_error_outcome(&format!("无法关闭当前数据库: {err}")));
+                }
+                *lock(&engine.restart_required) = true;
                 let outcome = apply_staged_restore(&data_dir, &staging);
                 if !outcome.keep_staging {
                     let _ = std::fs::remove_dir_all(&staging);
@@ -9318,9 +9385,6 @@ fn dispatch_backup(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     message: outcome.message.clone(),
                     at_ms: now_ms(),
                 });
-                // 无论恢复成功或已回滚,本引擎的身份/DB
-                // 连接都已与磁盘不一致:毒化,壳须退出重启。
-                *lock(&engine.restart_required) = true;
                 return Ok(empty_outcome(vec![
                     ("ok", bv(outcome.applied)),
                     ("restored", bv(outcome.applied)),
@@ -9426,8 +9490,8 @@ mod remote_facade_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         build_engine(&format!(
-            r#"{{"dataDir":"{}","deviceName":"{name}"}}"#,
-            dir.display()
+            r#"{{"dataDir":{},"deviceName":"{name}"}}"#,
+            Value::str(dir.to_string_lossy()).to_json()
         ))
         .unwrap()
     }
@@ -9513,6 +9577,82 @@ mod remote_facade_tests {
             }
         }
         events
+    }
+
+    fn request_remote(from: &Engine, to: &Engine, now: i64) -> Value {
+        call(from, &obj(vec![
+            ("method", sv("remote.request")),
+            ("peerId", sv(&to.identity.device_id)),
+            ("nowMs", iv(now)),
+            ("permissions", obj(vec![("input", bv(true)), ("clipboard", bv(true))])),
+        ]).to_json())
+    }
+
+    #[test]
+    fn remote_busy_peer_cannot_replace_pending_or_active_peer() {
+        let a = temp_engine("ctrl", "Alice");
+        let b = temp_engine("host", "Bob");
+        let c = temp_engine("other", "Carol");
+        pair_up(&a, &b);
+        pair_up(&c, &b);
+        let request = request_remote(&a, &b, 100);
+        let events = deliver(&a, &b, &request, 101);
+        assert!(has_type(&events, "remoteRequested"));
+        let other = request_remote(&c, &b, 110);
+        assert!(has_type(&deliver(&c, &b, &other, 111), "remoteRejected"));
+        let state = || call(&b, r#"{"method":"remote.state"}"#).get("remote").unwrap().clone();
+        let pending = state().get("pendingRequest").unwrap().clone();
+        assert_eq!(pending.get("peerId"), Some(&sv(&a.identity.device_id)));
+        assert_eq!(pending.get("requestedPermissions").unwrap().get("input"), Some(&bv(true)));
+        assert_eq!(pending.get("requestKey"), events[0].get("requestKey"));
+        let respond = |peer: &Engine, key: Value| {
+            dispatch(&b, &obj(vec![
+                ("method", sv("remote.respond")), ("peerId", sv(&peer.identity.device_id)),
+                ("requestKey", key), ("accept", bv(true)), ("nowMs", iv(200)),
+                ("permissions", obj(vec![("input", bv(true)), ("clipboard", bv(false))])),
+            ]).to_json())
+        };
+        let key = pending.get("requestKey").unwrap().clone();
+        assert!(respond(&c, key.clone()).is_err());
+        assert!(respond(&a, sv("stale")).is_err());
+        let end = call(&b, &obj(vec![
+            ("method", sv("remote.end")), ("peerId", sv(&c.identity.device_id)),
+        ]).to_json());
+        assert_eq!(end.get("ended"), Some(&bv(false)));
+        let accepted = respond(&a, key).unwrap();
+        assert_eq!(accepted.get("accepted"), Some(&bv(true)));
+        assert!(has_type(&deliver(&b, &a, &accepted, 201), "remoteAccepted"));
+        let other = request_remote(&c, &b, 300);
+        deliver(&c, &b, &other, 301);
+        let active = state();
+        assert_eq!(active.get("peerId"), Some(&sv(&a.identity.device_id)));
+        let perms = active.get("hostSession").unwrap().get("permissions").unwrap();
+        assert_eq!(perms.get("input"), Some(&bv(true)));
+        assert_eq!(perms.get("clipboard"), Some(&bv(false)));
+        let controller = call(&a, r#"{"method":"remote.state"}"#);
+        assert_eq!(controller.get("remote").unwrap().get("controllerSession").unwrap()
+            .get("permissions"), Some(perms));
+    }
+
+    #[test]
+    fn remote_expired_and_cancelled_requests_clear_binding() {
+        let a = temp_engine("ctrl", "Alice");
+        let b = temp_engine("host", "Bob");
+        pair_up(&a, &b);
+        deliver(&a, &b, &request_remote(&a, &b, 100), 101);
+        let out = call(&b, r#"{"method":"remote.respond","accept":true,"nowMs":200000}"#);
+        assert_eq!(out.get("accepted"), Some(&bv(false)));
+        assert!(has_type(&events_of(&out), "remoteRequestExpired"));
+        assert_eq!(lock(&b.remote).host_peer_id, None);
+        deliver(&b, &a, &out, 200001);
+        deliver(&a, &b, &request_remote(&a, &b, 300000), 300001);
+        let out = call(&a, r#"{"method":"remote.end","nowMs":300002}"#);
+        assert!(lock(&a.remote).outbox.iter().all(|(_, payload, _)| {
+            let data = base64_decode(payload.get("messageBase64").unwrap().as_str().unwrap()).unwrap();
+            !matches!(RemoteMessage::decode(&data), Ok(RemoteMessage::Request(_)))
+        }));
+        deliver(&a, &b, &out, 300003);
+        assert_eq!(lock(&b.remote).host_peer_id, None);
     }
 
     #[test]
@@ -10600,8 +10740,8 @@ mod remote_facade_tests {
         assert_eq!(b.identity.device_id, id_b, "重启前身份不变");
         drop(b);
         let b2 = build_engine(&format!(
-            r#"{{"dataDir":"{}","deviceName":"Bob"}}"#,
-            b_dir.display()
+            r#"{{"dataDir":{},"deviceName":"Bob"}}"#,
+            Value::str(b_dir.to_string_lossy()).to_json()
         ))
         .unwrap();
         assert_eq!(b2.identity.device_id, id_a, "重启后身份已恢复为备份");
@@ -10634,8 +10774,8 @@ mod remote_facade_tests {
         assert_eq!(out.get("restartRequired"), Some(&Value::Bool(true)));
         drop(c);
         let c2 = build_engine(&format!(
-            r#"{{"dataDir":"{}","deviceName":"Carol"}}"#,
-            c_dir.display()
+            r#"{{"dataDir":{},"deviceName":"Carol"}}"#,
+            Value::str(c_dir.to_string_lossy()).to_json()
         ))
         .unwrap();
         assert_eq!(c2.identity.device_id, id_a);

@@ -1,7 +1,6 @@
-//! 阶段 3 store 测试:旧库直读(Dart 样本)/老 schema 升级/CRUD 语义。
-//! 样本由 core/tool/gen_store_sample.dart 用现版 Dart Store 生成。
+//! 用固定 SQL 样本验证旧库迁移、幂等性与 CRUD 语义。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use llcore::store::{Group, Message, Op, Peer, Store};
@@ -45,15 +44,12 @@ fn msg(id: &str, conv: &str, sender: &str, lamport: i64, at: i64) -> Message {
 // ---------------------------------------------------------- 旧库直读
 
 #[test]
-fn dart_sample_db_reads_and_migration_idempotent() {
-    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden/store_sample.db");
+fn sample_db_reads_and_migration_idempotent() {
     let path = temp_db("sample");
-    std::fs::copy(&sample, &path).unwrap();
-    // 样本时间戳随入库时间老化:打开前把墓碑/过期 op 的相对时间刷新
-    // 到"现在",断言不依赖样本生成日期。
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("golden/store_sample.sql")).unwrap();
+        // 按当前时间设置待清理数据，避免测试结果取决于样本日期。
         let now = llcore::store::now_ms();
         conn.execute(
             "UPDATE deleted_msgs SET at_ms=? WHERE msg_id='m-del'",

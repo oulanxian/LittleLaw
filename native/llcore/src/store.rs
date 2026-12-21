@@ -286,6 +286,19 @@ impl Store {
             .sql()
     }
 
+    /// 仅供离线引擎立即恢复使用。释放 SQLite 文件锁和 WAL 句柄后
+    /// 才能替换数据库；调用方此后必须拒绝业务调用直到重启。
+    pub(crate) fn detach_for_restore(&self) -> Result<()> {
+        let replacement = Connection::open_in_memory().sql()?;
+        let mut inner = self.lock();
+        let disk = std::mem::replace(&mut inner.conn, replacement);
+        if let Err((disk, err)) = disk.close() {
+            inner.conn = disk;
+            return Err(err).sql();
+        }
+        Ok(())
+    }
+
     /// 原子快照到新文件(VACUUM INTO):备份导出用,快照是
     /// 一致单文件,不受并发写入/WAL 残留影响。目标文件须
     /// 不存在(VACUUM INTO 拒绝覆盖),调用方先清临时路径。

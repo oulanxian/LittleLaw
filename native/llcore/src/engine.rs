@@ -3173,7 +3173,7 @@ struct WsFrame {
 }
 
 fn ws_write_frame(writer: &mut dyn Write, opcode: u8, payload: &[u8]) -> io::Result<()> {
-    let mut header = Vec::with_capacity(14);
+    let mut header = Vec::with_capacity(14 + payload.len());
     header.push(0x80 | opcode);
     let len = payload.len();
     if len < 126 {
@@ -3190,13 +3190,9 @@ fn ws_write_frame(writer: &mut dyn Write, opcode: u8, payload: &[u8]) -> io::Res
         mask = (now_ms() as u32).to_le_bytes();
     }
     header.extend_from_slice(&mask);
-    writer.write_all(&header)?;
-    let masked: Vec<u8> = payload
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ mask[i % 4])
-        .collect();
-    writer.write_all(&masked)
+    // 一次入队一整帧，避免帧头和载荷分别等待读锁。
+    header.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    writer.write_all(&header)
 }
 
 fn ws_read_exact(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<bool> {
@@ -3497,14 +3493,16 @@ fn ws_connect(
     if !accept_ok {
         return Err(Error::Io("ws handshake: bad Sec-WebSocket-Accept".into()));
     }
-    // 握手后读超时收紧到 200ms:读端与写转发线程共享传输流
-    // 的锁,短超时轮询让出锁,出站帧最多等一个读周期;半开
-    // 判定交给 rendezvous 状态机(45s 无帧判死后关 socket)。
-    let _ = shutdown_sock.set_read_timeout(Some(Duration::from_millis(200)));
-
-    // 写方向管道:转发线程独占 stream 的写,读端留给调用方。
-    // stream 本身 Read+Write 一体,拆分靠管道+转发线程:
-    // 调用方读 = stream 读(转发线程只写不读,需共享 stream)。
+    // Windows 上修改 try_clone 出的句柄不能保证原读句柄也使用短超时。
+    // 明文 WS 用独立写句柄；TLS 必须共享加密流，在实际读句柄上设置超时。
+    if !parsed.tls {
+        let writer = shutdown_sock.try_clone()
+            .map_err(|e| Error::io_ctx("clone ws writer", e))?;
+        let reader = WsReader { inner: Arc::new(Mutex::new(stream)) };
+        return Ok((Box::new(reader), Arc::new(Mutex::new(Box::new(writer))), shutdown_sock));
+    }
+    stream.socket().set_read_timeout(Some(Duration::from_millis(40)))
+        .map_err(|e| Error::io_ctx("set ws read timeout", e))?;
     let shared = Arc::new(Mutex::new(stream));
     let reader = WsReader {
         inner: shared.clone(),
@@ -3518,6 +3516,7 @@ fn ws_connect(
                 while let Ok(bytes) = pipe_rx.recv() {
                     let mut guard = shared.lock().unwrap();
                     if guard.write_all(&bytes).and_then(|_| guard.flush()).is_err() {
+                        let _ = guard.socket().shutdown(std::net::Shutdown::Both);
                         break;
                     }
                 }
@@ -3529,15 +3528,17 @@ fn ws_connect(
     Ok((Box::new(reader), writer, shutdown_sock))
 }
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+trait ReadWrite: Read + Write {
+    fn socket(&self) -> &TcpStream;
+}
+impl ReadWrite for TcpStream {
+    fn socket(&self) -> &TcpStream { self }
+}
+impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn socket(&self) -> &TcpStream { &self.sock }
+}
 
-/// WS 读端:与写转发线程共享同一传输流。读阻塞时持锁——写方向
-/// 会被读阻塞拖住是已知取舍:入帧间隔内读超时 90s 兜底,但
-/// 正常流量下服务端帧频繁(邮箱轮询 15s),写帧(hello/ack)
-/// 最多等一个读周期。为避免出站帧被长阻塞,读端用短超时
-/// 轮询:每次 read 前把 socket 读超时设为 200ms(TLS 层
-/// WouldBlock 以 TimedOut/WouldBlock 上抛,这里转成重试)。
+/// TLS 的读写共享同一个流，读超时后释放锁，让发送线程及时写入。
 struct WsReader {
     inner: Arc<Mutex<Box<dyn ReadWrite + Send>>>,
 }
@@ -4195,6 +4196,11 @@ impl Engine {
         } else {
             Err(Error::Io("rendezvous signal write failed".into()))
         }
+    }
+
+    /// 外部 store.* 直接维护配对信息时，接收方向也要立即更新令牌与订阅。
+    pub(crate) fn refresh_rendezvous_peers(&self) {
+        self.inner.sync_rendezvous_peers(true);
     }
 
     /// 经中转把配对应答引导包推回邀请方(受邀方扫码后自动

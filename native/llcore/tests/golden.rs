@@ -5,7 +5,7 @@
 //! 断言口径:
 //! - Rust 解 Dart 产物:全部金标必须可解/可验;
 //! - Rust 产物与 Dart 一致:确定性格式逐字节比对(证书 TBS/PEM 形态、
-//!   私钥 PEM、SecureCodec 固定 nonce、LLF2 固定 nonce、LLBK 固定
+//!   SecureCodec 固定 nonce、LLF2 固定 nonce、LLBK 固定
 //!   参数、LLT1、Base45、QR 固定 batch、ECDSA 消息签名 RFC6979);
 //!   证书签名在 Dart 侧为随机 k,按字段级比对 + 验签 + 指纹自洽校验;
 //! - LZMA 编码器实现不同,LLB3 不要求逐字节一致,要求互解一致
@@ -46,7 +46,7 @@ fn arr32(bytes: &[u8]) -> [u8; 32] {
 }
 
 #[test]
-fn identity_cert_and_key_byte_identical() {
+fn identity_certificate_and_fixed_width_key() {
     let v = vectors();
     let scalar = arr32(&hex(&v, &["identity", "private_scalar_hex"]));
     let device_id = s(&v, &["identity", "device_id"]);
@@ -87,22 +87,22 @@ fn identity_cert_and_key_byte_identical() {
         identity::key_pem_parse(&s(&v, &["identity", "key_pem"])).unwrap(),
         scalar
     );
-    // 小标量最小编码样本。
+    // 旧的短格式只要求能读取。新建身份与导出的密钥一律为 32 字节。
     let mut one = [0u8; 32];
     one[31] = 1;
-    assert_eq!(
-        identity::key_pem_encode(&one).unwrap(),
-        s(&v, &["identity", "scalar_one_key_pem"])
-    );
     let lead_zero = arr32(&hex(&v, &["identity", "scalar_lead_zero_hex"]));
-    assert_eq!(
-        identity::key_pem_encode(&lead_zero).unwrap(),
-        s(&v, &["identity", "scalar_lead_zero_key_pem"])
-    );
-    assert_eq!(
-        identity::key_pem_parse(&s(&v, &["identity", "scalar_lead_zero_key_pem"])).unwrap(),
-        lead_zero
-    );
+    for (field, expected) in [
+        ("scalar_one_key_pem", one),
+        ("scalar_lead_zero_key_pem", lead_zero),
+    ] {
+        let old = s(&v, &["identity", field]);
+        assert_eq!(identity::key_pem_parse(&old).unwrap(), expected);
+        let key = identity::key_pem_encode(&expected).unwrap();
+        let der = identity::pem_decode(&key).unwrap();
+        let fields = identity::Der::parse_full(&der).unwrap().children().unwrap();
+        assert_eq!(fields[1].content, &expected[..]);
+        assert_eq!(identity::key_pem_parse(&key).unwrap(), expected);
+    }
 
     // 指纹/SAS/解析字段。
     let fingerprint = s(&v, &["identity", "fingerprint_hex"]);
