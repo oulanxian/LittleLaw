@@ -40,6 +40,9 @@ data class SelfInfo(
     val vaultEnabled: Boolean = false,
 )
 
+val PeerInfo.supportsViewOnly: Boolean
+    get() = platform.equals("ios", ignoreCase = true) || platform.equals("ipados", ignoreCase = true)
+
 /** 已配对设备(store.allPeers 的子集;不带 token 进界面层)。 */
 data class PeerInfo(
     val deviceId: String,
@@ -170,6 +173,7 @@ data class PendingPairRequest(
 
 /** remote.state 的 remote 对象子集。 */
 data class RemoteStateInfo(
+    val sessionId: String = "",
     val state: String = "idle",
     val role: String = "",
     val peerId: String = "",
@@ -183,17 +187,16 @@ data class RemoteStateInfo(
     val permClipboard: Boolean = false,
     val permFile: Boolean = false,
     val pendingDeadlineMs: Long = 0,
+    val pending: RemoteIncoming? = null,
 )
 
 /** 待授权协助申请(remoteRequested 事件 / remote.state 回放)。 */
 data class RemoteIncoming(
+    val requestKey: String,
     val peerId: String,
     val peerName: String,
     val safetyCode: String = "",
     val reason: String = "",
-    /** 对方申请的权限(requestedPermissions);状态回放时内核
-     *  pendingRequest 不带权限,requestedKnown=false,弹窗按
-     *  本机默认开关预选并明示。 */
     val requestedInput: Boolean = false,
     val requestedClipboard: Boolean = true,
     val requestedFile: Boolean = true,
@@ -307,6 +310,8 @@ sealed interface EngineState {
 class EngineRepository(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // The fallback call is blocking. Preserve Down → Move → Up order on the IO pool.
+    private val inputDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     private val _state = MutableStateFlow<EngineState>(EngineState.Loading)
     val state: StateFlow<EngineState> = _state.asStateFlow()
@@ -351,8 +356,8 @@ class EngineRepository(context: Context) {
     /** 协助权限开关(随 remote.request/respond 的 permissions 发出,
      *  与 Qt 壳默认一致:操作关、剪贴板/文件开)。 */
     @Volatile var permInput: Boolean = false
-    @Volatile var permClipboard: Boolean = true
-    @Volatile var permFile: Boolean = true
+    @Volatile var permClipboard: Boolean = false
+    @Volatile var permFile: Boolean = false
 
     /** 通话媒体采集/播放(AudioRecord/AudioTrack/Camera2)。 */
     val callMedia = CallMediaController(appContext, this)
@@ -422,8 +427,8 @@ class EngineRepository(context: Context) {
         scope.launch { restartEngine() }
     }
 
-    fun consumeNotice() {
-        _notice.value = null
+    fun consumeNotice(text: String) {
+        _notice.compareAndSet(text, null)
     }
 
     private fun showNotice(text: String) {
@@ -711,58 +716,9 @@ class EngineRepository(context: Context) {
                     refreshCallState()
                     relevant = true
                 }
-                "remoteRequested" -> {
-                    val peerId = event.optString("peerId")
-                    val name = event.optString("peerName")
-                        .ifEmpty { peerNameOf(peerId) }
-                    val requested = event.optJSONObject(
-                        "requestedPermissions",
-                    ) ?: event.optJSONObject("permissions")
-                    // 邀请控制:被邀请设备按约发来请求控制时按
-                    // 预授权自动接受,不再弹授权窗;其余照常弹窗。
-                    val autoAccepted = tryAutoAcceptInvite(
-                        peerId = peerId,
-                        peerName = name,
-                        requestedKnown = requested != null,
-                        requestedInput =
-                            requested?.optBoolean("input") ?: false,
-                        requestedClipboard =
-                            requested?.optBoolean("clipboard") ?: false,
-                        requestedFile =
-                            requested?.optBoolean("file") ?: false,
-                    )
-                    if (!autoAccepted) {
-                        appendRemoteLog(
-                            "收到 $name 的请求控制(请求操作你的屏幕),等待你授权",
-                        )
-                        if (!foreground) {
-                            notifyIfEnabled(
-                                NotificationPrefs.KEY_REMOTE,
-                                "请求控制",
-                                "「$name」请求操作你的屏幕,打开 LittleLaw 授权",
-                            )
-                        }
-                        _remoteAlert.value = RemoteIncoming(
-                            peerId = peerId,
-                            peerName = name,
-                            safetyCode = event.optString("safetyCode"),
-                            reason = event.optString("reason"),
-                            requestedInput =
-                                requested?.optBoolean("input") ?: permInput,
-                            requestedClipboard =
-                                requested?.optBoolean("clipboard")
-                                    ?: permClipboard,
-                            requestedFile =
-                                requested?.optBoolean("file") ?: permFile,
-                            requestedKnown = requested != null,
-                            deadlineMs = event.optLong("deadlineMs"),
-                        )
-                        // 壳侧第二道门:仅已配对设备进待授权(内核
-                        // 已卡,这里再卡一道,解绑后旧列表不放行)。
-                        registerRemoteGateRequest(peerId)
-                    }
-                    relevant = true
-                }
+                // 统一由 remote.state 恢复申请，避免重复事件或撤回后再弹。
+                "remoteRequested" -> relevant = true
+                "remoteRequestRejected" -> relevant = true
                 "remoteAccepted" -> {
                     _remoteAlert.value = null
                     remoteInputLogged = false
@@ -787,13 +743,14 @@ class EngineRepository(context: Context) {
                         "对方拒绝了协助请求" +
                             if (reason.isEmpty()) "" else ":$reason",
                     )
-                    showNotice(
-                        "对方拒绝了协助请求" +
-                            if (reason.isEmpty()) "" else ":$reason",
-                    )
+                    showNotice(when (event.optString("reason")) {
+                        "busy" -> "对方正在协助中，请稍后再试"
+                        "timeout" -> "申请已过期，对方未及时确认"
+                        else -> "对方拒绝了协助请求"
+                    })
                     relevant = true
                 }
-                "remoteEnded", "remoteRequestExpired", "remoteRequestRejected" -> {
+                "remoteEnded", "remoteRequestExpired" -> {
                     val message = event.optString("message")
                     appendRemoteLog(
                         "协助会话已结束" + if (message.isEmpty()) "" else ":$message",
@@ -1101,6 +1058,7 @@ class EngineRepository(context: Context) {
     private fun tryAutoAcceptInvite(
         peerId: String,
         peerName: String,
+        requestKey: String,
         requestedKnown: Boolean,
         requestedInput: Boolean,
         requestedClipboard: Boolean,
@@ -1129,7 +1087,7 @@ class EngineRepository(context: Context) {
                 "屏幕共享仍需你在被控界面经系统授权开启",
         )
         remoteRespond(
-            peerId, accept = true,
+            peerId, accept = true, requestKey = requestKey,
             input = grant.input,
             clipboard = grant.clipboard,
             file = grant.file,
@@ -1139,35 +1097,38 @@ class EngineRepository(context: Context) {
 
     private fun surfaceRemoteAlertIfNeeded(remote: RemoteStateInfo) {
         expireRemoteInviteIfNeeded()
-        // 事件没赶上时靠 remote.state 回放:邀请控制先按预授权
-        // 自动接受(申请权限明细未知,按预授权授予),其余弹窗不丢。
-        if (remote.state == "incoming" && remote.peerId.isNotEmpty() &&
-            tryAutoAcceptInvite(
-                peerId = remote.peerId,
-                peerName = remote.pendingPeerName
-                    .ifEmpty { peerNameOf(remote.peerId) },
-                requestedKnown = false,
-                requestedInput = false,
-                requestedClipboard = false,
-                requestedFile = false,
-            )
+        val gate = RemoteSessionController.gate.state
+        val bound = when (gate) {
+            is RemoteGate.State.Pending -> gate.peer.deviceId
+            is RemoteGate.State.Active -> gate.peer.deviceId
+            RemoteGate.State.Idle -> null
+        }
+        if (bound != null && (remote.role != "host" || remote.peerId != bound ||
+                remote.state !in listOf("incoming", "active") ||
+                (gate is RemoteGate.State.Active && remote.state != "active"))
         ) {
+            dragStart = null
+            RemoteSessionController.disconnect(appContext, "协助已结束")
+        }
+        val incoming = remote.pending
+        if (remote.state != "incoming" || incoming == null || incoming.peerId.isBlank()) {
+            _remoteAlert.value = null
             return
         }
-        if (_remoteAlert.value == null && remote.state == "incoming" &&
-            remote.peerId.isNotEmpty()
-        ) {
-            _remoteAlert.value = RemoteIncoming(
-                peerId = remote.peerId,
-                peerName = remote.pendingPeerName.ifEmpty { peerNameOf(remote.peerId) },
-                safetyCode = remote.pendingSafetyCode,
-                requestedInput = permInput,
-                requestedClipboard = permClipboard,
-                requestedFile = permFile,
-                requestedKnown = false,
-                deadlineMs = remote.pendingDeadlineMs,
+        if (_remoteAlert.value == incoming) return
+        if (tryAutoAcceptInvite(
+                incoming.peerId, incoming.peerName, incoming.requestKey,
+                incoming.requestedKnown, incoming.requestedInput,
+                incoming.requestedClipboard, incoming.requestedFile,
             )
-        }
+        ) return
+        registerRemoteGateRequest(incoming.peerId)
+        _remoteAlert.value = incoming
+        appendRemoteLog("收到 " + incoming.peerName + " 的协助请求")
+        if (!foreground) notifyIfEnabled(
+            NotificationPrefs.KEY_REMOTE, "远程协助",
+            incoming.peerName + " 请求查看你的屏幕，打开应用确认",
+        )
     }
 
     // ---- 动作(发送/配对/附件/协助);结果经 notice 回报 ----
@@ -1587,7 +1548,9 @@ class EngineRepository(context: Context) {
      * 本机是主控。transportRouted=false 表示中转未连、信令
      * 排队,如实标注,不假装已发出。
      */
-    fun remoteRequest(peer: PeerInfo) {
+    fun remoteRequest(peer: PeerInfo, viewOnly: Boolean = false) {
+        val onlyScreen = viewOnly || peer.supportsViewOnly
+        val action = if (onlyScreen) "查看屏幕" else "操作设备"
         val current = engineOrNotice() ?: return
         val ready = _state.value as? EngineState.Ready
         if (ready != null && ready.remote.state != "idle") {
@@ -1603,18 +1566,16 @@ class EngineRepository(context: Context) {
             return
         }
         remoteInputLogged = false
-        appendRemoteLog(
-            "向 ${peer.displayName} 发起请求控制(请求操作对方屏幕," +
-                "${peer.linkText})",
-        )
+        appendRemoteLog("向 ${peer.displayName} 申请$action（${peer.linkText}）")
         scope.launch {
             runCatching {
                 current.call(
                     "remote.request",
                     JSONObject()
                         .put("peerId", peer.deviceId)
-                        .put("permissions", requestedPermissionsJson())
-                        .put("reason", "请求控制:请求操作你的屏幕"),
+                        .put("permissions", if (onlyScreen) permissionsJson(false, false, false)
+                            else requestedPermissionsJson())
+                        .put("reason", if (onlyScreen) "申请仅查看你的屏幕" else "申请操作你的设备"),
                 )
             }.fold(
                 onSuccess = { outcome ->
@@ -1622,16 +1583,15 @@ class EngineRepository(context: Context) {
                     val routed = outcome.optBoolean("transportRouted", true)
                     val queued = outcome.optInt("queuedSignals")
                     appendRemoteLog(
-                        if (routed) "请求控制已发出,等待对方授权"
+                        if (routed) "申请已发出，等待对方确认"
                         else "中转未连接,请求控制信令已排队($queued 条),连上后自动发出",
                     )
                     refreshInternal()
                     showNotice(
                         if (routed) {
-                            "已向 ${peer.displayName} 发出请求控制," +
-                                "等待对方授权后即可操作对方屏幕"
+                            "已向 ${peer.displayName} 申请$action，等待对方确认"
                         } else {
-                            "请求控制已排队:中转未连接,连上后自动发出"
+                            "中转未连接，申请暂时排队"
                         },
                     )
                 },
@@ -1777,21 +1737,17 @@ class EngineRepository(context: Context) {
     fun remoteRespond(
         peerId: String,
         accept: Boolean,
+        requestKey: String,
         input: Boolean = permInput,
         clipboard: Boolean = permClipboard,
         file: Boolean = permFile,
     ) {
         val current = engineOrNotice() ?: return
-        if (accept) {
-            permInput = input
-            permClipboard = clipboard
-            permFile = file
-        }
         scope.launch {
             runCatching {
                 current.call(
                     "remote.respond",
-                    JSONObject()
+                    JSONObject().put("requestKey", requestKey)
                         .put("peerId", peerId)
                         .put("accept", accept)
                         .put(
@@ -1810,6 +1766,12 @@ class EngineRepository(context: Context) {
                     }
                     // 壳侧门控与内核授权同步:接受即批准 Pending
                     // (注入通道开启),拒绝即清门控。
+                    if (accept && !it.optBoolean("accepted")) {
+                        RemoteSessionController.deny()
+                        showNotice("申请已失效，未开始共享")
+                        refreshInternal()
+                        return@fold
+                    }
                     if (accept) {
                         RemoteSessionController.approve()
                     } else {
@@ -1833,7 +1795,8 @@ class EngineRepository(context: Context) {
                     appendRemoteLog(
                         "${if (accept) "接受协助" else "拒绝协助"}失败:${it.message}",
                     )
-                    showNotice("授权回应未发出:${it.message}")
+                    showNotice("申请已变更，请重新确认")
+                    refreshInternal()
                 },
             )
         }
@@ -1875,11 +1838,19 @@ class EngineRepository(context: Context) {
      * (移动事件高频,避免 Snackbar 刷屏),日志留原因。
      */
     fun remoteSendInput(peerId: String, event: JSONObject) {
+        val remote = (_state.value as? EngineState.Ready)?.remote ?: return
+        if (remote.peerId != peerId || remote.role != "controller" || remote.state != "active") return
+        if (event.optString("kind") == "clipboard") {
+            if (!remote.permClipboard) return
+        } else if (!remote.permInput) return
         // 输入优先 DataChannel(低延迟),未连通/发送失败
         // 回退 remote.sendInput 信令通道。
         if (webrtc.sendRemoteInput(event)) return
         val current = engine ?: return
-        scope.launch {
+        scope.launch(inputDispatcher) {
+            val latest = (_state.value as? EngineState.Ready)?.remote ?: return@launch
+            if (latest.state != "active" || latest.role != "controller" ||
+                latest.sessionId != remote.sessionId || latest.peerId != peerId) return@launch
             runCatching {
                 current.call(
                     "remote.sendInput",
@@ -2846,6 +2817,13 @@ class EngineRepository(context: Context) {
      */
     private fun injectRemoteInput(event: JSONObject?) {
         if (event == null) return
+        val remote = (_state.value as? EngineState.Ready)?.remote ?: return
+        if (remote.role != "host" || remote.state != "active") return
+        val active = RemoteSessionController.gate.state as? RemoteGate.State.Active ?: return
+        if (active.peer.deviceId != remote.peerId) return
+        if (event.optString("kind") == "clipboard") {
+            if (!remote.permClipboard) return
+        } else if (!remote.permInput) return
         val sessionId = RemoteSessionController.gate.activeSessionId()
         if (sessionId == null) {
             if (!remoteInputLogged) {
@@ -2858,33 +2836,24 @@ class EngineRepository(context: Context) {
         val x = event.optDouble("x", -1.0).toFloat()
         val y = event.optDouble("y", -1.0).toFloat()
         val result: RemoteGate.Result? = when (kind) {
-            "mouse_button" -> if (event.optBoolean("pressed")) {
-                RemoteSessionController.injectTap(sessionId, x, y)
-            } else {
-                null
-            }
-            // DataChannel 直达的 UI 形状(不过内核转换):
-            // 点按在 pointerDown 注入,拖动以 swipe 近似
-            // (无障碍手势无法做持续按住拖拽,如实近似)。
-            "pointerDown" -> {
-                dragStart = x to y
-                RemoteSessionController.injectTap(sessionId, x, y)
-            }
-            "pointerMove" -> null
-            "pointerUp" -> {
-                val start = dragStart
-                dragStart = null
-                if (start != null &&
-                    (kotlin.math.abs(start.first - x) > 0.02f ||
-                        kotlin.math.abs(start.second - y) > 0.02f)
-                ) {
-                    RemoteSessionController.injectSwipe(
-                        sessionId, start.first, start.second, x, y, 300,
-                    )
-                } else {
+            // 拖动只在抬起时合成为一次滑动，避免先误点起点。
+            "mouse_button", "pointerDown", "pointerUp" -> {
+                if (kind == "pointerDown" || event.optBoolean("pressed")) {
+                    dragStart = x to y
                     null
+                } else {
+                    val start = dragStart ?: return
+                    dragStart = null
+                    if (kotlin.math.abs(start.first - x) > 0.02f ||
+                        kotlin.math.abs(start.second - y) > 0.02f
+                    ) {
+                        RemoteSessionController.injectSwipe(
+                            sessionId, start.first, start.second, x, y, 300,
+                        )
+                    } else RemoteSessionController.injectTap(sessionId, x, y)
                 }
             }
+            "pointerMove" -> null
             "wheel" -> {
                 // facade 形状 deltaYMilli;DC/UI 形状 deltaY(格)。
                 val dy = if (event.has("deltaYMilli")) {
@@ -2919,7 +2888,7 @@ class EngineRepository(context: Context) {
             }
             "keyUp" -> null
             "clipboard" -> {
-                if (permClipboard) {
+                if (remote.permClipboard) {
                     val data = if (event.optString("dataBase64")
                             .isNotEmpty()
                     ) {
@@ -3207,6 +3176,7 @@ class EngineRepository(context: Context) {
             ?: remote.optJSONObject("controllerSession")
         val perms = session?.optJSONObject("permissions")
         return RemoteStateInfo(
+            sessionId = session?.optString("sessionId").orEmpty(),
             state = remote.optString("state", "idle"),
             role = remote.optString("role"),
             peerId = remote.optString("peerId"),
@@ -3216,9 +3186,25 @@ class EngineRepository(context: Context) {
             queuedSignals = remote.optInt("queuedSignals"),
             transportRouted = remote.optBoolean("transportRouted", true),
             permInput = perms?.optBoolean("input") ?: false,
-            permClipboard = perms?.optBoolean("clipboard") ?: false,
+            permClipboard = perms?.optBoolean("clipboardToHost") ?: false,
             permFile = perms?.optBoolean("file") ?: false,
             pendingDeadlineMs = pending?.optLong("deadlineMs") ?: 0,
+            pending = pending?.let {
+                val request = it.optJSONObject("requestedPermissions")
+                val peerId = it.optString("peerId")
+                RemoteIncoming(
+                    requestKey = it.optString("requestKey"),
+                    peerId = peerId,
+                    peerName = peerNameOf(peerId).ifEmpty { it.optString("peerName") },
+                    safetyCode = it.optString("safetyCode"),
+                    reason = it.optString("reason"),
+                    requestedKnown = request != null,
+                    requestedInput = request?.optBoolean("input") == true,
+                    requestedClipboard = request?.optBoolean("clipboard") == true,
+                    requestedFile = request?.optBoolean("file") == true,
+                    deadlineMs = it.optLong("deadlineMs"),
+                )
+            },
         )
     }
 

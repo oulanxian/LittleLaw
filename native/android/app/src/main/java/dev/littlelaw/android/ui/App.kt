@@ -1,6 +1,12 @@
 package dev.littlelaw.android.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.MaterialTheme
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -36,7 +42,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -49,7 +54,6 @@ import dev.littlelaw.android.ui.theme.LittleLawTheme
 import dev.littlelaw.android.ui.theme.LocalSkinAmbience
 import dev.littlelaw.android.ui.theme.Skin
 import dev.littlelaw.android.ui.theme.liquidGlass
-import kotlinx.coroutines.launch
 
 /**
  * 一级导航(方案 §3.1):底部 工作台/设备/消息/文件/设置;
@@ -109,19 +113,22 @@ fun LittleLawApp(repository: EngineRepository) {
         // 被控看共享状态/断开),不再埋在协助页里。
         val remoteState = (state as? EngineState.Ready)?.remote
         LaunchedEffect(remoteState?.state, remoteState?.peerId) {
-            if (remoteState?.state == "active") {
-                showRemoteScreen = true
-            }
+            showRemoteScreen = remoteState?.state == "active" ||
+                remoteState?.state == "requesting"
         }
         val snackbar = remember { SnackbarHostState() }
-        val scope = rememberCoroutineScope()
-        val showNotice: (String) -> Unit = { text ->
-            scope.launch { snackbar.showSnackbar(text) }
-        }
+        var feedback by remember { mutableStateOf<String?>(null) }
+        val showNotice: (String) -> Unit = { feedback = it }
         LaunchedEffect(notice) {
             val text = notice ?: return@LaunchedEffect
-            snackbar.showSnackbar(text)
-            repository.consumeNotice()
+            repository.consumeNotice(text)
+            feedback = text
+        }
+        // 新提示替换旧提示。全屏远控弹层使用同一个 host，避免消息被挡在背后。
+        LaunchedEffect(feedback) {
+            val text = feedback ?: return@LaunchedEffect
+            snackbar.showSnackbar(text, withDismissAction = true)
+            if (feedback == text) feedback = null
         }
         val ambience = LocalSkinAmbience.current
         val ready = state as? EngineState.Ready
@@ -135,7 +142,7 @@ fun LittleLawApp(repository: EngineRepository) {
         ) {
         Scaffold(
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
-            snackbarHost = { SnackbarHost(snackbar) },
+            snackbarHost = { if (!showRemoteScreen) SnackbarHost(snackbar) },
             bottomBar = {
                 Box(
                     modifier = Modifier.fillMaxWidth()
@@ -330,49 +337,43 @@ fun LittleLawApp(repository: EngineRepository) {
         // remote.respond;不可点外部误关,只能接受/拒绝,
         // 避免邀请无声消失对方一直等。
         remoteAlert?.let { incoming ->
-            var grantInput by remember(incoming.peerId) {
-                mutableStateOf(incoming.requestedInput)
+            var grantInput by remember(incoming.requestKey) {
+                mutableStateOf(incoming.requestedInput && repository.permInput)
             }
-            var grantClipboard by remember(incoming.peerId) {
-                mutableStateOf(incoming.requestedClipboard)
+            var grantClipboard by remember(incoming.requestKey) {
+                mutableStateOf(incoming.requestedClipboard && repository.permClipboard)
             }
-            var grantFile by remember(incoming.peerId) {
-                mutableStateOf(incoming.requestedFile)
+            var grantFile by remember(incoming.requestKey) {
+                mutableStateOf(incoming.requestedFile && repository.permFile)
             }
+            var now by remember(incoming.requestKey) { mutableStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(incoming.requestKey) {
+                while (now < incoming.deadlineMs) {
+                    delay(500)
+                    now = System.currentTimeMillis()
+                }
+            }
+            val left = ((incoming.deadlineMs - now + 999) / 1000).coerceAtLeast(0L)
             val inviter = ready?.peers
                 ?.firstOrNull { it.deviceId == incoming.peerId }
             AlertDialog(
                 onDismissRequest = { /* 必须接受或拒绝 */ },
-                title = { Text("远程协助邀请") },
+                title = { Text("共享你的屏幕？") },
                 text = {
                     Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            "「${incoming.peerName}」请求查看你的屏幕" +
-                                if (incoming.requestedInput) {
-                                    "并进行操作。"
-                                } else {
-                                    "。"
-                                },
-                        )
+                        Text(incoming.peerName, style = MaterialTheme.typography.titleMedium)
                         RouteBadge(inviter)
                         if (incoming.safetyCode.isNotEmpty()) {
-                            Text(
-                                "安全码 ${incoming.safetyCode}," +
-                                    "请与对方核对一致后再允许。",
-                            )
+                            Text("核对安全码  " + incoming.safetyCode,
+                                style = MaterialTheme.typography.titleLarge)
                         }
-                        if (incoming.reason.isNotEmpty()) {
-                            Text("对方说明:${incoming.reason}")
+                        Text("本次允许对方 · " + left + " 秒后过期")
+                        if (incoming.reason.isNotBlank()) {
+                            Text(incoming.reason.take(120), maxLines = 3)
                         }
-                        if (!incoming.requestedKnown) {
-                            Text(
-                                "对方申请权限明细未随邀请到达," +
-                                    "以下按本机默认预选,请确认后再允许。",
-                            )
-                        }
-                        Text("允许的权限(可收紧):")
                         PermCheckRow(
                             "查看屏幕", checked = true, enabled = false,
                         ) {}
@@ -394,23 +395,23 @@ fun LittleLawApp(repository: EngineRepository) {
                             enabled = !incoming.requestedKnown ||
                                 incoming.requestedFile,
                         ) { grantFile = it }
-                        Text("允许后你可随时在被控界面一键断开。")
+                        Text("共享前还需系统确认。可在通知栏随时停止。")
                     }
                 },
                 confirmButton = {
-                    Button(onClick = {
+                    Button(enabled = left > 0, onClick = {
                         repository.remoteRespond(
-                            incoming.peerId, accept = true,
+                            incoming.peerId, accept = true, requestKey = incoming.requestKey,
                             input = grantInput,
                             clipboard = grantClipboard,
                             file = grantFile,
                         )
-                    }) { Text("允许") }
+                    }) { Text(if (grantInput) "允许操作" else "共享屏幕") }
                 },
                 dismissButton = {
                     OutlinedButton(onClick = {
                         repository.remoteRespond(
-                            incoming.peerId, accept = false,
+                            incoming.peerId, accept = false, requestKey = incoming.requestKey,
                         )
                     }) { Text("拒绝") }
                 },
@@ -502,6 +503,7 @@ fun LittleLawApp(repository: EngineRepository) {
                         onClose = { showRemoteScreen = false },
                         onNotice = showNotice,
                     )
+                    SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
                 }
             }
         }
@@ -516,12 +518,15 @@ private fun PermCheckRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().toggleable(
+            value = checked, enabled = enabled, role = Role.Checkbox,
+            onValueChange = onCheckedChange,
+        ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(
             checked = checked,
-            onCheckedChange = if (enabled) onCheckedChange else null,
+            onCheckedChange = null,
             enabled = enabled,
         )
         Text(

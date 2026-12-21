@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -77,9 +79,19 @@ android {
 // 图标 PNG 是生成物(base64 源解码,不入库)。CI 直接跑 gradlew
 // 不经 build.sh,故挂到 preBuild 保证任何入口先解码,否则
 // aapt 链接 @mipmap/ic_launcher 失败。
-val decodeIcons = tasks.register<Exec>("decodeIcons") {
-    workingDir = rootProject.projectDir
-    commandLine("bash", "decode_icons.sh")
+val decodeIcons = tasks.register("decodeIcons") {
+    val source = rootProject.file("../../app/tool/icon_assets/android/app/src/main/res")
+    val icons = fileTree(source) { include("mipmap-*/*.png.b64") }
+    val destination = project.file("src/main/res")
+    inputs.files(icons)
+    doLast {
+        check(!icons.isEmpty) { "找不到 Android 图标源" }
+        icons.forEach { encoded ->
+            val target = destination.resolve(encoded.relativeTo(source).path.removeSuffix(".b64"))
+            target.parentFile.mkdirs()
+            target.writeBytes(Base64.getMimeDecoder().decode(encoded.readBytes()))
+        }
+    }
 }
 tasks.named("preBuild") { dependsOn(decodeIcons) }
 

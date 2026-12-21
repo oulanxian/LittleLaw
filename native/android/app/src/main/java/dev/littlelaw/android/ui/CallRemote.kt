@@ -12,8 +12,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -447,10 +451,8 @@ internal fun RemoteScreen(
         ?: ready?.peerName(peerId) ?: ""
     val isController = remote?.role == "controller" ||
         remote?.state == "requesting"
-    var quality by remember { mutableStateOf("均衡 1280×720") }
-    var fps by remember { mutableStateOf(15) }
-    var qualityMenu by remember { mutableStateOf(false) }
-    var fpsMenu by remember { mutableStateOf(false) }
+    var paused by remember(peerId) { mutableStateOf(false) }
+    val active = remote?.state == "active"
     // 被控截屏状态(服务静态状态,1s 刷新上屏)。
     var captureTick by remember { mutableStateOf(0) }
     LaunchedEffect(remote?.state, isController) {
@@ -461,30 +463,26 @@ internal fun RemoteScreen(
     }
     @Suppress("UNUSED_EXPRESSION") captureTick
 
-    // 主控横屏看画面;离开界面恢复竖屏(跟随系统)。
-    DisposableEffect(isController, remote?.state) {
-        val activity = context as? Activity
-        if (isController && remote?.state == "active") {
-            activity?.requestedOrientation =
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
-        onDispose {
-            activity?.requestedOrientation =
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
+    // Android may return an authorization after the original session ended.
+    var pendingCapture by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingFiles by remember { mutableStateOf<Pair<String, String>?>(null) }
+    fun stillActive(target: Pair<String, String>?, role: String): Boolean {
+        val current = (repository.state.value as? EngineState.Ready)?.remote ?: return false
+        return current.state == "active" && current.role == role && current.peerId == peerId &&
+            current.sessionId.isNotEmpty() && target == (current.peerId to current.sessionId)
     }
-
-    val webrtcRemoteStatus by repository.webrtc.remoteStatus
-        .collectAsState()
     val captureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        val valid = stillActive(pendingCapture, "host")
+        pendingCapture = null
+        if (!valid) return@rememberLauncherForActivityResult
         val data: Intent? = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             ScreenCaptureService.start(
                 context, result.resultCode, data, peerName,
             )
-            onNotice("屏幕共享已启动,画面经 WebRTC 发送(失败见状态诊断),常驻通知中可一键断开")
+            onNotice("正在启动共享，可从通知栏停止")
         } else {
             onNotice("你取消了截屏授权,对方看不到你的屏幕")
         }
@@ -492,7 +490,10 @@ internal fun RemoteScreen(
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->
-        if (uris.isEmpty() || peerId.isEmpty()) {
+        val valid = stillActive(pendingFiles, "controller")
+        pendingFiles = null
+        if (!valid || uris.isEmpty() ||
+            (repository.state.value as? EngineState.Ready)?.remote?.permFile != true) {
             return@rememberLauncherForActivityResult
         }
         repository.sendFiles(
@@ -505,57 +506,34 @@ internal fun RemoteScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                "‹ 返回",
-                modifier = Modifier.clickable(onClick = onClose)
-                    .padding(end = 4.dp),
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                if (isController) "远控 · $peerName" else "被控 · $peerName",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
-            RouteBadge(peer)
+            TextButton(onClick = onClose) { Text("收起") }
+            Column(Modifier.weight(1f)) {
+                Text(peerName, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium)
+                Text(when {
+                    !active -> "等待授权"
+                    !isController -> if (remote?.permInput == true) "对方可操作" else "对方仅可查看"
+                    paused -> "已暂停操作"
+                    remote?.permInput == true -> "可操作"
+                    else -> "仅查看"
+                }, style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary)
+            }
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                onClick = { repository.remoteEnd() },
+            ) { Text(if (active) "断开" else "取消申请") }
         }
-        if (webrtcRemoteStatus.isNotEmpty() &&
-            remote?.state == "active"
-        ) {
-            Text(
-                webrtcRemoteStatus,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-        Text(
-            when (remote?.state) {
-                "requesting" -> "等待 $peerName 授权…(对方会收到邀请弹窗)"
-                "incoming" -> "$peerName 请求协助,待你授权"
-                "active" -> if (isController) {
-                    "协助中:点按/拖动画面即可操作对方设备"
-                } else {
-                    "协助中:画面经 WebRTC 发送(状态见上方诊断),你可随时断开"
-                }
-                else -> "未连接:先在协助页申请或接受协助"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         if (remote != null && remote.queuedSignals > 0) {
-            Text(
-                "排队信令 ${remote.queuedSignals} 条(中转连上后自动发出)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
+            Text("正在等待网络恢复", style = MaterialTheme.typography.bodySmall)
         }
 
         when {
@@ -564,8 +542,8 @@ internal fun RemoteScreen(
                 RemoteCanvas(
                     peerId = peerId,
                     repository = repository,
-                    inputEnabled = remote.permInput,
-                    inputDeniedReason = if (!remote.permInput) {
+                    inputEnabled = remote.permInput && !paused,
+                    inputDeniedReason = if (paused) "已暂停操作" else if (!remote.permInput) {
                         "对方未授予操作权限,仅可查看"
                     } else {
                         ""
@@ -573,62 +551,13 @@ internal fun RemoteScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box {
-                        OutlinedButton(onClick = { qualityMenu = true }) {
-                            Text(quality)
-                        }
-                        DropdownMenu(
-                            expanded = qualityMenu,
-                            onDismissRequest = { qualityMenu = false },
-                        ) {
-                            listOf(
-                                "流畅 640×360" to (640 to 360),
-                                "均衡 1280×720" to (1280 to 720),
-                                "高清 1920×1080" to (1920 to 1080),
-                            ).forEach { (label, size) ->
-                                DropdownMenuItem(
-                                    text = { Text(label) },
-                                    onClick = {
-                                        quality = label
-                                        qualityMenu = false
-                                        repository.remoteMediaConfigure(
-                                            fps, size.first, size.second,
-                                        )
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    Box {
-                        OutlinedButton(onClick = { fpsMenu = true }) {
-                            Text("${fps}fps")
-                        }
-                        DropdownMenu(
-                            expanded = fpsMenu,
-                            onDismissRequest = { fpsMenu = false },
-                        ) {
-                            listOf(10, 15, 30).forEach { value ->
-                                DropdownMenuItem(
-                                    text = { Text("${value}fps") },
-                                    onClick = {
-                                        fps = value
-                                        fpsMenu = false
-                                        val size = when {
-                                            quality.startsWith("流畅") -> 640 to 360
-                                            quality.startsWith("高清") ->
-                                                1920 to 1080
-                                            else -> 1280 to 720
-                                        }
-                                        repository.remoteMediaConfigure(
-                                            value, size.first, size.second,
-                                        )
-                                    },
-                                )
-                            }
+                    if (remote.permInput) {
+                        OutlinedButton(onClick = { paused = !paused }) {
+                            Text(if (paused) "恢复操作" else "暂停操作")
                         }
                     }
                     OutlinedButton(
@@ -657,19 +586,19 @@ internal fun RemoteScreen(
                     ) { Text("剪贴板") }
                     OutlinedButton(
                         enabled = remote.permFile,
-                        onClick = { filePicker.launch(arrayOf("*/*")) },
+                        onClick = {
+                            pendingFiles = peerId to remote.sessionId
+                            filePicker.launch(arrayOf("*/*"))
+                        },
                     ) { Text("文件") }
-                    Spacer(Modifier.weight(1f))
-                    Button(onClick = { repository.remoteEnd() }) {
-                        Text("断开")
-                    }
+
                 }
             }
             // ---- 被控:状态 + 权限 + 共享/断开 ----
             remote?.state == "active" && !isController -> {
-                Card(modifier = Modifier.fillMaxWidth()) {
+                Card(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
                     Column(
-                        Modifier.padding(16.dp),
+                        Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
@@ -720,43 +649,21 @@ internal fun RemoteScreen(
                                                 "(MediaProjectionManager 不可用)",
                                         )
                                     } else {
+                                        pendingCapture = peerId to remote.sessionId
                                         captureLauncher.launch(
                                             manager.createScreenCaptureIntent(),
                                         )
                                     }
                                 }) { Text("开始共享屏幕") }
                             }
-                            Button(onClick = { repository.remoteEnd() }) {
-                                Text("一键断开")
-                            }
+
                         }
                     }
                 }
             }
-            // ---- 待授权/申请中 ----
-            remote?.state == "requesting" || remote?.state == "incoming" -> {
-                if (remote.state == "incoming") {
-                    Text(
-                        "接受后将进入被控界面,你还需点「开始共享屏幕」" +
-                            "经系统授权对方才能看到画面。权限勾选在协助页/" +
-                            "邀请弹窗中调整。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (remote.state == "incoming" && peerId.isNotEmpty()) {
-                        Button(onClick = {
-                            repository.remoteRespond(peerId, accept = true)
-                        }) { Text("接受") }
-                        OutlinedButton(onClick = {
-                            repository.remoteRespond(peerId, accept = false)
-                        }) { Text("拒绝") }
-                    } else {
-                        OutlinedButton(onClick = { repository.remoteEnd() }) {
-                            Text("取消申请")
-                        }
-                    }
+            remote?.state == "requesting" -> {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    Text("等待对方确认共享屏幕，可先收起窗口")
                 }
             }
             else -> {
@@ -782,19 +689,17 @@ private fun RemoteCanvas(
     modifier: Modifier = Modifier,
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var lastDragPos by remember(peerId) {
-        mutableStateOf<Pair<Float, Float>?>(null)
-    }
     val webrtcBitmap by repository.webrtc.remoteBitmap.collectAsState()
     val webrtcSize by repository.webrtc.remoteVideoSize.collectAsState()
     val webrtcStatus by repository.webrtc.remoteStatus.collectAsState()
 
+    val width = webrtcBitmap?.width ?: webrtcSize?.first ?: 0
+    val height = webrtcBitmap?.height ?: webrtcSize?.second ?: 0
     fun normalize(offsetX: Float, offsetY: Float): Pair<Float, Float>? {
         // 画面尺寸以 WebRTC 显示路为准(I420 Bitmap / H264 尺寸)。
-        val frameW = webrtcBitmap?.width ?: webrtcSize?.first
-            ?: return null
-        val frameH = webrtcBitmap?.height ?: webrtcSize?.second
-            ?: return null
+        if (width <= 0 || height <= 0) return null
+        val frameW = width
+        val frameH = height
         if (boxSize.width <= 0 || boxSize.height <= 0) return null
         val scale = minOf(
             boxSize.width.toFloat() / frameW,
@@ -827,50 +732,48 @@ private fun RemoteCanvas(
             modifier = Modifier.fillMaxWidth().weight(1f)
                 .background(Color.Black, RoundedCornerShape(12.dp))
                 .onSizeChanged { boxSize = it }
-                .pointerInput(peerId, inputEnabled, webrtcSize, webrtcBitmap) {
-                    detectTapGestures(
-                        onTap = { offset ->
-                            normalize(offset.x, offset.y)?.let { (x, y) ->
-                                send("pointerDown", x, y)
-                                send("pointerUp", x, y)
-                            }
-                        },
-                        onLongPress = { offset ->
-                            normalize(offset.x, offset.y)?.let { (x, y) ->
-                                send("pointerDown", x, y, button = 2)
-                                send("pointerUp", x, y, button = 2)
-                            }
-                        },
-                    )
-                }
-                .pointerInput(peerId, inputEnabled, webrtcSize, webrtcBitmap) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            normalize(offset.x, offset.y)?.let { (x, y) ->
-                                lastDragPos = x to y
-                                send("pointerDown", x, y)
-                            }
-                        },
-                        onDrag = { change, _ ->
-                            normalize(change.position.x, change.position.y)
-                                ?.let { (x, y) ->
-                                    lastDragPos = x to y
-                                    send("pointerMove", x, y)
+                // 每帧 bitmap 都会替换。只在尺寸或授权改变时重建手势监听。
+                .pointerInput(peerId, inputEnabled, width, height, boxSize) {
+                    if (!inputEnabled) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val start = normalize(down.position.x, down.position.y)
+                            ?: return@awaitEachGesture
+                        down.consume()
+                        var last = start
+                        var dragging = false
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes
+                                    .firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                val point = normalize(change.position.x, change.position.y)
+                                change.consume()
+                                if (!change.pressed) {
+                                    if (!dragging && point != null) {
+                                        val button = if (change.uptimeMillis - down.uptimeMillis >=
+                                            viewConfiguration.longPressTimeoutMillis) 2 else 1
+                                        send("pointerDown", start.first, start.second, button)
+                                        send("pointerUp", start.first, start.second, button)
+                                    }
+                                    if (point != null) last = point
+                                    break
                                 }
-                        },
-                        onDragEnd = {
-                            lastDragPos?.let { (x, y) ->
-                                send("pointerUp", x, y)
+                                if (point == null) continue
+                                if (!dragging && (change.position - down.position).getDistance() >
+                                    viewConfiguration.touchSlop) {
+                                    dragging = true
+                                    send("pointerDown", start.first, start.second)
+                                }
+                                if (dragging) {
+                                    last = point
+                                    send("pointerMove", last.first, last.second)
+                                }
                             }
-                            lastDragPos = null
-                        },
-                        onDragCancel = {
-                            lastDragPos?.let { (x, y) ->
-                                send("pointerUp", x, y)
-                            }
-                            lastDragPos = null
-                        },
-                    )
+                        } finally {
+                            if (dragging) send("pointerUp", last.first, last.second)
+                        }
+                    }
                 },
             contentAlignment = Alignment.Center,
         ) {
@@ -900,18 +803,10 @@ private fun RemoteCanvas(
             }
         }
         Text(
-            listOf(webrtcStatus, inputDeniedReason)
-                .filter { it.isNotEmpty() }.joinToString(" · ")
-                .ifEmpty { "WebRTC 建连中…" },
+            inputDeniedReason.ifEmpty { "点按左键 · 长按右键 · 拖动移动" },
+            maxLines = 1,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (inputEnabled) {
-            Text(
-                "操作:点按=左键 · 长按=右键 · 拖动=移动",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
     }
 }

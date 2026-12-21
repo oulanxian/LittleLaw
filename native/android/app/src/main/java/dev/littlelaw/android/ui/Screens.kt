@@ -70,6 +70,7 @@ import dev.littlelaw.android.core.ConversationItem
 import dev.littlelaw.android.core.EngineRepository
 import dev.littlelaw.android.core.EngineState
 import dev.littlelaw.android.core.PeerInfo
+import dev.littlelaw.android.core.supportsViewOnly
 import dev.littlelaw.android.core.TransportSettings
 import dev.littlelaw.android.remote.RemoteAccessibilityService
 import dev.littlelaw.android.remote.RemoteSessionController
@@ -638,7 +639,7 @@ fun DeviceDetailScreen(
                 invitePeer = current
             }
         }
-        ListRow("请求控制", "请求操作对方屏幕,对方授权后开始") {
+        ListRow(if (current.supportsViewOnly) "仅查看屏幕" else "操作对方设备", "对方确认后开始协助") {
             repository.remoteRequest(current)
         }
         ListRow("协助中心", "权限开关、临时协助与协助日志") {
@@ -1802,10 +1803,7 @@ fun AssistScreen(
                 fontWeight = FontWeight.SemiBold)
         }
         Text(
-            "两种模式方向相反:邀请控制是分享我的屏幕、邀请对方操作" +
-                "(本机被控);请求控制是请求操作对方屏幕" +
-                "(本机主控,对方授权后开始)。仅已配对设备可用;" +
-                "每次会话单独授权,被控期间常驻指示,可一键断开。",
+            "选择要操作的设备，或邀请对方协助你。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 4.dp),
@@ -1813,10 +1811,28 @@ fun AssistScreen(
 
         // 待确认配对请求(弹窗之外也能处理,弹窗关掉不丢)。
         val ready = state as? EngineState.Ready
-        SectionTitle("待确认请求")
-        if (ready == null || ready.pendingPairRequests.isEmpty()) {
-            EmptyState("暂无待确认的请求,有人请求配对或协助时会出现在这里")
-        } else {
+        val session = ready?.remote
+        if (session != null && session.state in listOf("active", "requesting")) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(ready.peerName(session.peerId), style = MaterialTheme.typography.titleMedium)
+                    Text(when {
+                        session.state == "requesting" -> "等待对方授权"
+                        session.role == "host" -> "已连接 · 本机共享"
+                        session.permInput -> "已连接 · 可操作"
+                        else -> "已连接 · 仅查看"
+                    })
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpenRemote) { Text("返回会话") }
+                        OutlinedButton(onClick = { repository.remoteEnd() }) {
+                            Text(if (session.state == "active") "断开" else "取消申请")
+                        }
+                    }
+                }
+            }
+        }
+        if (ready != null && ready.pendingPairRequests.isNotEmpty()) {
+            SectionTitle("待确认配对")
             ready.pendingPairRequests.forEach { request ->
                 Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Column(
@@ -1846,7 +1862,7 @@ fun AssistScreen(
         // 远控双模式:邀请控制(分享我的屏幕邀请对方操作,
         // 预授权 + 对方 remote.request 自动接受)与请求控制
         // (remote.request 请求操作对方屏幕)双入口并列。
-        SectionTitle("远控双模式")
+        SectionTitle("选择设备")
         remoteInvite?.let { invite ->
             Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 Column(
@@ -1877,12 +1893,12 @@ fun AssistScreen(
                     ?.firstOrNull { it.deviceId == targetPeer.deviceId } ?: targetPeer
                 ListRow("目标设备", "${current.displayName} · ${current.linkText}")
                 RemoteModeButtons(
-                    peer = current,
                     enabled = ready?.remote?.state == "idle",
                     inviteArmed = remoteInvite?.peerId == current.deviceId,
                     onInvite = { invitePeer = current },
                     onCancelInvite = { repository.remoteCancelInvite() },
-                    onRequest = { repository.remoteRequest(current) },
+                    viewOnly = current.supportsViewOnly,
+                    onRequest = { repository.remoteRequest(current, viewOnly = it) },
                 )
             }
             ready == null -> EmptyState("引擎就绪后可邀请控制或请求控制")
@@ -1901,12 +1917,12 @@ fun AssistScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     RemoteModeButtons(
-                        peer = peer,
                         enabled = ready.remote.state == "idle",
                         inviteArmed = remoteInvite?.peerId == peer.deviceId,
                         onInvite = { invitePeer = peer },
                         onCancelInvite = { repository.remoteCancelInvite() },
-                        onRequest = { repository.remoteRequest(peer) },
+                        viewOnly = peer.supportsViewOnly,
+                        onRequest = { repository.remoteRequest(peer, viewOnly = it) },
                     )
                 }
                 HorizontalDivider(
@@ -1914,16 +1930,12 @@ fun AssistScreen(
                 )
             }
         }
-        SectionTitle("请求控制申请权限")
-        Text(
-            "以下为请求控制时向对方申请的权限,对方授权时可收紧;" +
-                "邀请控制的预授权在发出邀请时单独勾选。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        SectionTitle("共享我的屏幕时默认允许")
+        Text("每次收到请求都可以调整。主动邀请时可单独设置。",
+            style = MaterialTheme.typography.bodySmall)
         SettingsSwitchRow(
-            title = "申请操作对方设备",
-            subtitle = "鼠标、键盘与触控;关闭即仅查看对方屏幕",
+            title = "允许对方操作",
+            subtitle = "需要开启辅助功能，关闭后对方只能查看",
             checked = permInput,
             onCheckedChange = {
                 permInput = it
@@ -1931,8 +1943,8 @@ fun AssistScreen(
             },
         )
         SettingsSwitchRow(
-            title = "申请同步剪贴板",
-            subtitle = "请求控制会话期间双向同步",
+            title = "共享剪贴板",
+            subtitle = "允许对方发送剪贴板文本",
             checked = permClipboard,
             onCheckedChange = {
                 permClipboard = it
@@ -1940,7 +1952,7 @@ fun AssistScreen(
             },
         )
         SettingsSwitchRow(
-            title = "申请传输文件",
+            title = "传输文件",
             subtitle = "拖拽文件到对方设备",
             checked = permFile,
             onCheckedChange = {
@@ -1948,60 +1960,6 @@ fun AssistScreen(
                 repository.permFile = it
             },
         )
-
-        // 远控会话(remote.state 真状态)。
-        SectionTitle("远控会话")
-        if (ready == null) {
-            EmptyState("引擎未启动,远控信令不可用")
-        } else {
-            val remote = ready.remote
-            val peerName = remote.peerId.takeIf { it.isNotEmpty() }
-                ?.let { ready.peerName(it) } ?: ""
-            ListRow(
-                "状态",
-                when (remote.state) {
-                    "requesting" ->
-                        "请求控制:等待 $peerName 授权操作对方屏幕"
-                    "incoming" ->
-                        "${remote.pendingPeerName.ifEmpty { peerName }} " +
-                            "请求控制本机,待你授权"
-                    "active" -> if (remote.role == "controller") {
-                        "请求控制中:你正在操作 $peerName 的屏幕"
-                    } else {
-                        "邀请控制中:$peerName 正在查看/操作你的屏幕"
-                    }
-                    else -> "未连接"
-                },
-            )
-            if (remote.queuedSignals > 0) {
-                ListRow(
-                    "排队信令",
-                    "${remote.queuedSignals} 条(中转连上后自动发出)",
-                )
-            }
-            // 接受/拒绝/断开只在邀请弹窗与独立远控/被控界面,
-            // 协助页只留状态与进入入口,不重复操作区。
-            if (remote.state != "idle" && remote.peerId.isNotEmpty()) {
-                Button(onClick = onOpenRemote) {
-                    Text(
-                        when {
-                            remote.state == "incoming" -> "查看请求控制邀请"
-                            remote.state == "requesting" -> "查看请求控制状态"
-                            remote.role == "controller" ->
-                                "进入远控界面(画面/操作/工具栏)"
-                            else -> "进入被控界面(共享状态/权限/断开)"
-                        },
-                    )
-                }
-            } else {
-                Text(
-                    "会话建立后自动打开独立界面:主控看画面操作," +
-                        "被控看共享状态与权限;不显示假画面。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
 
         // 公网临时协助(remote.public*:9 位 ID + 一次性验证码,
         // 未配对也能临时协助,默认关、每次需本机确认)。
@@ -2084,42 +2042,36 @@ fun AssistScreen(
 }
 
 /**
- * 远控双模式按钮行:邀请控制(分享我的屏幕邀请对方操作)与
- * 请求控制(请求操作对方屏幕)并列,方向靠文案区分。
- * 已对该设备发出邀请时左键变为取消邀请。
+ * 操作、仅查看、邀请三个入口。iOS 被协助时只提供查看。
  */
 @Composable
 private fun RemoteModeButtons(
-    peer: PeerInfo,
     enabled: Boolean,
     inviteArmed: Boolean,
     onInvite: () -> Unit,
     onCancelInvite: () -> Unit,
-    onRequest: () -> Unit,
+    viewOnly: Boolean,
+    onRequest: (Boolean) -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        OutlinedButton(
-            onClick = if (inviteArmed) onCancelInvite else onInvite,
-            enabled = enabled || inviteArmed,
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(if (inviteArmed) "取消邀请" else "邀请控制")
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = { onRequest(viewOnly) },
+                enabled = enabled && !inviteArmed,
+                modifier = Modifier.weight(1f),
+            ) { Text(if (viewOnly) "仅查看屏幕" else "操作对方设备") }
+            OutlinedButton(
+                onClick = if (inviteArmed) onCancelInvite else onInvite,
+                enabled = enabled || inviteArmed,
+                modifier = Modifier.weight(1f),
+            ) { Text(if (inviteArmed) "取消邀请" else "邀请对方帮我") }
         }
-        Button(
-            onClick = onRequest,
-            enabled = enabled,
-            modifier = Modifier.weight(1f),
-        ) { Text("请求控制") }
+        if (!viewOnly && !inviteArmed) {
+            TextButton(onClick = { onRequest(true) }, enabled = enabled) {
+                Text("仅查看屏幕")
+            }
+        }
     }
-    Text(
-        "邀请控制:分享我的屏幕,邀请「${peer.displayName}」操作本机;" +
-            "请求控制:请求操作「${peer.displayName}」的屏幕。",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
 }
 
 /**
@@ -2218,7 +2170,7 @@ private fun PublicAssistSection(
         return
     }
     Text(
-        "未配对设备凭 9 位 ID + 一次性验证码申请临时协助,每次仍需你本机确认;不用时请关闭。",
+        "临时连接可用 9 位 ID 和一次性验证码申请授权，暂不传输实时画面。需要看屏时请先配对。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
