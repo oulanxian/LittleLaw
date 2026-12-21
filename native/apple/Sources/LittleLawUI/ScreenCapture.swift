@@ -415,7 +415,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
                     guidance: "点下方「重新授权并开始共享」，系统弹窗出现时点「允许」。iOS 没有可常开的录制开关，拒绝后只能重新触发弹窗",
                     canRetry: true,
                     rawError: raw))
-            case .recordingDisabled:
+            case .disabled:
                 self.emitStatus(ScreenCaptureStatus(
                     phase: .blocked,
                     message: "系统已禁用屏幕录制，对方看不到画面",

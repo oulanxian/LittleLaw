@@ -251,6 +251,23 @@ impl LlPeer {
         )
     }
 
+    /// 按 llcore remote_webrtc 载体字段加对端 candidate
+    /// (candidate/sdpMid/sdpMLineIndex 三元组,壳与信令
+    /// 载体直接对接,不必依赖 rtc 类型)。
+    pub fn add_ice_candidate_parts(
+        &self,
+        candidate: &str,
+        sdp_mid: Option<&str>,
+        sdp_mline_index: Option<u16>,
+    ) -> Result<()> {
+        self.add_ice_candidate(RTCIceCandidateInit {
+            candidate: candidate.to_string(),
+            sdp_mid: sdp_mid.map(|m| m.to_string()),
+            sdp_mline_index,
+            ..Default::default()
+        })
+    }
+
     /// 取走已收集的本地 ICE candidate(trickle 信令用)。
     pub fn take_ice_candidates(&self) -> Vec<RTCIceCandidateInit> {
         std::mem::take(&mut *self.state.ice_candidates.lock().unwrap())

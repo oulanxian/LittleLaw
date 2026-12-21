@@ -49,6 +49,7 @@ pub mod remote;
 pub mod remote_media;
 pub mod remote_pipeline;
 pub mod remote_public;
+pub mod remote_webrtc;
 pub mod rendezvous;
 pub mod store;
 pub mod store_ffi;

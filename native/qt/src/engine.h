@@ -84,6 +84,20 @@ public:
   QString callSendMediaFrame(const QString &kind, const QString &codec,
                              const QByteArray &payload, int width = 0,
                              int height = 0);
+  // ---- WebRTC 真媒体轨信令(remote_webrtc 载体) ----
+  // 壳的 PeerConnection(桌面 llwebrtc/平台栈)产出的本地
+  // SDP/candidate 经此回注内核,内核绑活动会话后走已认证
+  // 直连/中转投递;对端 remoteWebRtcOffer/Answer/Ice 事件
+  // 在 pollEvents 里喂 PC。被控发 offer、主控 answer。
+  // 返回空串=已入队投递,否则内核拒绝原因(无活动会话/
+  // 角色不符等)。注意:本壳尚未接 PC,接线前调用只会把
+  // 信令发给对端,画面仍走 JPEG(见评估文档)。
+  QString remoteWebRtcOffer(const QString &sdp);
+  QString remoteWebRtcAnswer(const QString &sdp);
+  QString remoteWebRtcIce(const QString &candidate, const QString &sdpMid,
+                          int sdpMLineIndex);
+  QString remoteWebRtcIceComplete();
+  QString remoteWebRtcBye(const QString &reason);
 
   // engine.info 缓存(deviceId/deviceName/fingerprint/...)。
   QJsonObject info() const { return info_; }

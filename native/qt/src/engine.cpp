@@ -388,6 +388,47 @@ bool Engine::vaultDecryptFile(const QString &encPath,
   return true;
 }
 
+namespace {
+// WebRTC 信令回注共用:空串=已入队,否则错误原因。
+QString webrtcSignal(Engine *engine, const QString &method,
+                     const QJsonObject &fields) {
+  QString err;
+  engine->call(method, fields, &err);
+  return err;
+}
+} // namespace
+
+QString Engine::remoteWebRtcOffer(const QString &sdp) {
+  return webrtcSignal(this, QStringLiteral("remote.webrtcOffer"),
+                      QJsonObject{{"sdp", sdp}});
+}
+
+QString Engine::remoteWebRtcAnswer(const QString &sdp) {
+  return webrtcSignal(this, QStringLiteral("remote.webrtcAnswer"),
+                      QJsonObject{{"sdp", sdp}});
+}
+
+QString Engine::remoteWebRtcIce(const QString &candidate,
+                                const QString &sdpMid, int sdpMLineIndex) {
+  QJsonObject fields{{"candidate", candidate}};
+  if (!sdpMid.isEmpty())
+    fields.insert("sdpMid", sdpMid);
+  if (sdpMLineIndex >= 0)
+    fields.insert("sdpMLineIndex", sdpMLineIndex);
+  return webrtcSignal(this, QStringLiteral("remote.webrtcIce"), fields);
+}
+
+QString Engine::remoteWebRtcIceComplete() {
+  return webrtcSignal(this, QStringLiteral("remote.webrtcIceComplete"), {});
+}
+
+QString Engine::remoteWebRtcBye(const QString &reason) {
+  QJsonObject fields;
+  if (!reason.isEmpty())
+    fields.insert("reason", reason);
+  return webrtcSignal(this, QStringLiteral("remote.webrtcBye"), fields);
+}
+
 QJsonObject Engine::refreshInfo() {
   QString err;
   const QJsonObject fresh = call(QStringLiteral("engine.info"), {}, &err);

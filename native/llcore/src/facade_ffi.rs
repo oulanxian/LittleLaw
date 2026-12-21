@@ -82,6 +82,7 @@ use crate::remote::{
     RequestOptions, SessionInfo,
 };
 use crate::remote_media::{NegotiatedCodec, QosSample, VideoCodec};
+use crate::remote_webrtc::{RemoteWebRtcSignal, WebRtcPhase};
 use crate::remote_pipeline::{
     BackpressureConfig, CapturedFrame, DataChannel, DataChannelConfig, EncodedFrame,
     FrameSendOutcome, MediaReceiver, MediaSender, PassthroughEncoder, PayloadKind, PixelFormat,
@@ -3564,6 +3565,11 @@ struct RemoteFacade {
     media_host_session_id: Option<u64>,
     media_ctrl_session_id: Option<u64>,
     media_in_queue: VecDeque<ReceivedFrame>,
+    /// WebRTC 真媒体轨协商阶段(remote_webrtc 载体;与
+    /// webrtc_session_id 绑定的会话结束即失效,见
+    /// webrtc_state_json 的有效阶段推导)。
+    webrtc_phase: WebRtcPhase,
+    webrtc_session_id: Option<u64>,
 }
 
 impl RemoteFacade {
@@ -3630,6 +3636,8 @@ impl RemoteFacade {
             media_host_session_id: None,
             media_ctrl_session_id: None,
             media_in_queue: VecDeque::new(),
+            webrtc_phase: WebRtcPhase::Idle,
+            webrtc_session_id: None,
         })
     }
 
@@ -3659,6 +3667,22 @@ impl RemoteFacade {
                 Err(_) => {}
             }
         }
+    }
+
+    /// WebRTC SDP/ICE 信令入队:与 kind=remote 同一条已
+    /// 认证通道(Paired:中转令牌密封/直连 DirectSignal),
+    /// 旧版对端未知 kind 忽略、JPEG 帧不受影响。
+    fn queue_webrtc(&mut self, to_peer_id: &str, signal: &RemoteWebRtcSignal) -> Result<()> {
+        let payload = signal.to_payload()?;
+        self.outbox.push((
+            to_peer_id.to_string(),
+            payload.clone(),
+            SignalChannel::Paired,
+        ));
+        self.report_signals.push((to_peer_id.to_string(), payload));
+        self.webrtc_phase.advance(signal);
+        self.webrtc_session_id = Some(signal.session_id());
+        Ok(())
     }
 
     /// 公网信令入队:被控回应走别名通道,主控拨号/输入
@@ -3961,6 +3985,11 @@ fn route_signal_payload(engine: &Engine, from: &str, payload: &Value) -> Vec<Val
                 ("message", sv(&format!("{e}"))),
             ])],
         };
+    }
+    if payload.get("kind").and_then(|k| k.as_str())
+        == Some(crate::remote_webrtc::SIGNAL_KIND)
+    {
+        return handle_remote_webrtc_signal(engine, from, payload);
     }
     if remote_public::is_public_signal(payload) {
         return handle_public_signal(engine, from, payload, now_ms());
@@ -4477,6 +4506,146 @@ fn handle_remote_signal(
         remote.queue_messages(from_peer_id, &out.send);
     }
     events
+}
+
+
+/// 当前活动远控会话(角色, 对端 deviceId, session_id)。
+/// WebRTC 信令只允许在已授权会话内交换,无会话一律拒绝/
+/// 丢弃,SDP 里的 host candidate 不向未授权对端泄漏。
+fn active_remote_session(remote: &RemoteFacade) -> Option<(&'static str, String, u64)> {
+    if let (Some(info), Some(peer)) = (remote.host.session_info(), &remote.host_peer_id) {
+        return Some(("host", peer.clone(), info.session_id));
+    }
+    if let (Some(info), Some(peer)) = (
+        remote.controller.session_info(),
+        &remote.controller_peer_id,
+    ) {
+        return Some(("controller", peer.clone(), info.session_id));
+    }
+    None
+}
+
+/// WebRTC 协商状态 JSON(remote.state.webrtc)。存储阶段与
+/// 当前活动会话不绑定(会话已结束/已换)时报 idle,不把
+/// 上一会话的阶段带进新会话。
+fn webrtc_state_json(remote: &RemoteFacade) -> Value {
+    let active = active_remote_session(remote);
+    let (phase, session_id) = match &active {
+        Some((_, _, sid)) if remote.webrtc_session_id == Some(*sid) => {
+            (remote.webrtc_phase, Some(*sid))
+        }
+        _ => (WebRtcPhase::Idle, None),
+    };
+    obj(vec![
+        ("phase", sv(phase.as_str())),
+        (
+            "role",
+            active
+                .as_ref()
+                .map(|(role, _, _)| sv(role))
+                .unwrap_or(Value::Null),
+        ),
+        (
+            "sessionId",
+            session_id
+                .map(|sid| sv(&sid.to_string()))
+                .unwrap_or(Value::Null),
+        ),
+        // 方向口径:被控发 offer(持有屏幕轨),主控 answer。
+        ("offerer", sv("host")),
+    ])
+}
+
+/// 入站 remote_webrtc signal:已配对 + 活动会话对端 +
+/// session_id 三重门控,方向复核(主控只收 offer、被控只
+/// 收 answer,ICE/bye 双向),通过后以 remoteWebRtc* 事件
+/// 交壳喂 PeerConnection。任何不符丢弃并上报,不影响
+/// 会话与 JPEG 帧通道。
+fn handle_remote_webrtc_signal(
+    engine: &Engine,
+    from_peer_id: &str,
+    payload: &Value,
+) -> Vec<Value> {
+    let dropped = |message: String| {
+        vec![remote_event(vec![
+            ("type", sv("remoteWebRtcDropped")),
+            ("peerId", sv(from_peer_id)),
+            ("message", sv(&message)),
+        ])]
+    };
+    let signal = match RemoteWebRtcSignal::from_payload(payload) {
+        Ok(signal) => signal,
+        Err(e) => return dropped(format!("bad remote_webrtc signal: {e}")),
+    };
+    if resolve_peer(engine, from_peer_id).is_err() {
+        return dropped("remote_webrtc signal from unpaired peer".into());
+    }
+    let mut remote = lock(&engine.remote);
+    let Some((role, peer_id, session_id)) = active_remote_session(&remote) else {
+        return dropped("remote_webrtc signal without active session".into());
+    };
+    if peer_id != from_peer_id || session_id != signal.session_id() {
+        return dropped("remote_webrtc signal session mismatch".into());
+    }
+    let direction_ok = match &signal {
+        RemoteWebRtcSignal::Offer { .. } => role == "controller",
+        RemoteWebRtcSignal::Answer { .. } => role == "host",
+        _ => true,
+    };
+    if !direction_ok {
+        return dropped(format!(
+            "remote_webrtc {} from wrong role (host offers, controller answers)",
+            signal.type_name()
+        ));
+    }
+    remote.webrtc_phase.advance(&signal);
+    remote.webrtc_session_id = Some(session_id);
+    let mut pairs = vec![
+        (
+            "type",
+            sv(match &signal {
+                RemoteWebRtcSignal::Offer { .. } => "remoteWebRtcOffer",
+                RemoteWebRtcSignal::Answer { .. } => "remoteWebRtcAnswer",
+                RemoteWebRtcSignal::Ice { .. } => "remoteWebRtcIce",
+                RemoteWebRtcSignal::IceComplete { .. } => "remoteWebRtcIceComplete",
+                RemoteWebRtcSignal::Bye { .. } => "remoteWebRtcBye",
+            }),
+        ),
+        ("peerId", sv(from_peer_id)),
+        ("sessionId", sv(&session_id.to_string())),
+        ("webrtcPhase", sv(remote.webrtc_phase.as_str())),
+    ];
+    match &signal {
+        RemoteWebRtcSignal::Offer { sdp, .. } | RemoteWebRtcSignal::Answer { sdp, .. } => {
+            pairs.push(("sdp", sv(sdp)));
+        }
+        RemoteWebRtcSignal::Ice {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            ..
+        } => {
+            pairs.push(("candidate", sv(candidate)));
+            pairs.push((
+                "sdpMid",
+                sdp_mid.as_deref().map(sv).unwrap_or(Value::Null),
+            ));
+            pairs.push((
+                "sdpMLineIndex",
+                sdp_mline_index
+                    .map(|i| iv(i as i64))
+                    .unwrap_or(Value::Null),
+            ));
+        }
+        RemoteWebRtcSignal::Bye { reason, .. } => {
+            pairs.push((
+                "reason",
+                reason.as_deref().map(sv).unwrap_or(Value::Null),
+            ));
+        }
+        RemoteWebRtcSignal::IceComplete { .. } => {}
+    }
+    vec![remote_event(pairs)]
 }
 
 /// 公网事件 JSON(module=remote,public=true 与已配对
@@ -5189,6 +5358,7 @@ fn remote_state_json(engine: &Engine, remote: &RemoteFacade) -> Value {
         ),
         ("public", public_state_json(engine, remote)),
         ("media", remote.media_state_json()),
+        ("webrtc", webrtc_state_json(remote)),
         ("queuedSignals", iv(remote.outbox.len() as i64)),
         // 出站队列已全部交给中转传输(sans-IO 帧/transport
         // 真节点 WS)为 true;仍有排队(中转未连)为 false。
@@ -5479,12 +5649,93 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         "handleSignal" => {
             let from = req_str(v, "from")?;
             let payload = v.get("payload").ok_or_else(arg_err)?;
-            if !is_remote_signal(payload) {
+            let events = if is_remote_signal(payload) {
+                handle_remote_signal(engine, from, payload, now)
+            } else if payload.get("kind").and_then(|k| k.as_str())
+                == Some(crate::remote_webrtc::SIGNAL_KIND)
+            {
+                handle_remote_webrtc_signal(engine, from, payload)
+            } else {
                 return Err(Error::Arg("not a remote signal payload"));
-            }
-            let events = handle_remote_signal(engine, from, payload, now);
+            };
             let mut remote = lock(&engine.remote);
             Ok(remote_outcome(engine, &mut remote, events, Vec::new()))
+        }
+        // ------------------------------------------------ WebRTC 真媒体轨信令
+        // remote.webrtcOffer{sdp}(仅被控)/ webrtcAnswer{sdp}
+        // (仅主控)/ webrtcIce{candidate,sdpMid?,sdpMLineIndex?}
+        // / webrtcIceComplete / webrtcBye{reason?}:壳的
+        // PeerConnection 产出经此回注,内核绑当前活动会话
+        // session_id 后走已认证直连/中转通道投递;对端以
+        // remoteWebRtc* 事件收到。无活动会话/角色不符报错,
+        // 零字节上线。peerId 可选,给了必须等于会话对端。
+        "webrtcOffer" | "webrtcAnswer" | "webrtcIce" | "webrtcIceComplete"
+        | "webrtcBye" => {
+            let mut remote = lock(&engine.remote);
+            let (role, peer_id, session_id) = active_remote_session(&remote)
+                .ok_or(Error::Arg("no active remote session for webrtc signal"))?;
+            if let Some(want) = opt_str(v, "peerId") {
+                if want != peer_id {
+                    return Err(Error::Arg(
+                        "remote webrtc peerId is not the active session peer",
+                    ));
+                }
+            }
+            let signal = match name {
+                "webrtcOffer" => {
+                    if role != "host" {
+                        return Err(Error::Arg(
+                            "only the host offers (controller answers)",
+                        ));
+                    }
+                    RemoteWebRtcSignal::Offer {
+                        session_id,
+                        sdp: req_str(v, "sdp")?.to_string(),
+                    }
+                }
+                "webrtcAnswer" => {
+                    if role != "controller" {
+                        return Err(Error::Arg(
+                            "only the controller answers (host offers)",
+                        ));
+                    }
+                    RemoteWebRtcSignal::Answer {
+                        session_id,
+                        sdp: req_str(v, "sdp")?.to_string(),
+                    }
+                }
+                "webrtcIce" => RemoteWebRtcSignal::Ice {
+                    session_id,
+                    candidate: req_str(v, "candidate")?.to_string(),
+                    sdp_mid: opt_str(v, "sdpMid").map(|m| m.to_string()),
+                    sdp_mline_index: match v.get("sdpMLineIndex") {
+                        None | Some(Value::Null) => None,
+                        Some(x) => Some(
+                            x.as_i64()
+                                .and_then(|i| u16::try_from(i).ok())
+                                .ok_or_else(arg_err)?,
+                        ),
+                    },
+                },
+                "webrtcIceComplete" => RemoteWebRtcSignal::IceComplete { session_id },
+                _ => RemoteWebRtcSignal::Bye {
+                    session_id,
+                    reason: opt_str(v, "reason").map(|r| r.to_string()),
+                },
+            };
+            let type_name = signal.type_name();
+            remote.queue_webrtc(&peer_id, &signal)?;
+            let webrtc = webrtc_state_json(&remote);
+            Ok(remote_outcome(
+                engine,
+                &mut remote,
+                Vec::new(),
+                vec![
+                    ("peerId", sv(&peer_id)),
+                    ("webrtcSignal", sv(type_name)),
+                    ("webrtc", webrtc),
+                ],
+            ))
         }
         "tick" | "pollEvents" => {
             let events = remote_tick(engine, now);
@@ -10284,5 +10535,156 @@ mod remote_facade_tests {
         let meta = std::fs::read_to_string(d_dir.join("identity.json")).unwrap();
         assert!(meta.contains(&d_id), "回滚后原身份保留: {meta}");
         let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn remote_webrtc_signaling_between_two_engines() {
+        let a = temp_engine("wrtc-a", "Alice");
+        let b = temp_engine("wrtc-b", "Bob");
+        pair_up(&a, &b);
+        let (id_a, id_b) = (a.identity.device_id.clone(), b.identity.device_id.clone());
+        let sdp = "v=0\\r\\no=- 1 2 IN IP4 127.0.0.1\\r\\ns=-\\r\\nt=0 0\\r\\n";
+
+        // 无活动会话:offer/ice 报错,零字节上线。
+        assert!(dispatch(
+            &b,
+            &format!(r#"{{"method":"remote.webrtcOffer","sdp":"{sdp}","nowMs":100}}"#)
+        )
+        .is_err());
+
+        // A 申请、B 授权,建立已配对远控会话(B=被控)。
+        let out = call(
+            &a,
+            &format!(
+                r#"{{"method":"remote.request","peerId":"{id_b}","nowMs":1000,"permissions":{{"view":true,"input":true}}}}"#
+            ),
+        );
+        let events = deliver(&a, &b, &out, 1100);
+        assert!(has_type(&events, "remoteRequested"));
+        let out = call(
+            &b,
+            &format!(
+                r#"{{"method":"remote.respond","peerId":"{id_a}","accept":true,"nowMs":1200,"permissions":{{"view":true,"input":true}}}}"#
+            ),
+        );
+        let events = deliver(&b, &a, &out, 1300);
+        assert!(has_type(&events, "remoteAccepted"), "events: {events:?}");
+
+        // 方向强制:主控不能 offer、被控不能 answer。
+        assert!(dispatch(
+            &a,
+            &format!(r#"{{"method":"remote.webrtcOffer","sdp":"{sdp}","nowMs":1400}}"#)
+        )
+        .is_err());
+        assert!(dispatch(
+            &b,
+            &format!(r#"{{"method":"remote.webrtcAnswer","sdp":"{sdp}","nowMs":1400}}"#)
+        )
+        .is_err());
+        // 非 SDP 文本拒绝。
+        assert!(dispatch(
+            &b,
+            r#"{"method":"remote.webrtcOffer","sdp":"hello","nowMs":1400}"#
+        )
+        .is_err());
+
+        // 被控 offer → 主控收到 remoteWebRtcOffer(带 SDP)。
+        let out = call(
+            &b,
+            &format!(r#"{{"method":"remote.webrtcOffer","sdp":"{sdp}","nowMs":1500}}"#),
+        );
+        assert_eq!(
+            out.get("webrtc")
+                .and_then(|w| w.get("phase"))
+                .and_then(|x| x.as_str()),
+            Some("offered")
+        );
+        let events = deliver(&b, &a, &out, 1600);
+        let offer = events
+            .iter()
+            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("remoteWebRtcOffer"))
+            .expect("controller receives offer");
+        assert!(offer
+            .get("sdp")
+            .and_then(|x| x.as_str())
+            .map(|x| x.starts_with("v=0"))
+            .unwrap_or(false));
+
+        // 主控 answer + 双向 trickle ICE + iceComplete。
+        let out = call(
+            &a,
+            &format!(r#"{{"method":"remote.webrtcAnswer","sdp":"{sdp}","nowMs":1700}}"#),
+        );
+        let events = deliver(&a, &b, &out, 1800);
+        assert!(has_type(&events, "remoteWebRtcAnswer"), "events: {events:?}");
+        let out = call(
+            &b,
+            r#"{"method":"remote.webrtcIce","candidate":"candidate:1 1 udp 2130706431 127.0.0.1 9 typ host","sdpMid":"0","sdpMLineIndex":0,"nowMs":1900}"#,
+        );
+        let events = deliver(&b, &a, &out, 2000);
+        let ice = events
+            .iter()
+            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("remoteWebRtcIce"))
+            .expect("controller receives ice");
+        assert_eq!(
+            ice.get("sdpMid").and_then(|x| x.as_str()),
+            Some("0")
+        );
+        let out = call(
+            &a,
+            r#"{"method":"remote.webrtcIceComplete","nowMs":2100}"#,
+        );
+        let events = deliver(&a, &b, &out, 2200);
+        assert!(has_type(&events, "remoteWebRtcIceComplete"));
+
+        // state 上报协商阶段;伪造 sessionId 的入站信令被丢弃。
+        let state = call(&b, r#"{"method":"remote.state"}"#);
+        assert_eq!(
+            state
+                .get("remote")
+                .and_then(|r| r.get("webrtc"))
+                .and_then(|w| w.get("phase"))
+                .and_then(|x| x.as_str()),
+            Some("negotiating")
+        );
+        let forged = obj(vec![
+            ("kind", sv("remote_webrtc")),
+            ("v", iv(1)),
+            ("sessionId", sv("999999")),
+            (
+                "signal",
+                obj(vec![("type", sv("answer")), ("sdp", sv("v=0 forged"))]),
+            ),
+        ]);
+        let req = obj(vec![
+            ("method", sv("remote.handleSignal")),
+            ("from", sv(&id_a)),
+            ("payload", forged),
+            ("nowMs", iv(2300)),
+        ])
+        .to_json();
+        let out = call(&b, &req);
+        assert!(has_type(&events_of(&out), "remoteWebRtcDropped"));
+
+        // bye 回退:阶段 closed,会话本身仍在(JPEG 可继续)。
+        let out = call(
+            &a,
+            r#"{"method":"remote.webrtcBye","reason":"ice-failed","nowMs":2400}"#,
+        );
+        let events = deliver(&a, &b, &out, 2500);
+        assert!(has_type(&events, "remoteWebRtcBye"));
+        let state = call(&b, r#"{"method":"remote.state"}"#);
+        let remote = state.get("remote").unwrap();
+        assert_eq!(
+            remote.get("state").and_then(|x| x.as_str()),
+            Some("active")
+        );
+        assert_eq!(
+            remote
+                .get("webrtc")
+                .and_then(|w| w.get("phase"))
+                .and_then(|x| x.as_str()),
+            Some("closed")
+        );
     }
 }
