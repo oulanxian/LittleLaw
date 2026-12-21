@@ -65,6 +65,20 @@ build_core() {
     cp "$NATIVE_DIR/target/$target/$PROFILE/libllwebrtc.a" \
        "$LIBS_DIR/$target/libllwebrtc.a"
     echo "    -> Libs/$target/libllwebrtc.a"
+    # 单库链接前提:libllwebrtc.a 须含 Swift 调用的 llcore
+    # 入口(Apple 重导出,见 llwebrtc/src/ffi.rs)。缺失时
+    # 明示,不让链接期只剩 exit 1。
+    for symbol in _llcore_abi_version _llcore_engine_create \
+        _llcore_engine_close _llcore_engine_call \
+        _llcore_oob_encode _llcore_oob_decode _llcore_qr_split \
+        _llcore_qr_parse_frame _llcore_qr_reassemble \
+        _llrtc_peer_create; do
+      if ! nm -gU "$LIBS_DIR/$target/libllwebrtc.a" 2>/dev/null \
+          | grep -q " $symbol$"; then
+        echo "::error::$target libllwebrtc.a 缺 $symbol 符号,单库链接前提不成立" >&2
+        exit 1
+      fi
+    done
   done
 }
 
@@ -112,8 +126,13 @@ build_xcframework() {
   if command -v swift >/dev/null 2>&1; then
     echo "==> swift build 探针(host triple)"
     if ! LIBRARY_PATH="$LIBS_DIR/$(host_triple)" swift build > /tmp/ll-swift-build.log 2>&1; then
-      grep -E "error:|duplicate symbol|Undefined symbols|ld: " /tmp/ll-swift-build.log | head -5 | while IFS= read -r line; do echo "::error::swift build: $line" >&2; done
-      tail -20 /tmp/ll-swift-build.log >&2
+      # annotation 只发真错误行(排除 ld warning 占位):
+      # 编译 error、duplicate/undefined 符号及其上下文。
+      grep -v "ld: warning:" /tmp/ll-swift-build.log \
+        | grep -E "error:|duplicate symbol|Undefined symbols|symbol\(s\) not found|ld: " \
+        | head -10 \
+        | while IFS= read -r line; do echo "::error::swift build: $line" >&2; done
+      tail -40 /tmp/ll-swift-build.log >&2
       exit 1
     fi
     echo "    swift build 探针通过"

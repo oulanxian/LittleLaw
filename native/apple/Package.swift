@@ -55,12 +55,11 @@ let package = Package(
             name: "LittleLawCore",
             dependencies: ["CLlcore", "CLlwebrtc"],
             linkerSettings: [
-                .linkedLibrary("llcore"),
+                // 只链 libllwebrtc.a：它内含 llcore/llcrypto/std，
+                // 且 Apple 目标在 llwebrtc 内重导出 Swift 调用的
+                // llcore C 入口；再链 libllcore.a 会 duplicate
+                // symbol（新版 ld 已忽略 -multiply_defined）。
                 .linkedLibrary("llwebrtc"),
-                // 双 Rust 静态库各含 std/ring/rusqlite 副本,
-                // 同链 duplicate symbol;suppress 取先到定义
-                // (两份同源同版本,语义一致)。
-                .unsafeFlags(["-Xlinker", "-multiply_defined", "-Xlinker", "suppress"]),
                 // llcore 静态库内含 rusqlite bundled SQLite 与 ring，
                 // Apple 平台通常还需链接系统框架；以下为预估清单，未验证，
                 // 链接报错时按 ld 提示增删（常见还有 Security/CoreFoundation）。

@@ -91,8 +91,6 @@ targets:
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../Libs/aarch64-apple-ios"
         "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../Libs/aarch64-apple-ios-sim"
-        # 双 Rust 静态库 duplicate symbol 抑制(见 Package.swift)。
-        OTHER_LDFLAGS: "$(inherited) -Xlinker -multiply_defined -Xlinker suppress"
 
   # ReplayKit Broadcast Upload Extension(看屏指导帧源,源码占位计数丢帧)。
   # Info.plist 由下方 properties 生成到 App/BroadcastExtension-Info.plist
@@ -155,7 +153,6 @@ targets:
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         # universal 静态库由 build.sh xcframework 的 lipo 步骤生成。
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../Libs/universal-apple-darwin"
-        OTHER_LDFLAGS: "$(inherited) -Xlinker -multiply_defined -Xlinker suppress"
 
 schemes:
   LittleLaw:

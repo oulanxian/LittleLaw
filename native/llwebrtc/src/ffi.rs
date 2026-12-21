@@ -1986,7 +1986,6 @@ pub unsafe extern "C" fn llrtc_peer_create(
     userdata: *mut c_void,
     out: *mut *mut LlrtcPeer,
 ) -> c_int {
-    llcore_symbol_anchor();
     finish_code(guard(|| {
         if out.is_null() {
             return err(LLRTC_ERR_ARG, "out is NULL");
@@ -2369,18 +2368,111 @@ mod tests {
     }
 }
 
-/// Apple 单静态库链接锚点:壳只链 libllwebrtc.a(双 Rust
-/// 静态库同链 duplicate symbol),llcore C ABI 符号须保留
-/// 在本库内。llrtc_peer_create 调用本函数引用壳实际调用
-/// 的 llcore 入口,防 LTO 剥离未被 llwebrtc 引用的成员。
-fn llcore_symbol_anchor() {
-    std::hint::black_box(llcore::llcore_abi_version as *const () as usize);
-    std::hint::black_box(llcore::facade_ffi::llcore_engine_create as *const () as usize);
-    std::hint::black_box(llcore::facade_ffi::llcore_engine_close as *const () as usize);
-    std::hint::black_box(llcore::facade_ffi::llcore_engine_call as *const () as usize);
-    std::hint::black_box(llcore::ffi::llcore_oob_encode as *const () as usize);
-    std::hint::black_box(llcore::ffi::llcore_oob_decode as *const () as usize);
-    std::hint::black_box(llcore::ffi::llcore_qr_split as *const () as usize);
-    std::hint::black_box(llcore::ffi::llcore_qr_parse_frame as *const () as usize);
-    std::hint::black_box(llcore::ffi::llcore_qr_reassemble as *const () as usize);
+/// Apple 单静态库重导出：壳只链 libllwebrtc.a。llcore 作为
+/// 依赖 crate 编入本库时，其 #[no_mangle] 入口在 Apple LTO
+/// 下会被内部化（nm -gU 查不到 _llcore_engine_create），
+/// Swift 侧无法解析；同时再链 libllcore.a 又会因两库各含
+/// 一份 llcore/llcrypto/std 而 duplicate symbol。故在最终
+/// crate 内以同名 C 入口转发 Swift 实际调用的 llcore ABI，
+/// 只在 Apple 目标生成，其他平台壳仍双库链接、不重复。
+#[cfg(target_vendor = "apple")]
+mod apple_llcore_reexports {
+    use std::ffi::{c_int, c_void};
+
+    #[no_mangle]
+    pub extern "C" fn llcore_abi_version() -> u32 {
+        llcore::llcore_abi_version()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_engine_create(
+        config: *const u8,
+        config_len: usize,
+        out_handle: *mut *mut c_void,
+    ) -> c_int {
+        llcore::facade_ffi::llcore_engine_create(config, config_len, out_handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_engine_close(handle: *mut c_void) {
+        llcore::facade_ffi::llcore_engine_close(handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_engine_call(
+        handle: *mut c_void,
+        request: *const u8,
+        request_len: usize,
+        out: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int {
+        llcore::facade_ffi::llcore_engine_call(
+            handle, request, request_len, out, out_cap, out_len,
+        )
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_oob_encode(
+        api_json: *const u8,
+        api_json_len: usize,
+        out: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int {
+        llcore::ffi::llcore_oob_encode(api_json, api_json_len, out, out_cap, out_len)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_oob_decode(
+        encoded: *const u8,
+        encoded_len: usize,
+        out: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int {
+        llcore::ffi::llcore_oob_decode(encoded, encoded_len, out, out_cap, out_len)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_qr_split(
+        payload: *const u8,
+        payload_len: usize,
+        chunk_size: u32,
+        out: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int {
+        llcore::ffi::llcore_qr_split(
+            payload, payload_len, chunk_size, out, out_cap, out_len,
+        )
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_qr_parse_frame(
+        frame: *const u8,
+        frame_len: usize,
+        out: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int {
+        llcore::ffi::llcore_qr_parse_frame(frame, frame_len, out, out_cap, out_len)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn llcore_qr_reassemble(
+        frames_json: *const u8,
+        frames_json_len: usize,
+        out: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int {
+        llcore::ffi::llcore_qr_reassemble(
+            frames_json,
+            frames_json_len,
+            out,
+            out_cap,
+            out_len,
+        )
+    }
 }
