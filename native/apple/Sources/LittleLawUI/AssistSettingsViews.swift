@@ -366,7 +366,17 @@ public struct SettingsView: View {
     @State private var draft: TransportSettings?
     @State private var applyNotice: String?
     @State private var applying = false
-    @State private var notificationStatus = "检查中…"
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var notificationPermission: UNAuthorizationStatus?
+    @State private var requestingNotifications = false
+    private var notificationStatus: String {
+        guard let status = notificationPermission else { return "检查中…" }
+        switch status {
+        case .notDetermined: return "未开启"
+        case .denied: return "已关闭"
+        default: return "已开启"
+        }
+    }
     @State private var backupUrl: URL?
     @State private var backingUp = false
     @State private var showingRestorePicker = false
@@ -391,7 +401,7 @@ public struct SettingsView: View {
                 draft = state.transportSettings
             }
         }
-        .task { await refreshNotificationStatus() }
+        .task(id: scenePhase) { if scenePhase == .active { await refreshNotificationStatus() } }
         .fileImporter(
             isPresented: $showingRestorePicker,
             allowedContentTypes: [.folder]
@@ -575,15 +585,33 @@ public struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Text("未接远程推送服务：App 在后台/被杀时靠中转离线邮箱暂存，打开后补投；App 运行期间新消息/配对请求会发本地通知（需授权）。")
+                Text("在 App 运行期间提醒新消息和配对请求，退出后无法实时通知。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Button("请求通知权限") {
-                    Task {
-                        _ = try? await UNUserNotificationCenter.current()
-                            .requestAuthorization(options: [.alert, .sound, .badge])
-                        await refreshNotificationStatus()
+                if notificationPermission == .notDetermined {
+                    Button("开启本地通知") {
+                        requestingNotifications = true
+                        Task {
+                            defer { requestingNotifications = false }
+                            do {
+                                _ = try await UNUserNotificationCenter.current()
+                                    .requestAuthorization(options: [.alert, .sound, .badge])
+                            } catch {
+                                state.showNotice("无法开启通知，请检查系统设置")
+                            }
+                            await refreshNotificationStatus()
+                        }
                     }
+                    .disabled(requestingNotifications)
+                } else if notificationPermission == .denied {
+                    #if os(iOS)
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                        Link("前往通知设置", destination: url)
+                    }
+                    #else
+                    Text("可在系统设置的「通知」中允许 LittleLaw 发送提醒。")
+                        .font(.footnote)
+                    #endif
                 }
             }
             VStack(alignment: .leading, spacing: 8) {
@@ -698,26 +726,8 @@ public struct SettingsView: View {
     }
 
     private func refreshNotificationStatus() async {
-        let settings = await UNUserNotificationCenter.current()
-            .notificationSettings()
-        switch settings.authorizationStatus {
-        // .ephemeral 仅 iOS 14+（App Clip 临时授权），
-        // macOS 上该 case 不存在（API_UNAVAILABLE），
-        // 不守卫 macOS swift build 直接挂。
-        #if os(iOS)
-        case .authorized, .provisional, .ephemeral:
-            notificationStatus = "已授权"
-        #else
-        case .authorized, .provisional:
-            notificationStatus = "已授权"
-        #endif
-        case .denied:
-            notificationStatus = "已拒绝（去系统设置开启）"
-        case .notDetermined:
-            notificationStatus = "未决定"
-        @unknown default:
-            notificationStatus = "未知"
-        }
+        notificationPermission = await UNUserNotificationCenter.current()
+            .notificationSettings().authorizationStatus
     }
 
     private func applyDraft() {

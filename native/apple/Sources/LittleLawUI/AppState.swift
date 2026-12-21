@@ -621,15 +621,6 @@ public final class AppState: ObservableObject {
         self.deviceName = (trimmed?.isEmpty == false) ? trimmed : DeviceIdentity.name
         transportSettings = TransportSettings.load()
         await restartEngine()
-        // 本地通知授权：未决定时启动即请求，否则后台新消息/
-        // 配对请求通知被系统静默丢弃（此前只有设置页按钮，
-        // 多数用户永远收不到）。拒绝后设置页仍可改。
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-        if settings.authorizationStatus == .notDetermined {
-            _ = try? await center.requestAuthorization(
-                options: [.alert, .sound, .badge])
-        }
     }
 
     /// 设置页保存 transport 配置：校验 -> 持久化 -> 重建引擎。
