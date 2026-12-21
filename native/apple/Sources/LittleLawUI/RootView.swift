@@ -11,14 +11,33 @@ import SwiftUI
 public struct RootView: View {
     @EnvironmentObject private var state: AppState
     @State private var selectedSection: AppSection = .workbench
+    /// sheet / 远控 cover 当前是否真的在屏（onAppear/
+    /// onDisappear 维护）。两者交接时靠它串行化：高优先
+    /// sheet 要上时先收 cover、cover 真消失后再弹 sheet，
+    /// 反之亦然；同一更新里一收一弹，SwiftUI 会吞掉后弹
+    /// 的那个且不再重试（来电无提示/远控回不来）。
+    // 计数而非 Bool：sheet 内容切换（配对->来电）时
+    // 旧内容 onDisappear 与新内容 onAppear 顺序不定，
+    // Bool 会被误清成「不在屏」。
+    @State private var sheetAppearCount = 0
+    @State private var remoteCoverAppearCount = 0
+    private var sheetVisible: Bool { sheetAppearCount > 0 }
+    private var remoteCoverVisible: Bool {
+        remoteCoverAppearCount > 0
+    }
 
     public init() {}
 
     /// 全局呈现优先级：来电 > 远控邀请 > 公网邀请 >
     /// 配对请求 > 远控会话。此前根视图叠三个 .alert +
     /// 一个 .sheet，SwiftUI 同层多 alert/sheet 互相吞
-    /// 呈现，是「对方无提示」的一大来源；现统一单
-    /// sheet(item:) 驱动，任意页面都能弹。
+    /// 呈现，是「对方无提示」的一大来源；现高优先四项
+    /// 统一单 sheet(item:) 驱动，任意页面都能弹。
+    /// iOS 远控会话不走 sheet：iOS 26 的 .large sheet
+    /// 背景半透明，下层设备页/tab 会透出来与工具栏重叠
+    /// （界面破碎真机反馈），改独立 fullScreenCover；
+    /// macOS 无 fullScreenCover，远控仍是同一 sheet 的
+    /// 最低优先项。
     private enum RootSheet: String, Identifiable {
         case call, remoteInvite, publicInvite, pair, remoteSession
         var id: String { rawValue }
@@ -29,11 +48,24 @@ public struct RootView: View {
         if state.remoteAlert != nil { return .remoteInvite }
         if state.publicAlert != nil { return .publicInvite }
         if state.pairAlert != nil { return .pair }
+        #if os(macOS)
         if state.remoteSessionPresented, state.remoteSessionLive {
             return .remoteSession
         }
+        #endif
         return nil
     }
+
+    #if os(iOS)
+    /// iOS 远控 cover 是否应呈现：优先级最低，高优先
+    /// sheet 在场（或还没收完）时让位，收完自动回来；
+    /// presented 不清，会话不断、不用点悬浮条重开。
+    private var remoteSessionCoverPresented: Bool {
+        activeSheet == nil && !sheetVisible
+            && state.remoteSessionPresented
+            && state.remoteSessionLive
+    }
+    #endif
 
     public var body: some View {
         rootContent
@@ -44,7 +76,10 @@ public struct RootView: View {
             .overlay(alignment: .bottom) { sessionPill }
             .zIndex(1)
             .sheet(item: Binding<RootSheet?>(
-                get: { activeSheet },
+                // 远控 cover 还在屏时先不弹 sheet：cover 因
+                // 高优先项到达而收起、onDisappear 后这里才
+                // 放行，避免一收一弹互相吞（见 sheetVisible）。
+                get: { remoteCoverVisible ? nil : activeSheet },
                 set: { newValue in
                     if newValue == nil {
                         handleSheetDismiss()
@@ -53,7 +88,27 @@ public struct RootView: View {
             ) { sheet in
                 sheetContent(sheet)
                     .environmentObject(state)
+                    .onAppear { sheetAppearCount += 1 }
+                    .onDisappear { sheetAppearCount -= 1 }
             }
+            #if os(iOS)
+            .fullScreenCover(isPresented: Binding<Bool>(
+                get: { remoteSessionCoverPresented },
+                set: { newValue in
+                    // 只认用户收起/断开（dismiss()）：高优先
+                    // sheet 抢占导致的收起不清 presented，
+                    // sheet 收完 cover 自动回来。
+                    if !newValue, activeSheet == nil {
+                        state.remoteSessionPresented = false
+                    }
+                })
+            ) {
+                RemoteSessionView()
+                    .environmentObject(state)
+                    .onAppear { remoteCoverAppearCount += 1 }
+                    .onDisappear { remoteCoverAppearCount -= 1 }
+            }
+            #endif
     }
 
     @ViewBuilder
@@ -97,11 +152,11 @@ public struct RootView: View {
                     #endif
             }
         case .remoteSession:
+            // 仅 macOS 走这里（sheet）；iOS 走根视图的
+            // 独立 fullScreenCover，不再用 .large sheet +
+            // presentationCompactAdaptation（半透明透底）。
             RemoteSessionView()
-                #if os(iOS)
-                .presentationDetents([.large])
-                .presentationCompactAdaptation(.fullScreenCover)
-                #else
+                #if os(macOS)
                 .frame(minWidth: 720, minHeight: 640)
                 #endif
         }

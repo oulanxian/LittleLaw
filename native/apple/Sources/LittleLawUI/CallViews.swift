@@ -240,6 +240,15 @@ struct RemoteFrameView: View {
     @State private var annotationMode = false
     @State private var keyboardText = ""
     @State private var lastDragSent = Date.distantPast
+    /// 本次拖拽是否已发 pointerDown。不能用
+    /// translation == .zero 判首帧：DragGesture 首个
+    /// onChanged 的 translation 通常已非零，旧判据下
+    /// Down 从未发出、只有 Move/Up，对方（Windows）
+    /// 收到无按下的移动/抬起等于没点（主控点不动）。
+    @State private var dragPointerDown = false
+    /// 最近一次 Down/Move 的归一化坐标：切模式/界面
+    /// 消失时补发 Up 用，避免对方鼠标卡在按下状态。
+    @State private var lastPointerPoint = (x: 0.5, y: 0.5)
     /// 画面缩放/平移：双指捏合缩放（操作模式下也可），
     /// 「缩放」模式单指拖动平移，双击复位。默认完整
     /// 适配不裁切（scaledToFit letterbox）。
@@ -274,15 +283,29 @@ struct RemoteFrameView: View {
                 keyboardSection
             }
         }
+        .onDisappear { releasePointerIfNeeded() }
     }
 
     private var modeSelection: Binding<Int> {
         Binding(
             get: { zoomMode ? 2 : (annotationMode ? 1 : 0) },
             set: { value in
+                // 按下未抬就切走操作模式：先补 Up，
+                // 否则对方鼠标卡按下、下一拖也丢 Down。
+                if value != 0 { releasePointerIfNeeded() }
                 zoomMode = value == 2
                 annotationMode = value == 1
             })
+    }
+
+    private func releasePointerIfNeeded() {
+        guard dragPointerDown else { return }
+        dragPointerDown = false
+        state.enqueueRemoteInput(event: pointerEvent(
+            "pointerUp",
+            x: lastPointerPoint.x, y: lastPointerPoint.y,
+            button: 1))
+        state.enqueueRemoteInputFlush()
     }
 
     private func resetZoom() {
@@ -433,6 +456,21 @@ struct RemoteFrameView: View {
             min(1, max(0, Double((content.y - rect.minY) / rect.height))))
     }
 
+    /// button 用 Qt::MouseButton 数字（1 左 / 2 右 /
+    /// 4 中），与 Qt/Android 发送端一致：接收端
+    /// toInt(1) 读数字，字符串 "right" 解析失败兜底
+    /// 成左键，右键永远点成左键。
+    private func pointerEvent(
+        _ kind: String, x: Double, y: Double, button: Int
+    ) -> [String: JSONValue] {
+        [
+            "kind": .string(kind),
+            "x": .number(x),
+            "y": .number(y),
+            "button": .number(Double(button)),
+        ]
+    }
+
     private func handleDrag(
         _ value: DragGesture.Value, in size: CGSize, ended: Bool
     ) {
@@ -440,94 +478,107 @@ struct RemoteFrameView: View {
         let current = normalized(value.location, in: size)
         if annotationMode {
             guard ended else { return }
-            Task {
-                await state.sendRemoteInput(event: [
-                    "kind": .string("annotation"),
-                    "annotationKind": .string("drawPoint"),
-                    "x": .number(current.x),
-                    "y": .number(current.y),
-                ])
-            }
+            state.enqueueRemoteInput(event: [
+                "kind": .string("annotation"),
+                "annotationKind": .string("drawPoint"),
+                "x": .number(current.x),
+                "y": .number(current.y),
+            ])
             return
         }
         if ended {
-            Task {
-                await state.sendRemoteInput(event: [
-                    "kind": .string("pointerUp"),
-                    "x": .number(current.x),
-                    "y": .number(current.y),
-                    "button": .string("left"),
-                ])
-                await state.flushRemoteInput()
+            // tap 可能只有 onEnded、没有 onChanged：
+            // 没发过 Down 就先补 Down 再 Up，保证对方
+            // 收到完整一次点击，而不是孤零零的 Up。
+            if !dragPointerDown {
+                state.enqueueRemoteInput(event: pointerEvent(
+                    "pointerDown", x: start.x, y: start.y, button: 1))
             }
+            dragPointerDown = false
+            lastPointerPoint = current
+            state.enqueueRemoteInput(event: pointerEvent(
+                "pointerUp", x: current.x, y: current.y, button: 1))
+            state.enqueueRemoteInputFlush()
+            return
+        }
+        // 首个 onChanged 无条件先发 Down（落点用
+        // startLocation），之后才轮到节流的 Move；
+        // Down 不受节流窗口影响、永不被吞。
+        if !dragPointerDown {
+            dragPointerDown = true
+            lastPointerPoint = start
+            lastDragSent = Date()
+            state.enqueueRemoteInput(event: pointerEvent(
+                "pointerDown", x: start.x, y: start.y, button: 1))
             return
         }
         let now = Date()
-        let isFirst = value.translation == .zero
-        guard isFirst || now.timeIntervalSince(lastDragSent) > 0.05 else {
+        guard now.timeIntervalSince(lastDragSent) > 0.05 else {
             return
         }
         lastDragSent = now
-        Task {
-            await state.sendRemoteInput(event: [
-                "kind": .string(isFirst ? "pointerDown" : "pointerMove"),
-                "x": .number(isFirst ? start.x : current.x),
-                "y": .number(isFirst ? start.y : current.y),
-                "button": .string("left"),
-            ])
-        }
+        lastPointerPoint = current
+        state.enqueueRemoteInput(event: pointerEvent(
+            "pointerMove", x: current.x, y: current.y, button: 1))
     }
 
     private func sendRightClick() {
-        Task {
-            await state.sendRemoteInput(event: [
-                "kind": .string("pointerDown"),
-                "x": .number(0.5), "y": .number(0.5),
-                "button": .string("right"),
-            ])
-            await state.sendRemoteInput(event: [
-                "kind": .string("pointerUp"),
-                "x": .number(0.5), "y": .number(0.5),
-                "button": .string("right"),
-            ])
-        }
+        // 同步入队 AppState 串行链：Down 必在 Up 前
+        // 发出，不再每事件独立 Task 乱序。
+        state.enqueueRemoteInput(event: pointerEvent(
+            "pointerDown", x: 0.5, y: 0.5, button: 2))
+        state.enqueueRemoteInput(event: pointerEvent(
+            "pointerUp", x: 0.5, y: 0.5, button: 2))
+        state.enqueueRemoteInputFlush()
     }
 
+    /// 特殊键发 Qt::Key 数字码（与 Qt 发送端 e->key()
+    /// 一致）：接收端 toInt() 读数字映射 VK，字符串
+    /// "Return" 解析成 0、无映射被丢弃。码值对照
+    /// Qt input_inject 的 qtKeyToVk 表。
+    private static let specialKeyCodes: [String: Int] = [
+        "Escape": 0x01000000,
+        "Tab": 0x01000001,
+        "Backspace": 0x01000003,
+        "Return": 0x01000004,
+        "Left": 0x01000012,
+        "Up": 0x01000013,
+        "Right": 0x01000014,
+        "Down": 0x01000015,
+    ]
+
     private func sendSpecialKey(_ key: String) {
-        Task {
-            await state.sendRemoteInput(event: [
-                "kind": .string("keyDown"),
-                "key": .string(key),
-            ])
-            await state.sendRemoteInput(event: [
-                "kind": .string("keyUp"),
-                "key": .string(key),
-            ])
-        }
+        guard let code = Self.specialKeyCodes[key] else { return }
+        state.enqueueRemoteInput(event: [
+            "kind": .string("keyDown"),
+            "key": .number(Double(code)),
+        ])
+        state.enqueueRemoteInput(event: [
+            "kind": .string("keyUp"),
+            "key": .number(Double(code)),
+        ])
+        state.enqueueRemoteInputFlush()
     }
 
     private func sendWheel(deltaY: Int) {
-        Task {
-            await state.sendRemoteInput(event: [
-                "kind": .string("wheel"),
-                "x": .number(0.5), "y": .number(0.5),
-                "deltaYMilli": .number(Double(deltaY * 1000)),
-                "deltaXMilli": .number(0),
-            ])
-            await state.flushRemoteInput()
-        }
+        state.enqueueRemoteInput(event: [
+            "kind": .string("wheel"),
+            "x": .number(0.5), "y": .number(0.5),
+            "deltaYMilli": .number(Double(deltaY * 1000)),
+            "deltaXMilli": .number(0),
+        ])
+        state.enqueueRemoteInputFlush()
     }
 
     private func sendKeyboardText() {
         let text = keyboardText
         guard !text.isEmpty else { return }
         keyboardText = ""
-        Task {
-            await state.sendRemoteInput(event: [
-                "kind": .string("textInput"),
-                "text": .string(text),
-            ])
-        }
+        state.enqueueRemoteInput(event: [
+            "kind": .string("textInput"),
+            "text": .string(text),
+        ])
+        state.enqueueRemoteInputFlush()
     }
 }
 
@@ -695,16 +746,20 @@ struct PairConfirmView: View {
     }
 }
 
-/// 独立远控界面（全局 sheet，任意页面可达），主控/被控
-/// 严格分开，不混排重复区：
+/// 独立远控界面（iOS 全屏 cover / macOS sheet，任意
+/// 页面可达），主控/被控严格分开，不混排重复区：
 /// - 主控：只有画面（全屏优先，横屏自然撑满）+ 可收起
 ///   操作工具栏（画质/帧率/剪贴板/文件/键盘/断开）。
 /// - 被控：只有状态 + 本次权限开关 + 断开。
 /// - 等待授权：只有等待状态 + 取消。
+/// 全状态自带不透明背景（主控黑、其余系统背景）：
+/// iOS 26 呈现层默认半透明，无背景时下层设备页/tab
+/// 会透出来与工具栏/等待层重叠（界面破碎）。
 /// 收起不中断会话，根视图悬浮条可再打开。
 struct RemoteSessionView: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var now = Date()
     @State private var showingFileImporter = false
     @State private var toolbarExpanded = true
@@ -743,52 +798,80 @@ struct RemoteSessionView: View {
         return "远控会话"
     }
 
+    /// 全状态不透明背景：主控黑（画面 letterbox 融为
+    /// 一体），被控/等待/空状态用系统背景。
+    private var sessionBackground: Color {
+        if isControlling { return .black }
+        #if os(iOS)
+        return Color(uiColor: .systemBackground)
+        #else
+        return Color(nsColor: .windowBackgroundColor)
+        #endif
+    }
+
     var body: some View {
-        GeometryReader { geometry in
-            if isControlling, geometry.size.width > geometry.size.height {
-                // 横屏主控：画面全屏撑满，头部/工具栏浮层叠加，
-                // 不再上下挤压画面（此前横屏少一块/被裁）。
-                ZStack {
-                    Color.black.ignoresSafeArea()
-                    RemoteFrameView(
-                        frameHeight: nil, showKeyboard: keyboardShown)
-                        .padding(.horizontal, 8)
-                    VStack {
-                        header
-                            .padding(8)
-                            .background(
-                                .regularMaterial,
-                                in: RoundedRectangle(cornerRadius: 12))
-                        Spacer()
-                        if toolbarExpanded {
-                            toolbar
+        ZStack {
+            // 背景铺满含安全区外；内容 GeometryReader
+            // 仍在安全区内，工具栏不压 tab/Home 条。
+            sessionBackground.ignoresSafeArea()
+            GeometryReader { geometry in
+                if isControlling,
+                   geometry.size.width > geometry.size.height {
+                    // 横屏主控：画面全屏撑满，头部/工具栏浮层
+                    // 叠加，不再上下挤压画面（此前横屏少一块/
+                    // 被裁）。浮层在 GeometryReader 安全区内。
+                    ZStack {
+                        RemoteFrameView(
+                            frameHeight: nil,
+                            showKeyboard: keyboardShown)
+                            .padding(.horizontal, 8)
+                        VStack {
+                            header
                                 .padding(8)
                                 .background(
                                     .regularMaterial,
-                                    in: RoundedRectangle(cornerRadius: 12))
+                                    in: RoundedRectangle(
+                                        cornerRadius: 12))
+                            Spacer()
+                            if toolbarExpanded {
+                                toolbar
+                                    .padding(8)
+                                    .background(
+                                        .regularMaterial,
+                                        in: RoundedRectangle(
+                                            cornerRadius: 12))
+                            }
+                        }
+                        .padding(8)
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        header
+                        if isControlling {
+                            controllingBody
+                        } else if isHost {
+                            hostBody
+                        } else if isWaiting {
+                            waitingStatus
+                        } else {
+                            EmptyStateView(
+                                title: "暂无进行中的远控会话",
+                                message: "在协助页申请或接受协助后，这里显示画面与控制")
+                            Spacer()
                         }
                     }
-                    .padding(8)
+                    .padding(isControlling ? 10 : 16)
                 }
-            } else {
-                VStack(spacing: 10) {
-                    header
-                    if isControlling {
-                        controllingBody
-                    } else if isHost {
-                        hostBody
-                    } else if isWaiting {
-                        waitingStatus
-                    } else {
-                        EmptyStateView(
-                            title: "暂无进行中的远控会话",
-                            message: "在协助页申请或接受协助后，这里显示画面与控制")
-                        Spacer()
-                    }
-                }
-                .padding(isControlling ? 10 : 16)
             }
         }
+        // 主控黑底配深色方案：标题/工具栏/键盘区文字
+        // 与材质按深色渲染，不出现黑底黑字。
+        .environment(
+            \.colorScheme,
+            isControlling ? .dark : systemColorScheme)
+        // 呈现层本身也设不透明背景（cover/sheet 边缘、
+        // 转场期间不透出下层页面）。
+        .presentationBackground(sessionBackground)
         .task {
             while !Task.isCancelled {
                 now = Date()

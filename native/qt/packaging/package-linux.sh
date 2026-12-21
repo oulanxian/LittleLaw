@@ -6,6 +6,7 @@
 # staging_dir 是 cmake --install 的产物目录,布局:
 #   <staging>/bin/littlelaw-qt
 #   <staging>/lib/libllcore.so
+#   <staging>/lib/libllwebrtc.so(可选,存在才随包)
 # 例(CI qt-linux 同法):
 #   cmake --install build/qt --prefix staging/littlelaw-qt-linux-x86_64
 #   bash native/qt/packaging/package-linux.sh \
@@ -59,6 +60,8 @@ PKG="$WORK/$PKG_NAME"
 mkdir -p "$PKG/bin" "$PKG/lib"
 cp "$STAGING/bin/littlelaw-qt" "$PKG/bin/"
 cp "$STAGING/lib/libllcore.so" "$PKG/lib/"
+[ -f "$STAGING/lib/libllwebrtc.so" ] \
+  && cp "$STAGING/lib/libllwebrtc.so" "$PKG/lib/" || true
 [ -f "$QT_DIR/resources/icon.png" ] \
   && cp "$QT_DIR/resources/icon.png" "$PKG/littlelaw.png" || true
 
@@ -95,6 +98,8 @@ mkdir -p "$PREFIX/bin" "$PREFIX/lib" \
   "$PREFIX/share/icons/hicolor/256x256/apps"
 install -m 0755 bin/littlelaw-qt "$PREFIX/bin/littlelaw-qt"
 install -m 0644 lib/libllcore.so "$PREFIX/lib/libllcore.so"
+[ -f lib/libllwebrtc.so ] && install -m 0644 lib/libllwebrtc.so \
+  "$PREFIX/lib/libllwebrtc.so" || true
 [ -f littlelaw.png ] && install -m 0644 littlelaw.png \
   "$PREFIX/share/icons/hicolor/256x256/apps/littlelaw.png" || true
 sed "s|@PREFIX@|$PREFIX|g" littlelaw.desktop \
@@ -122,6 +127,7 @@ while [ $# -gt 0 ]; do
 done
 rm -f "$PREFIX/bin/littlelaw-qt" \
       "$PREFIX/lib/libllcore.so" \
+      "$PREFIX/lib/libllwebrtc.so" \
       "$PREFIX/share/applications/littlelaw.desktop" \
       "$PREFIX/share/icons/hicolor/256x256/apps/littlelaw.png"
 command -v update-desktop-database >/dev/null 2>&1 \
@@ -161,6 +167,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
   install -m 0755 "$STAGING/bin/littlelaw-qt" "$DEB_ROOT/opt/littlelaw/bin/"
   install -m 0644 "$STAGING/lib/libllcore.so" "$DEB_ROOT/opt/littlelaw/lib/"
+  [ -f "$STAGING/lib/libllwebrtc.so" ] && install -m 0644 \
+    "$STAGING/lib/libllwebrtc.so" "$DEB_ROOT/opt/littlelaw/lib/" || true
   [ -f "$QT_DIR/resources/icon.png" ] && install -m 0644 \
     "$QT_DIR/resources/icon.png" \
     "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/littlelaw.png" || true

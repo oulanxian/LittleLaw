@@ -296,8 +296,9 @@ public final class AppState: ObservableObject {
     @Published public var callMuted = false
     @Published public var callSpeaker = false
     @Published public var callCameraOn = true
-    /// 独立远控界面是否呈现（根视图全局 sheet；收起不
-    /// 断会话，悬浮条可再打开）。会话 active/申请中自动置位。
+    /// 独立远控界面是否呈现（iOS 根视图 fullScreenCover /
+    /// macOS sheet；收起不断会话，悬浮条可再打开）。
+    /// 会话 active/申请中自动置位。
     @Published public var remoteSessionPresented = false
     /// 远控会话开始时刻（界面计时；idle 时 nil）。
     @Published public private(set) var remoteSessionSince: Date?
@@ -324,6 +325,14 @@ public final class AppState: ObservableObject {
     /// 请求消失后从集合移除（对方取消后同 id 不会复用）。
     private var shownPairIds: Set<String> = []
     private var remoteInputLogged = false
+    /// 主控输入串行链：所有输入事件（指针/键盘/滚轮/
+    /// 标注/剪贴板）同步入队、单消费者逐个发送，
+    /// 入队顺序即发送顺序。此前每事件独立 Task，
+    /// Down/Move/Up 与 keyDown/keyUp 可乱序到达，
+    /// 对方收到无按下先行的抬起等于没操作。
+    private var remoteInputContinuation:
+        AsyncStream<RemoteInputWork>.Continuation?
+    private var remoteInputConsumer: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     /// 已处理过的 answerDelivered 引导包，防事件重放重复入账
     /// （重复入账会被内核以令牌已消费拒绝，误报配对失败）。
@@ -2574,14 +2583,84 @@ public final class AppState: ObservableObject {
         }
     }
 
+    /// 串行链上的一个输入工作项；completion 非 nil 时
+    /// 发送完成后 resume（sendRemoteInput 的 await 语义）。
+    private enum RemoteInputWork: Sendable {
+        case event(
+            [String: JSONValue], CheckedContinuation<Void, Never>?)
+        case flush(CheckedContinuation<Void, Never>?)
+    }
+
+    /// 同步入队一个主控输入事件（手势/按钮回调直接调）：
+    /// 调用顺序即发送顺序，不 spawn Task、不乱序。
+    public func enqueueRemoteInput(event: [String: JSONValue]) {
+        enqueueRemoteInputWork(.event(event, nil))
+    }
+
+    /// 同步入队一次 flush（排在已入队事件之后执行）。
+    public func enqueueRemoteInputFlush() {
+        enqueueRemoteInputWork(.flush(nil))
+    }
+
+    private func enqueueRemoteInputWork(_ work: RemoteInputWork) {
+        if remoteInputContinuation == nil {
+            let (stream, continuation) =
+                AsyncStream<RemoteInputWork>.makeStream()
+            remoteInputContinuation = continuation
+            remoteInputConsumer = Task { @MainActor [weak self] in
+                for await work in stream {
+                    guard let self else {
+                        // AppState 已释放：仍要 resume，
+                        // 否则 await 方永久挂起。
+                        switch work {
+                        case .event(_, let completion),
+                             .flush(let completion):
+                            completion?.resume()
+                        }
+                        continue
+                    }
+                    switch work {
+                    case .event(let event, let completion):
+                        await self.performSendRemoteInput(event: event)
+                        completion?.resume()
+                    case .flush(let completion):
+                        await self.performFlushRemoteInput()
+                        completion?.resume()
+                    }
+                }
+            }
+        }
+        remoteInputContinuation?.yield(work)
+    }
+
     /// 主控输入（已配对走 remote.sendInput，公网走
     /// remote.publicSendInput）。ViewOnly/未授权时内核报错，
-    /// 如实提示一次，不逐事件刷 toast。
+    /// 如实提示一次，不逐事件刷 toast。经串行链发送，
+    /// await 到本事件真正发出才返回。
     public func sendRemoteInput(event: [String: JSONValue]) async {
+        await withCheckedContinuation { completion in
+            enqueueRemoteInputWork(.event(event, completion))
+        }
+    }
+
+    public func flushRemoteInput() async {
+        await withCheckedContinuation { completion in
+            enqueueRemoteInputWork(.flush(completion))
+        }
+    }
+
+    private func performSendRemoteInput(
+        event: [String: JSONValue]
+    ) async {
         // 输入优先 DataChannel（ll-input/ll-pointer，低延迟）；
         // 通道未开/发送失败回退 remote.sendInput 信令。
         // 对方只授查看权限时不走 DataChannel 绕门控，
         // 交内核报错如实提示（与既有口径一致）。
+        // 注：pointerMove/wheel 按既有设计走无序
+        // ll-pointer（丢旧帧无妨），Down/Up/键盘走可靠
+        // 有序 ll-input；串行链保证本地发出顺序，
+        // 跨通道 Move 抢先到达只移光标、Down 自带坐标
+        // 补正，不影响点击成立。
         if remoteState.grantedInput != false,
            webRtc.sendRemoteInput(event: event) {
             return
@@ -2604,7 +2683,7 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func flushRemoteInput() async {
+    private func performFlushRemoteInput() async {
         // DataChannel 输入即时送达，无节流合并可冲刷。
         if webRtc.isRemoteControllerLive { return }
         guard let engine else { return }

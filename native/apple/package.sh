@@ -3,10 +3,13 @@
 #
 # 用法:
 #   bash package.sh ios   # dist/LittleLaw-unsigned.ipa
-#   bash package.sh mac   # dist/LittleLaw-macOS-unsigned.zip
-#   bash package.sh dmg   # dist/LittleLaw-<版本>-macOS.dmg(拖拽安装,
-#                         # 内含 Applications 快捷方式;先跑 mac 构建)
-#   bash package.sh all   # ios + mac + dmg
+#   bash package.sh mac   # dist/LittleLaw-macOS-unsigned.zip +
+#                         # dist/LittleLaw-<版本>-macOS.dmg(拖拽安装,
+#                         # 内含 Applications 快捷方式);dmg 同时打进
+#                         # zip 根目录,CI artifact 只上传 zip 时
+#                         # 发版侧可提取 dmg 直发 Release,不套 zip。
+#   bash package.sh dmg   # 同 mac(已同时产 dmg + zip)
+#   bash package.sh all   # ios + mac
 #
 # 前置:Mac + Xcode + XcodeGen(brew install xcodegen)+ Rust 工具链。
 # Libs/<triple>/libllcore.a 或 libllwebrtc.a 缺失时自动先跑
@@ -134,9 +137,28 @@ build_mac() {
   # ad-hoc 签名:Apple Silicon 执行的最低限度,不是开发者签名/公证。
   codesign --force --deep --sign - "$app"
   codesign --verify --deep --strict "$app"
-  rm -f "$DIST_DIR/LittleLaw-macOS-unsigned.zip"
-  ditto -c -k --keepParent "$app" "$DIST_DIR/LittleLaw-macOS-unsigned.zip"
-  ls -lh "$DIST_DIR/LittleLaw-macOS-unsigned.zip"
+  # 同时产 dmg 并与 .app 一起打进 zip(保持原 zip 名与根布局:
+  # LittleLaw.app/ + LittleLaw-<版本>-macOS.dmg)。CI 只上传
+  # 该 zip 时,发版侧提取 dmg 即可直发 Release。
+  local version dmg zip_staging
+  version="$(app_version)"
+  [ -n "$version" ] || die "从 App/project.yml 读不到 MARKETING_VERSION"
+  dmg="$DIST_DIR/LittleLaw-$version-macOS.dmg"
+  make_dmg "$app" "$dmg" "$version"
+  zip_staging="$BUILD_DIR/zip-staging"
+  rm -rf "$zip_staging" "$DIST_DIR/LittleLaw-macOS-unsigned.zip"
+  mkdir -p "$zip_staging"
+  ditto "$app" "$zip_staging/LittleLaw.app"
+  cp "$dmg" "$zip_staging/"
+  ditto -c -k "$zip_staging" "$DIST_DIR/LittleLaw-macOS-unsigned.zip"
+  echo "==> zip 内容校验(LittleLaw.app 与 dmg 须在包内)"
+  unzip -l "$DIST_DIR/LittleLaw-macOS-unsigned.zip" \
+    | grep -q "LittleLaw-$version-macOS.dmg" \
+    || die "zip 内缺 LittleLaw-$version-macOS.dmg"
+  unzip -l "$DIST_DIR/LittleLaw-macOS-unsigned.zip" \
+    | grep -q "LittleLaw.app/Contents/MacOS/" \
+    || die "zip 内缺 LittleLaw.app/Contents/MacOS/"
+  ls -lh "$DIST_DIR/LittleLaw-macOS-unsigned.zip" "$dmg"
 }
 
 # 版本单点:App/project.yml 的 MARKETING_VERSION(四端定版 3.0.0)。
@@ -145,19 +167,15 @@ app_version() {
     "$APPLE_DIR/App/project.yml" | head -1
 }
 
-build_dmg() {
+# make_dmg <app> <dmg 输出路径> <版本>:hdiutil 打拖拽安装 dmg。
+make_dmg() {
   require hdiutil "hdiutil 是 macOS 自带工具,本脚本只能在 Mac 上打 dmg。"
-  build_mac
-  local version dmg staging app
-  version="$(app_version)"
-  [ -n "$version" ] || die "从 App/project.yml 读不到 MARKETING_VERSION"
-  app="$BUILD_DIR/DerivedData-mac/Build/Products/Release/LittleLaw.app"
+  local app="$1" dmg="$2" version="$3" staging
   [ -d "$app" ] || die "找不到 macOS 构建产物 $app"
-  dmg="$DIST_DIR/LittleLaw-$version-macOS.dmg"
   staging="$BUILD_DIR/dmg-staging"
   rm -rf "$staging" "$dmg"
   mkdir -p "$staging"
-  cp -R "$app" "$staging/"
+  ditto "$app" "$staging/LittleLaw.app"
   # 拖拽安装目标:Applications 快捷方式与 .app 并排。
   ln -s /Applications "$staging/Applications"
   echo "==> hdiutil create $dmg"
@@ -181,11 +199,14 @@ build_dmg() {
   ls -lh "$dmg"
 }
 
+# mac 已同时产 dmg + zip,dmg 子命令保留为别名(旧 CI/文档兼容)。
+build_dmg() { build_mac; }
+
 case "${1:-}" in
   ios) build_ios ;;
   mac) build_mac ;;
   dmg) build_dmg ;;
-  all) build_ios; build_dmg ;;  # dmg 内部含 mac 构建+zip
+  all) build_ios; build_mac ;;  # mac 同时产 dmg + zip
   *)
     echo "用法:$0 {ios|mac|dmg|all}" >&2
     exit 2

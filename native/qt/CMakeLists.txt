@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 # 正式版定版 3.1.0(四端统一;发版只改这一处,经 LL_APP_VERSION
 # 注入 main/about 与 packaging 脚本读取)。
-project(littlelaw-qt VERSION 3.1.2 LANGUAGES CXX)
+project(littlelaw-qt VERSION 3.1.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -260,9 +260,15 @@ set_target_properties(littlelaw-qt PROPERTIES
 
 # ---- 打包(cmake --install <build> --prefix <staging>)----
 # Linux:staging 即 tar.gz 内容(bin/ + lib/),Qt6 运行时靠系统安装,
-#        包内 README 由 CI workflow 写入并注明依赖。
-# Windows:staging 即 zip 内容(exe + llcore.dll + windeployqt 部署的
-#        Qt DLL 与 platforms/ 插件,全部平铺在 bin/ 下)。
+#        包内 README 由 CI workflow 写入并注明依赖;install 末尾
+#        另在 staging 根生成 LittleLaw-<版本>_amd64.deb,随 tar
+#        上传后发版侧可提取 deb 直发 Release。
+# Windows:staging 即 zip 内容(bin/ 下 exe + llcore.dll +
+#        windeployqt 部署的 Qt DLL 与 platforms/ 插件);install
+#        末尾另在 staging 根生成
+#        LittleLaw-<版本>-windows-x64-setup.exe(NSIS),随 zip
+#        上传后发版侧可提取 setup.exe 直发 Release。
+# 两者生成失败都只警告不阻断 staging 本体。
 # 注:Windows 用 GUI 子系统(WIN32_EXECUTABLE,双击无终端窗口);
 # --help/--selftest-* 从终端启动时 main.cpp AttachConsole 回父
 # 终端输出,--console 显式开控制台看日志,CI --help 冒烟不受影响。
@@ -289,9 +295,63 @@ if(WIN32)
     message(WARNING
       "找不到 windeployqt,Windows 安装包将缺 Qt DLL/插件,不可直接运行")
   endif()
+  # NSIS 引导安装器(packaging/littlelaw.nsi,输入 staging/bin,
+  # 含 windeployqt 产物,故排在 windeployqt 之后):setup.exe 放
+  # staging 根(与 bin/ 平级,不被 NSI 的 File /r 卷入自身)。
+  # makensis 缺失或失败只警告,不阻断 zip 本体。
+  find_program(MAKENSIS_EXECUTABLE makensis
+    HINTS "C:/Program Files (x86)/NSIS" "C:/Program Files/NSIS")
+  if(MAKENSIS_EXECUTABLE)
+    install(CODE "
+      set(_ll_staging_bin \"\${CMAKE_INSTALL_PREFIX}/bin\")
+      set(_ll_setup_exe \"\${CMAKE_INSTALL_PREFIX}/LittleLaw-${PROJECT_VERSION}-windows-x64-setup.exe\")
+      string(REPLACE \"/\" \"\\\\\" _ll_staging_bin_win \"\${_ll_staging_bin}\")
+      string(REPLACE \"/\" \"\\\\\" _ll_setup_exe_win \"\${_ll_setup_exe}\")
+      message(STATUS \"makensis 打安装器 \${_ll_setup_exe}\")
+      execute_process(
+        COMMAND \"${MAKENSIS_EXECUTABLE}\" /V3
+                \"/DSTAGING_DIR=\${_ll_staging_bin_win}\"
+                \"/DOUTFILE=\${_ll_setup_exe_win}\"
+                \"/DAPP_VERSION=${PROJECT_VERSION}\"
+                \"/DAPP_VERSION_4=${PROJECT_VERSION}.0\"
+                \"${CMAKE_CURRENT_SOURCE_DIR}/packaging/littlelaw.nsi\"
+        RESULT_VARIABLE _makensis_result)
+      if(NOT _makensis_result EQUAL 0)
+        message(WARNING \"makensis 失败:\${_makensis_result},staging 无 setup.exe,zip 本体不受影响\")
+      endif()
+    ")
+  else()
+    message(WARNING
+      "找不到 makensis,跳过 NSIS 安装器(装 NSIS 后重新 cmake 配置可生成 setup.exe)")
+  endif()
 else()
   install(FILES "${LLCORE_RUNTIME_LIB}" DESTINATION lib)
   if(LL_HAVE_LLWEBRTC AND EXISTS "${LLWEBRTC_RUNTIME_LIB}")
     install(FILES "${LLWEBRTC_RUNTIME_LIB}" DESTINATION lib)
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # .deb(packaging/package-linux.sh,输入 staging 本身):
+    # deb 放 staging 根,随 CI tar 上传后可提取直发。脚本同时
+    # 产的内层 tar.gz 删掉——CI 外层 tar 已含整个 staging,
+    # 留着只会双份体积。失败/无 dpkg-deb 只警告,不阻断 tar 本体。
+    find_program(BASH_EXECUTABLE bash)
+    if(BASH_EXECUTABLE)
+      install(CODE "
+        message(STATUS \"package-linux.sh 打 deb 到 \${CMAKE_INSTALL_PREFIX}\")
+        execute_process(
+          COMMAND \"${BASH_EXECUTABLE}\"
+                  \"${CMAKE_CURRENT_SOURCE_DIR}/packaging/package-linux.sh\"
+                  \"\${CMAKE_INSTALL_PREFIX}\" \"\${CMAKE_INSTALL_PREFIX}\"
+          RESULT_VARIABLE _pkg_linux_result)
+        file(REMOVE \"\${CMAKE_INSTALL_PREFIX}/LittleLaw-${PROJECT_VERSION}-linux-x86_64.tar.gz\")
+        if(NOT _pkg_linux_result EQUAL 0)
+          message(WARNING \"package-linux.sh 失败:\${_pkg_linux_result},staging 无 deb,tar 本体不受影响\")
+        elseif(NOT EXISTS \"\${CMAKE_INSTALL_PREFIX}/LittleLaw_${PROJECT_VERSION}_amd64.deb\")
+          message(WARNING \"package-linux.sh 未产出 deb(缺 dpkg-deb?),staging 无 deb\")
+        endif()
+      ")
+    else()
+      message(WARNING "找不到 bash,跳过 deb 打包")
+    endif()
   endif()
 endif()
