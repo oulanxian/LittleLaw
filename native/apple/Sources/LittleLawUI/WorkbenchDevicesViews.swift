@@ -1,13 +1,11 @@
 import LittleLawCore
 import SwiftUI
 
-/// 工作台（首页）：个人卡（含扫一扫）、待处理置顶、快捷动作一排、
-/// 我的设备全景、最近协作。全部真数据（AppState.refresh），
-/// 空库真实空状态。协助入口在这里（与设备页双入口）。
+/// 工作台优先显示可执行的操作，按需显示待处理、设备和最近会话。
 struct WorkbenchView: View {
     @EnvironmentObject private var state: AppState
     @State private var showingScan = false
-    @State private var showingPairGuide = false
+    @State private var showingManual = false
     @State private var showingFilePicker = false
     @State private var showingClipboardPicker = false
 
@@ -23,32 +21,56 @@ struct WorkbenchView: View {
                         .foregroundStyle(.red)
                 }
             }
-            Section("待处理") {
-                pendingRows
-            }
             Section {
-                quickActions
+                NavigationLink {
+                    AssistView()
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "rectangle.connected.to.line.below")
+                            .font(.title2.weight(.medium))
+                            .foregroundStyle(.white)
+                            .frame(width: 48, height: 48)
+                            .background(Color(red: 0.09, green: 0.42, blue: 0.35),
+                                        in: RoundedRectangle(cornerRadius: 14))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("远程协助").font(.headline)
+                            Text(assistHint)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
             }
-            Section("我的设备") {
-                if state.peers.isEmpty {
-                    EmptyStateView(
-                        title: "还没有已配对设备",
-                        message: state.engineReady
-                            ? "配对后，你的手机和电脑会显示在这里"
-                            : "内核未连接，无法读取设备")
-                } else {
+            if hasPendingItems {
+                Section("待处理") { pendingRows }
+            }
+            if state.peers.isEmpty {
+                Section {
+                    Button { showingScan = true } label: {
+                        Label("二维码配对", systemImage: "qrcode.viewfinder")
+                    }
+                    Button { showingManual = true } label: {
+                        Label("输入设备 IP", systemImage: "network")
+                    }
+                } header: {
+                    Text("添加第一台设备")
+                } footer: {
+                    Text("在另一台设备上打开 LittleLaw，扫描二维码或在同一局域网内输入对方 IP。")
+                }
+                .disabled(!state.engineReady)
+            } else {
+                Section { quickActions }
+                Section("我的设备") {
                     ForEach(state.peers.prefix(4)) { peer in
                         DeviceRow(peer: peer)
                     }
                 }
             }
-            Section("最近协作") {
-                let recent = state.conversations.filter { $0.atMs > 0 }.prefix(4)
-                if recent.isEmpty {
-                    EmptyStateView(
-                        title: "还没有消息往来",
-                        message: "配对设备后，最近的会话会出现在这里")
-                } else {
+            let recent = state.conversations.filter { $0.atMs > 0 }.prefix(4)
+            if !recent.isEmpty {
+                Section("最近协作") {
                     ForEach(Array(recent)) { item in
                         ConversationRow(item: item)
                     }
@@ -58,22 +80,24 @@ struct WorkbenchView: View {
         .navigationTitle("工作台")
         .toolbar {
             ToolbarItem {
-                Button("刷新") {
-                    Task {
-                        await state.refresh()
-                        state.showNotice("已从内核重新拉取数据")
-                    }
+                Button {
+                    Task { await state.refresh() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
                 .disabled(!state.engineReady)
             }
         }
         .refreshable { await state.refresh() }
         .sheet(isPresented: $showingScan) {
-            ScanPairView()
-                .environmentObject(state)
+            #if targetEnvironment(simulator)
+            ScanPairView(initialSegment: .myCode).environmentObject(state)
+            #else
+            ScanPairView().environmentObject(state)
+            #endif
         }
-        .sheet(isPresented: $showingPairGuide) {
-            PairGuideView()
+        .sheet(isPresented: $showingManual) {
+            ManualPairView()
                 .environmentObject(state)
         }
         .sheet(isPresented: $showingFilePicker) { filePickerSheet }
@@ -130,53 +154,60 @@ struct WorkbenchView: View {
         #endif
     }
 
+    private var hasPendingItems: Bool {
+        !state.pendingPairRequests.isEmpty || !state.unpairedDiscovered.isEmpty
+            || state.conversations.contains { $0.unread > 0 }
+            || state.fileMessages.contains { ($0.fileState ?? 0) != 3 }
+    }
+
+    private var assistHint: String {
+        if state.remoteSessionLive { return "查看当前会话状态" }
+        if let peer = state.remoteInvitePeer { return "等待 \(peer.displayName) 响应" }
+        return state.peers.isEmpty ? "配对后查看屏幕，或使用临时连接" : "操作对方设备、仅查看或邀请对方帮忙"
+    }
+
     /// 待处理：配对请求 / 未读会话 / 未完成传输 / 未配对发现，
     /// 与 Qt 工作台口径一致，全部真数据派生。
     @ViewBuilder
     private var pendingRows: some View {
         let unread = state.conversations.filter { $0.unread > 0 }
         let activeFiles = state.fileMessages.filter { ($0.fileState ?? 0) != 3 }
-        if state.pendingPairRequests.isEmpty && unread.isEmpty
-            && activeFiles.isEmpty && state.unpairedDiscovered.isEmpty {
-            EmptyStateView(title: "没有待处理事项")
-        } else {
-            ForEach(state.pendingPairRequests) { request in
-                NavigationLink {
-                    DevicesView()
-                } label: {
-                    pendingRow(
-                        title: "配对请求 · \(request.displayName)",
-                        detail: "安全码 \(Format.pin(request.pin))，请核对后确认")
-                }
+        ForEach(state.pendingPairRequests) { request in
+            NavigationLink {
+                DevicesView()
+            } label: {
+                pendingRow(
+                    title: "配对请求 · \(request.displayName)",
+                    detail: "安全码 \(Format.pin(request.pin))，请核对后确认")
             }
-            ForEach(unread.prefix(3)) { item in
-                NavigationLink {
-                    ChatView(item: item)
-                } label: {
-                    pendingRow(
-                        title: "\(item.name) · \(item.unread) 条未读",
-                        detail: item.preview)
-                }
+        }
+        ForEach(unread.prefix(3)) { item in
+            NavigationLink {
+                ChatView(item: item)
+            } label: {
+                pendingRow(
+                    title: "\(item.name) · \(item.unread) 条未读",
+                    detail: item.preview)
             }
-            ForEach(activeFiles.prefix(3)) { message in
-                NavigationLink {
-                    FileDetailView(
-                        message: message,
-                        peerLabel: state.peerName(message.senderId))
-                } label: {
-                    pendingRow(
-                        title: "\(Format.fileStateText(message.fileState)) · \(message.fileName ?? Format.kindTag(message.kind))",
-                        detail: "\(Format.size(message.fileSize)) · \(Format.timeMs(message.createdAtMs))")
-                }
+        }
+        ForEach(activeFiles.prefix(3)) { message in
+            NavigationLink {
+                FileDetailView(
+                    message: message,
+                    peerLabel: state.peerName(message.senderId))
+            } label: {
+                pendingRow(
+                    title: "\(Format.fileStateText(message.fileState)) · \(message.fileName ?? Format.kindTag(message.kind))",
+                    detail: "\(Format.size(message.fileSize)) · \(Format.timeMs(message.createdAtMs))")
             }
-            if !state.unpairedDiscovered.isEmpty {
-                NavigationLink {
-                    DevicesView()
-                } label: {
-                    pendingRow(
-                        title: "发现 \(state.unpairedDiscovered.count) 台未配对设备",
-                        detail: "局域网内可配对")
-                }
+        }
+        if !state.unpairedDiscovered.isEmpty {
+            NavigationLink {
+                DevicesView()
+            } label: {
+                pendingRow(
+                    title: "发现 \(state.unpairedDiscovered.count) 台未配对设备",
+                    detail: "局域网内可配对")
             }
         }
     }
@@ -192,26 +223,27 @@ struct WorkbenchView: View {
     }
 
     private var personalCard: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 14) {
+            #if os(macOS)
+            Image(systemName: "desktopcomputer").font(.title)
+            #else
+            Image(systemName: "iphone").font(.title)
+            #endif
+            VStack(alignment: .leading, spacing: 5) {
                 Text(state.info?.deviceName ?? "本机")
-                    .font(.headline)
-                Text(fingerprintShort)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .monospaced()
-                Text(transportStatusText)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .font(.headline).lineLimit(1)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(state.transportStatus.running ? Color.green : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    Text(transportStatusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer()
-            // 扫码入口只保留快捷动作一排里的「扫码配对」
-            // 一个（此前个人卡图标与快捷行重复）。
+            Spacer(minLength: 0)
         }
-        .padding(12)
-        .background(state.skin.personalCard, in: RoundedRectangle(cornerRadius: 16))
-        .listRowInsets(EdgeInsets())
-        .listRowBackground(Color.clear)
+        .padding(.vertical, 8)
     }
 
     private var transportStatusText: String {
@@ -222,50 +254,16 @@ struct WorkbenchView: View {
         let relay = state.transportSettings.normalizedRendezvousUrl.isEmpty
             ? "未配置中转（仅局域网）"
             : (status.rendezvousConnected ? "中继已连接" : "中继连接中")
+        if state.peers.isEmpty { return relay }
         let online = state.peers.filter { state.isOnline(peerId: $0.deviceId) }.count
         return "\(state.peers.count) 台已配对 · \(online) 台在线 · \(relay)"
     }
 
-    private var fingerprintShort: String {
-        guard let fingerprint = state.info?.fingerprint, fingerprint.count > 16 else {
-            return "身份未加载"
-        }
-        return "指纹 \(fingerprint.prefix(8))…\(fingerprint.suffix(8))"
-    }
-
-    /// 快捷动作只排一排小按钮（减法定版），不重复底部 tab 已有入口。
-    /// 未配对时发文件/剪贴板/协助不跳空页无反应，给配对
-    /// 引导弹层；已配对时发文件选会话、剪贴板选设备同步。
     private var quickActions: some View {
         HStack(spacing: 8) {
-            quickAction("扫码配对", "qrcode.viewfinder") {
-                showingScan = true
-            }
-            quickAction("发文件", "doc.badge.plus") {
-                if state.peers.isEmpty {
-                    showingPairGuide = true
-                } else {
-                    showingFilePicker = true
-                }
-            }
-            quickAction("剪贴板", "doc.on.clipboard") {
-                if state.peers.isEmpty {
-                    showingPairGuide = true
-                } else {
-                    showingClipboardPicker = true
-                }
-            }
-            if state.peers.isEmpty {
-                quickAction("远程协助", "person.wave.2") {
-                    showingPairGuide = true
-                }
-            } else {
-                NavigationLink {
-                    AssistView()
-                } label: {
-                    quickActionLabel("远程协助", "person.wave.2")
-                }
-            }
+            quickAction("二维码配对", "qrcode.viewfinder") { showingScan = true }
+            quickAction("发文件", "doc.badge.plus") { showingFilePicker = true }
+            quickAction("剪贴板", "doc.on.clipboard") { showingClipboardPicker = true }
         }
         .listRowInsets(EdgeInsets())
         .listRowBackground(Color.clear)
@@ -534,69 +532,6 @@ struct DevicesView: View {
         .font(.footnote)
         .foregroundStyle(.secondary)
         .padding(.vertical, 4)
-    }
-}
-
-/// 未配对引导弹层：发文件/剪贴板/协助在无设备时点开，
-/// 明确先配对并给扫码/手动 IP 入口，不跳空页。
-struct PairGuideView: View {
-    @EnvironmentObject private var state: AppState
-    @Environment(\.dismiss) private var dismiss
-    @State private var showingScan = false
-    @State private var showingManual = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    EmptyStateView(
-                        title: "先配对一台设备",
-                        message: "发文件、剪贴板同步和协助都需要已配对设备。扫码最快，不在同一网络也能经中转配对")
-                }
-                Section {
-                    Button {
-                        showingScan = true
-                    } label: {
-                        IconLabel(title: "扫码配对", systemImage: "qrcode.viewfinder")
-                    }
-                    Button {
-                        showingManual = true
-                    } label: {
-                        IconLabel(title: "手动输入 IP 配对", systemImage: "network")
-                    }
-                    Button {
-                        dismiss()
-                        Task { await state.rescanDiscovery() }
-                    } label: {
-                        IconLabel(
-                            title: "重新发现局域网设备",
-                            systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                }
-            }
-            .navigationTitle("配对设备")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-        }
-        #if os(iOS)
-        .presentationDetents([.medium, .large])
-        #else
-        .frame(minWidth: 400, minHeight: 420)
-        #endif
-        .sheet(isPresented: $showingScan) {
-            ScanPairView()
-                .environmentObject(state)
-        }
-        .sheet(isPresented: $showingManual) {
-            ManualPairView()
-                .environmentObject(state)
-        }
     }
 }
 
