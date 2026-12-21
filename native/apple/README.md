@@ -191,3 +191,5 @@ provisioning profile 走 Secrets，尚未接入。
 
 **启用方法**：workflow 文件 Muse 的 GitHub App 无写入权限，
 改动需用户本人 commit + push（或 GitHub 网页粘贴）。无需 Secrets。
+
+<!-- 3.1.0: Apple 只链 libllwebrtc.a(内含 llcore 符号锚点),防双 Rust 静态库 duplicate symbol。 -->

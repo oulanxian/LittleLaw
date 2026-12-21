@@ -1986,6 +1986,7 @@ pub unsafe extern "C" fn llrtc_peer_create(
     userdata: *mut c_void,
     out: *mut *mut LlrtcPeer,
 ) -> c_int {
+    llcore_symbol_anchor();
     finish_code(guard(|| {
         if out.is_null() {
             return err(LLRTC_ERR_ARG, "out is NULL");
@@ -2366,4 +2367,20 @@ mod tests {
         au.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88]);
         assert_eq!(h264_au_dims(&au), Some((640, 480)));
     }
+}
+
+/// Apple 单静态库链接锚点:壳只链 libllwebrtc.a(双 Rust
+/// 静态库同链 duplicate symbol),llcore C ABI 符号须保留
+/// 在本库内。llrtc_peer_create 调用本函数引用壳实际调用
+/// 的 llcore 入口,防 LTO 剥离未被 llwebrtc 引用的成员。
+fn llcore_symbol_anchor() {
+    std::hint::black_box(llcore::llcore_abi_version as *const () as usize);
+    std::hint::black_box(llcore::facade_ffi::llcore_engine_create as *const () as usize);
+    std::hint::black_box(llcore::facade_ffi::llcore_engine_close as *const () as usize);
+    std::hint::black_box(llcore::facade_ffi::llcore_engine_call as *const () as usize);
+    std::hint::black_box(llcore::ffi::llcore_oob_encode as *const () as usize);
+    std::hint::black_box(llcore::ffi::llcore_oob_decode as *const () as usize);
+    std::hint::black_box(llcore::ffi::llcore_qr_split as *const () as usize);
+    std::hint::black_box(llcore::ffi::llcore_qr_parse_frame as *const () as usize);
+    std::hint::black_box(llcore::ffi::llcore_qr_reassemble as *const () as usize);
 }
