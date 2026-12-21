@@ -531,7 +531,7 @@ final class H264Decoder: @unchecked Sendable {
                 blockBuffer,
                 memoryBlock: UnsafeMutableRawPointer(
                     mutating: raw.baseAddress!),
-                blockLength: avcc.count,
+                length: avcc.count,
                 blockAllocator: kCFAllocatorNull,
                 customBlockSource: nil,
                 offsetToData: 0, dataLength: avcc.count, flags: 0)
