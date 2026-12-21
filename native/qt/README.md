@@ -33,6 +33,13 @@ cmake --build native/qt/build -j
     --discovery-target 127.0.0.1:47621 --auto-accept-pair
 ```
 
+Windows 为 GUI 子系统(`WIN32_EXECUTABLE`):双击启动无终端窗口;
+要看控制台日志加 `--console`(可与 `--demo` 同用),从终端带
+`--help`/`--selftest-*`/`--screenshot` 启动会自动附着父终端输出。
+Windows 发现不了 iOS 先看设备页「局域网发现」诊断:多半是
+Defender 防火墙未放行 `littlelaw-qt.exe`(UDP 47521/TCP 47520,
+专用+公用),诊断按钮可探端口监听状态并复制放行命令。
+
 依赖:Qt 6 Widgets + Network(qt6-base-dev)、CMake ≥ 3.16、C++17。
 Qt Multimedia 可选:构建时检测到才启用摄像头扫码(Windows 官方
 Qt 包自带;Linux CI 的 qt6-base-dev 不带,此时扫码走图片导入/

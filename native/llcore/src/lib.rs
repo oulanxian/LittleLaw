@@ -35,6 +35,7 @@
 
 pub mod crypto;
 pub mod discovery;
+pub mod discovery_net;
 pub mod engine;
 pub mod error;
 pub mod facade_ffi;
@@ -56,6 +57,7 @@ pub mod sync_ffi;
 pub mod transfer;
 pub mod transport;
 pub mod util;
+pub mod vault_migrate;
 pub mod webrtc_bridge;
 
 pub use error::{Error, Result};
@@ -118,13 +120,9 @@ unsafe fn fixed<const N: usize>(ptr: *const u8) -> Option<[u8; N]> {
 /// # Safety
 /// priv_out 可写 32B,pub_out 可写 65B。
 #[no_mangle]
-pub unsafe extern "C" fn llcore_identity_generate(
-    priv_out: *mut u8,
-    pub_out: *mut u8,
-) -> c_int {
+pub unsafe extern "C" fn llcore_identity_generate(priv_out: *mut u8, pub_out: *mut u8) -> c_int {
     guard(|| {
-        let (Some(priv_out), Some(pub_out)) =
-            (out_bytes(priv_out, 32), out_bytes(pub_out, 65))
+        let (Some(priv_out), Some(pub_out)) = (out_bytes(priv_out, 32), out_bytes(pub_out, 65))
         else {
             return LL_ERR_ARG;
         };
@@ -142,13 +140,9 @@ pub unsafe extern "C" fn llcore_identity_generate(
 /// # Safety
 /// priv32 可读 32B,pub_out 可写 65B。
 #[no_mangle]
-pub unsafe extern "C" fn llcore_identity_public_key(
-    priv32: *const u8,
-    pub_out: *mut u8,
-) -> c_int {
+pub unsafe extern "C" fn llcore_identity_public_key(priv32: *const u8, pub_out: *mut u8) -> c_int {
     guard(|| {
-        let (Some(priv_key), Some(pub_out)) = (fixed::<32>(priv32), out_bytes(pub_out, 65))
-        else {
+        let (Some(priv_key), Some(pub_out)) = (fixed::<32>(priv32), out_bytes(pub_out, 65)) else {
             return LL_ERR_ARG;
         };
         let Some(pub_key) = llcrypto::p256_public_from_scalar(&priv_key) else {
@@ -221,11 +215,9 @@ pub unsafe extern "C" fn llcore_identity_verify(
     sig64: *const u8,
 ) -> c_int {
     guard(|| {
-        let (Some(pub_key), Some(msg), Some(sig)) = (
-            fixed::<65>(pub65),
-            bytes(msg, msg_len),
-            fixed::<64>(sig64),
-        ) else {
+        let (Some(pub_key), Some(msg), Some(sig)) =
+            (fixed::<65>(pub65), bytes(msg, msg_len), fixed::<64>(sig64))
+        else {
             return LL_ERR_ARG;
         };
         match llcrypto::p256_verify(&pub_key, msg, &sig) {

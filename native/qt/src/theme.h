@@ -67,24 +67,24 @@ QToolTip {
 
 /* ---- 卡片 / 玻璃 / 面板 ---- */
 QFrame#card {
-  background: rgba(255,255,255,0.84);
-  border: 1px solid rgba(255,255,255,0.85); border-radius: 18px;
+  background: rgba(255,255,255,0.86);
+  border: 1px solid rgba(29,43,39,0.07); border-radius: 18px;
 }
 QFrame#personalCard {
   background: %5;
-  border: 1px solid rgba(255,255,255,0.80); border-radius: 16px;
+  border: 1px solid rgba(29,43,39,0.06); border-radius: 16px;
 }
 QFrame#glass {
-  background: rgba(255,255,255,0.62);
-  border: 1px solid rgba(255,255,255,0.75); border-radius: 18px;
+  background: rgba(255,255,255,0.66);
+  border: 1px solid rgba(29,43,39,0.08); border-radius: 18px;
 }
 QFrame#toolbar {
   background: rgba(255,255,255,0.55);
   border: none; border-bottom: 1px solid rgba(29,43,39,0.08);
 }
 QFrame#composer {
-  background: rgba(255,255,255,0.72);
-  border: 1px solid rgba(255,255,255,0.85); border-radius: 24px;
+  background: rgba(255,255,255,0.78);
+  border: 1px solid rgba(29,43,39,0.09); border-radius: 24px;
 }
 QFrame#sidebar {
   background: rgba(255,255,255,0.42);
@@ -97,20 +97,20 @@ QFrame#panel {
 QFrame#row { background: transparent; border: 1px solid transparent; border-radius: 14px; }
 QFrame#row:hover { background: rgba(255,255,255,0.60); }
 QFrame#row[selected="true"] {
-  background: rgba(255,255,255,0.94);
-  border: 1px solid rgba(255,255,255,0.90);
+  background: rgba(255,255,255,0.95);
+  border: 1px solid rgba(29,43,39,0.07);
 }
 QFrame#tile {
-  background: rgba(255,255,255,0.62);
-  border: 1px solid rgba(255,255,255,0.80); border-radius: 16px;
+  background: rgba(255,255,255,0.66);
+  border: 1px solid rgba(29,43,39,0.07); border-radius: 16px;
 }
 QFrame#tile:hover { background: rgba(255,255,255,0.94); }
 QFrame#tile[selected="true"] { border: 2px solid %1; background: rgba(255,255,255,0.94); }
 
 /* ---- 按钮:胶囊,线性图标无底 ---- */
 QPushButton {
-  background: rgba(255,255,255,0.72); border: 1px solid rgba(29,43,39,0.10);
-  border-radius: 16px; padding: 7px 18px; color: #2c3f39;
+  background: rgba(255,255,255,0.78); border: 1px solid rgba(29,43,39,0.10);
+  border-radius: 17px; padding: 8px 18px; color: #2c3f39;
 }
 QPushButton:hover { background: #ffffff; }
 QPushButton:pressed { background: rgba(29,43,39,0.07); }
@@ -123,8 +123,8 @@ QPushButton#nav {
 }
 QPushButton#nav:hover { background: rgba(255,255,255,0.55); }
 QPushButton#nav:checked {
-  background: rgba(255,255,255,0.94); color: #1d2b27; font-weight: 600;
-  border-color: rgba(255,255,255,0.90);
+  background: rgba(255,255,255,0.95); color: #1d2b27; font-weight: 600;
+  border-color: rgba(29,43,39,0.07);
 }
 QPushButton#ghost {
   background: rgba(255,255,255,0.72); border: 1px solid rgba(29,43,39,0.10);
@@ -171,8 +171,8 @@ QPushButton#callNeutral:disabled { background: #cfdbd5; }
 
 /* ---- 输入:胶囊 ---- */
 QLineEdit {
-  background: rgba(255,255,255,0.85); border: 1px solid rgba(29,43,39,0.10);
-  border-radius: 17px; padding: 8px 16px; min-height: 20px;
+  background: rgba(255,255,255,0.88); border: 1px solid rgba(29,43,39,0.10);
+  border-radius: 18px; padding: 8px 16px; min-height: 20px;
   selection-background-color: %2; selection-color: #1d2b27;
 }
 QLineEdit:focus { border-color: %1; background: #ffffff; }
@@ -263,22 +263,34 @@ QProgressBar {
 QProgressBar::chunk { background: %1; border-radius: 3px; }
 QScrollArea { background: transparent; border: none; }
 QScrollArea > QWidget > QWidget { background: transparent; }
-QScrollBar:vertical { background: transparent; width: 9px; margin: 3px 1px; }
+QScrollBar:vertical { background: transparent; width: 7px; margin: 3px 1px; }
 QScrollBar::handle:vertical {
-  background: rgba(109,127,121,0.38); border-radius: 4px; min-height: 38px;
+  background: rgba(109,127,121,0.30); border-radius: 3px; min-height: 38px;
 }
-QScrollBar::handle:vertical:hover { background: rgba(109,127,121,0.60); }
-QScrollBar:horizontal { background: transparent; height: 9px; margin: 1px 3px; }
+QScrollBar::handle:vertical:hover { background: rgba(109,127,121,0.55); }
+QScrollBar:horizontal { background: transparent; height: 7px; margin: 1px 3px; }
 QScrollBar::handle:horizontal {
-  background: rgba(109,127,121,0.38); border-radius: 4px; min-width: 38px;
+  background: rgba(109,127,121,0.30); border-radius: 3px; min-width: 38px;
 }
-QScrollBar::handle:horizontal:hover { background: rgba(109,127,121,0.60); }
+QScrollBar::handle:horizontal:hover { background: rgba(109,127,121,0.55); }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QStatusBar {
-  background: rgba(255,255,255,0.55);
-  border-top: 1px solid rgba(29,43,39,0.08);
+  background: rgba(255,255,255,0.42);
+  border-top: 1px solid rgba(29,43,39,0.06);
+  font-size: 12px; color: #43554f;
 }
+QMessageBox QLabel { font-size: 13px; color: #1d2b27; }
+QMessageBox QPushButton { min-width: 88px; }
+QListWidget, QTreeWidget, QTableWidget {
+  background: rgba(255,255,255,0.86);
+  border: 1px solid rgba(29,43,39,0.08); border-radius: 14px;
+  padding: 5px; outline: none;
+  selection-background-color: %2; selection-color: #1d2b27;
+}
+QSplitter::handle { background: transparent; }
+QSplitter::handle:horizontal { width: 7px; }
+QSplitter::handle:vertical { height: 7px; }
 QStatusBar::item { border: none; }
 )")
       .arg(skin.accent.name(), skin.bubble.name(), skin.base.name(),

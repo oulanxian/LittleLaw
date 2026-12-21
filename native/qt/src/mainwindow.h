@@ -73,7 +73,12 @@ private:
   // 中转 URL:校验 -> QSettings 持久化 -> 重启 transport。
   bool applyRendezvousUrl(const QString &url, QString *error);
   // 远控信令(remote.* facade;内核未暴露时如实报错进日志)。
+  // 双模式:请求控制=我操作对方(remote.request,对方确认);
+  // 邀请控制=分享我的屏幕邀请对方操作(消息信令通知对方发起
+  // 请求控制,我在邀请弹窗确认后被控;内核无 host 主动邀请
+  // 方法,不假装有)。
   void remoteRequest(const Device &d);
+  void remoteInviteControl(const Device &d);
   void remoteRespond(bool accept);
   void remoteEnd();
   void remoteLog(const QString &text);
@@ -161,6 +166,8 @@ private:
   enum class RemoteState { Idle, Requesting, Incoming, Active };
   RemoteState remoteState_ = RemoteState::Idle;
   QString remotePeerId_, remotePeerName_;
+  // 邀请控制已发出、等对方发起请求控制的对端(空=无)。
+  QString inviteAwaitingPeerId_, inviteAwaitingPeerName_;
   QStringList remoteLog_;
   // 公网临时协助(remote.publicInfo 的 public 对象;空=未开启)
   QJsonObject publicRemote_;
@@ -181,6 +188,7 @@ private:
   // 非模态弹窗/窗口(防重复打开;关闭后置空)。
   // 真实媒体采集:被控截屏 JPEG 上行 / 通话音视频。
   ScreenCapture *screenCapture_ = nullptr;
+  bool captureBad_ = false; // 采集好/坏翻转提示去重
   CallMedia *callMedia_ = nullptr;
   QPixmap remoteVideoFrame_; // 对端视频最新帧(通话窗显示)
   QTimer *pollTimer_ = nullptr;

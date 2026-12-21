@@ -35,10 +35,10 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    # 正式版定版 3.0.0;build 号 = major*10000+minor*100+patch
+    # 正式版定版 3.0.1;build 号 = major*10000+minor*100+patch
     # (与 Android versionCode 同一编码,保证覆盖现版 2.6.36+47)。
-    MARKETING_VERSION: "3.0.0"
-    CURRENT_PROJECT_VERSION: "30000"
+    MARKETING_VERSION: "3.0.1"
+    CURRENT_PROJECT_VERSION: "30001"
     # 未签名打包默认手动签名且无 Team;正式签名在 Xcode 里改 Automatic。
     CODE_SIGN_STYLE: Manual
     DEVELOPMENT_TEAM: ""

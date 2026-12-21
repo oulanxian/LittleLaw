@@ -319,6 +319,23 @@ struct RemoteFrameView: View {
                         .multilineTextAlignment(.center)
                         .padding()
                 }
+                // 有旧帧但已停帧时，诊断叠在画面底部，
+                // 不让主控对着静止画面猜。
+                if state.remoteFrameImage != nil,
+                   let note = state.remoteFrameNote {
+                    VStack {
+                        Spacer()
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(8)
+                            .background(
+                                Color.black.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 8))
+                            .padding(8)
+                    }
+                }
             }
             .contentShape(Rectangle())
             .gesture(
@@ -495,10 +512,17 @@ struct RemoteInviteView: View {
                 }
             }
             permissionSection
+            #if os(iOS)
+            Text("点「允许」后，系统还会弹窗询问是否录制屏幕，必须再点「允许」对方才能看到画面；误点拒绝可在远控界面重新授权。你可随时断开，权限只对本次会话生效")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .multilineTextAlignment(.center)
+            #else
             Text("允许后进入远控界面，你可随时断开；权限只对本次会话生效")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+            #endif
             HStack(spacing: 16) {
                 Button(role: .destructive) {
                     respond(accept: false)
@@ -849,16 +873,34 @@ struct RemoteSessionView: View {
         Spacer()
     }
 
+    /// 被控标题按采集阶段说实话：没真共享时不宣称
+    /// 「对方正在查看你的屏幕」。
+    private var hostTitle: String {
+        switch state.screenCaptureStatus?.phase {
+        case .capturing:
+            return "对方正在查看你的屏幕"
+        case .awaitingAuthorization:
+            return "等待你允许录制屏幕"
+        case .backgroundPaused:
+            return "画面已暂停（App 在后台）"
+        case .blocked, .unavailable, .failed:
+            return "画面未共享，对方看不到"
+        case .idle, nil:
+            return "正在准备共享画面…"
+        }
+    }
+
     @ViewBuilder
     private var hostStatus: some View {
         VStack(spacing: 10) {
-            Image(systemName: "eye")
+            Image(systemName: state.screenCaptureStatus?.phase == .capturing
+                ? "eye" : "eye.slash")
                 .font(.system(size: 36))
                 .foregroundStyle(.primary)
-            Text("对方正在查看你的屏幕")
+            Text(hostTitle)
                 .font(.headline)
             #if os(iOS)
-            Text("iOS 只能看屏指导：对方不能注入触控，可在画面上标注指引。画面仅在 App 内采集，切到后台/锁屏会停帧，回前台恢复。你可随时断开")
+            Text("iOS 只能看屏指导：对方不能注入触控，可在画面上标注指引。画面仅在 App 内采集，切到后台/锁屏会停帧，回前台自动恢复。你可随时断开")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -870,10 +912,50 @@ struct RemoteSessionView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             #endif
-            if let note = state.screenCaptureNote {
-                Text(note)
+            if let status = state.screenCaptureStatus {
+                Text(status.message)
                     .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(
+                        status.phase == .capturing ? Color.green : Color.orange)
+                    .multilineTextAlignment(.center)
+                if let guidance = status.guidance {
+                    Text(guidance)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                if status.canRetry {
+                    Button {
+                        state.retryScreenCapture()
+                    } label: {
+                        #if os(iOS)
+                        Label(
+                            "重新授权并开始共享",
+                            systemImage: "record.circle")
+                        #else
+                        Label("重试采集", systemImage: "arrow.clockwise")
+                        #endif
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+                if let rawError = status.rawError {
+                    Text("原始错误：\(rawError)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                }
+            }
+            if state.screenFramesSent > 0 {
+                Text("已发送 \(state.screenFramesSent) 帧")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let sendNote = state.screenFrameSendNote {
+                Text(sendNote)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
                     .multilineTextAlignment(.center)
             }
         }
@@ -989,7 +1071,11 @@ struct RemoteSessionView: View {
 
     private var statusText: String {
         if isControlling { return "主控中 · 正在查看对方屏幕" }
-        if isHost { return "被控中 · 对方正在查看你的屏幕" }
+        if isHost {
+            return state.screenCaptureStatus?.phase == .capturing
+                ? "被控中 · 对方正在查看你的屏幕"
+                : "被控中 · 画面未共享"
+        }
         if isWaiting { return "等待对方授权…" }
         return "未连接"
     }

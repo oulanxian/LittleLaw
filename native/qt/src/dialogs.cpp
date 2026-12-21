@@ -60,13 +60,39 @@
 namespace {
 
 QStringList localIPv4Addresses() {
-  QStringList out;
-  for (const QHostAddress &addr : QNetworkInterface::allAddresses()) {
-    if (addr.protocol() == QAbstractSocket::IPv4Protocol &&
-        !addr.isLoopback() && !addr.isLinkLocal())
-      out.push_back(addr.toString());
+  QStringList lan, other;
+  for (const QNetworkInterface &iface :
+       QNetworkInterface::allInterfaces()) {
+    const auto flags = iface.flags();
+    if (!(flags & QNetworkInterface::IsUp) ||
+        !(flags & QNetworkInterface::IsRunning) ||
+        (flags & QNetworkInterface::IsLoopBack))
+      continue;
+    const QString name = iface.humanReadableName().toLower();
+    const bool virtualNic =
+        name.contains(QStringLiteral("vmware")) ||
+        name.contains(QStringLiteral("virtualbox")) ||
+        name.contains(QStringLiteral("hyper-v")) ||
+        name.contains(QStringLiteral("vethernet")) ||
+        name.contains(QStringLiteral("tailscale")) ||
+        name.contains(QStringLiteral("wireguard")) ||
+        name.contains(QStringLiteral("zerotier")) ||
+        name.contains(QStringLiteral("docker")) ||
+        name.contains(QStringLiteral("wsl")) ||
+        name.contains(QStringLiteral("veth")) ||
+        name.contains(QStringLiteral("tun")) ||
+        name.contains(QStringLiteral("tap"));
+    for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+      const QHostAddress addr = entry.ip();
+      if (addr.protocol() != QAbstractSocket::IPv4Protocol ||
+          addr.isLoopback() || addr.isLinkLocal())
+        continue;
+      (virtualNic ? other : lan).push_back(addr.toString());
+    }
   }
-  return out;
+  lan.removeDuplicates();
+  other.removeDuplicates();
+  return lan + other;
 }
 
 // 组装 OOB 引导码(offer/answer),字段与移动壳一致。
@@ -1251,8 +1277,19 @@ void MainWindow::syncCallRemoteState() {
   err.clear();
   const QJsonObject remoteOut =
       engine_->call(QStringLiteral("remote.state"), {}, &err);
-  if (!err.isEmpty())
+  if (!err.isEmpty()) {
+    if (remoteState_ == RemoteState::Idle &&
+        screenCapture_->isCapturing())
+      screenCapture_->stop();
     return;
+  }
+  {
+    QString pubErr;
+    const QJsonObject pub =
+        engine_->call(QStringLiteral("remote.publicInfo"), {}, &pubErr);
+    if (pubErr.isEmpty())
+      publicRemote_ = pub.value(QStringLiteral("public")).toObject();
+  }
   const QJsonObject remote = remoteOut.value("remote").toObject();
   const QString state = remote.value("state").toString();
   const QString peerId = remote.value("peerId").toString();
@@ -1373,13 +1410,13 @@ void MainWindow::showRemoteWindow() {
                        QStringLiteral("高清 1920×1080")});
     quality->setCurrentIndex(1);
     auto *fpsBox = new QComboBox;
-    fpsBox->addItems({QStringLiteral("10fps"), QStringLiteral("15fps"),
-                      QStringLiteral("30fps")});
+    fpsBox->addItems({QStringLiteral("5fps"), QStringLiteral("10fps"),
+                      QStringLiteral("15fps")});
     fpsBox->setCurrentIndex(1);
     auto applyMedia = [this, quality, fpsBox] {
-      const int fps = fpsBox->currentIndex() == 0   ? 10
-                      : fpsBox->currentIndex() == 2 ? 30
-                                                    : 15;
+      const int fps = fpsBox->currentIndex() == 0   ? 5
+                      : fpsBox->currentIndex() == 2 ? 15
+                                                    : 10;
       const QSize size = quality->currentIndex() == 0   ? QSize(640, 360)
                          : quality->currentIndex() == 2 ? QSize(1920, 1080)
                                                         : QSize(1280, 720);

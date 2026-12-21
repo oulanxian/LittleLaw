@@ -27,17 +27,27 @@ public:
   void stop();
   bool isCapturing() const { return timer_.isActive(); }
   QString status() const { return status_; }
+  // sent=已真投递到对端帧数(delivered),failed=截屏/编码/
+  // 投递任一环节失败帧数;协助页与被控窗据此显示诊断,
+  // 不再只报「共享中」掩盖未投递。
   qint64 sentFrames() const { return sent_; }
+  qint64 failedFrames() const { return failed_; }
+  QString lastError() const { return lastError_; }
 
 private:
   void grabOnce();
+  void noteFailure(const QString &reason);
   Engine *engine_;
   QTimer timer_;
   int maxWidth_ = 1280;
   int maxHeight_ = 720;
   qint64 sequence_ = 0;
   qint64 sent_ = 0;
+  qint64 failed_ = 0;
+  qint64 consecutiveFailures_ = 0;
+  int blackStreak_ = 0; // 连续全黑帧(锁屏/UAC 安全桌面等)
   QString status_;
+  QString lastError_;
 };
 
 class CallMedia : public QObject {

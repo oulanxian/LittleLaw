@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.OpenableColumns
 import dev.littlelaw.android.remote.KeepAliveService
 import dev.littlelaw.android.remote.RemoteGate
+import dev.littlelaw.android.remote.RemoteInvite
 import dev.littlelaw.android.media.CallMediaController
 import dev.littlelaw.android.remote.RemoteSessionController
 import kotlinx.coroutines.CoroutineScope
@@ -330,6 +331,18 @@ class EngineRepository(context: Context) {
     /** 协助授权弹窗(remoteRequested 到达时置位)。 */
     private val _remoteAlert = MutableStateFlow<RemoteIncoming?>(null)
     val remoteAlert: StateFlow<RemoteIncoming?> = _remoteAlert.asStateFlow()
+
+    /**
+     * 邀请控制预授权(分享我的屏幕邀请对方操作):限时、只认
+     * 被邀请设备,对方发来 remote.request 时自动 remote.respond
+     * 接受(见 RemoteInvite)。null 表示没有待生效邀请。
+     */
+    private val _remoteInvite = MutableStateFlow<RemoteInvite?>(null)
+    val remoteInvite: StateFlow<RemoteInvite?> =
+        _remoteInvite.asStateFlow()
+
+    /** 预授权自动接受进行中的 peerId,防状态回放重复 respond/弹窗。 */
+    @Volatile private var remoteInviteRespondingPeerId: String? = null
 
     /** 一次性提示(配对/发送结果与失败原因),App 层 Snackbar 展示。 */
     private val _notice = MutableStateFlow<String?>(null)
@@ -663,42 +676,51 @@ class EngineRepository(context: Context) {
                     val peerId = event.optString("peerId")
                     val name = event.optString("peerName")
                         .ifEmpty { peerNameOf(peerId) }
-                    appendRemoteLog("收到 $name 的协助请求,等待你授权")
-                    if (!foreground) {
-                        notifyIfEnabled(
-                            NotificationPrefs.KEY_REMOTE,
-                            "协助请求", "「$name」请求查看你的屏幕,打开 LittleLaw 授权",
-                        )
-                    }
                     val requested = event.optJSONObject(
                         "requestedPermissions",
                     ) ?: event.optJSONObject("permissions")
-                    _remoteAlert.value = RemoteIncoming(
+                    // 邀请控制:被邀请设备按约发来请求控制时按
+                    // 预授权自动接受,不再弹授权窗;其余照常弹窗。
+                    val autoAccepted = tryAutoAcceptInvite(
                         peerId = peerId,
                         peerName = name,
-                        safetyCode = event.optString("safetyCode"),
-                        reason = event.optString("reason"),
-                        requestedInput =
-                            requested?.optBoolean("input") ?: permInput,
-                        requestedClipboard =
-                            requested?.optBoolean("clipboard") ?: permClipboard,
-                        requestedFile =
-                            requested?.optBoolean("file") ?: permFile,
                         requestedKnown = requested != null,
-                        deadlineMs = event.optLong("deadlineMs"),
+                        requestedInput =
+                            requested?.optBoolean("input") ?: false,
+                        requestedClipboard =
+                            requested?.optBoolean("clipboard") ?: false,
+                        requestedFile =
+                            requested?.optBoolean("file") ?: false,
                     )
-                    // 壳侧第二道门:仅已配对设备进待授权(内核已卡,
-                    // 这里再卡一道,解绑后旧列表不放行)。
-                    val ready = _state.value as? EngineState.Ready
-                    if (ready != null) {
-                        RemoteSessionController.onRemoteRequest(
-                            peerId,
-                            ready.peers.map {
-                                RemoteGate.PairedPeer(
-                                    it.deviceId, it.displayName, it.certFingerprint,
-                                )
-                            },
+                    if (!autoAccepted) {
+                        appendRemoteLog(
+                            "收到 $name 的请求控制(请求操作你的屏幕),等待你授权",
                         )
+                        if (!foreground) {
+                            notifyIfEnabled(
+                                NotificationPrefs.KEY_REMOTE,
+                                "请求控制",
+                                "「$name」请求操作你的屏幕,打开 LittleLaw 授权",
+                            )
+                        }
+                        _remoteAlert.value = RemoteIncoming(
+                            peerId = peerId,
+                            peerName = name,
+                            safetyCode = event.optString("safetyCode"),
+                            reason = event.optString("reason"),
+                            requestedInput =
+                                requested?.optBoolean("input") ?: permInput,
+                            requestedClipboard =
+                                requested?.optBoolean("clipboard")
+                                    ?: permClipboard,
+                            requestedFile =
+                                requested?.optBoolean("file") ?: permFile,
+                            requestedKnown = requested != null,
+                            deadlineMs = event.optLong("deadlineMs"),
+                        )
+                        // 壳侧第二道门:仅已配对设备进待授权(内核
+                        // 已卡,这里再卡一道,解绑后旧列表不放行)。
+                        registerRemoteGateRequest(peerId)
                     }
                     relevant = true
                 }
@@ -1003,8 +1025,92 @@ class EngineRepository(context: Context) {
         }
     }
 
+    /** 壳侧门控登记待授权请求(仅已配对设备,内核之外再卡一道)。 */
+    private fun registerRemoteGateRequest(peerId: String) {
+        val ready = _state.value as? EngineState.Ready ?: return
+        RemoteSessionController.onRemoteRequest(
+            peerId,
+            ready.peers.map {
+                RemoteGate.PairedPeer(
+                    it.deviceId, it.displayName, it.certFingerprint,
+                )
+            },
+        )
+    }
+
+    /** 邀请控制预授权过期即撤销并留日志,不长期敞开。 */
+    private fun expireRemoteInviteIfNeeded() {
+        val invite = _remoteInvite.value ?: return
+        if (invite.isExpired(System.currentTimeMillis())) {
+            _remoteInvite.value = null
+            appendRemoteLog(
+                "邀请控制预授权已过期(等待 ${invite.peerName} 超时),已撤销",
+            )
+            showNotice("邀请控制已过期,预授权已撤销")
+        }
+    }
+
+    /**
+     * 邀请控制自动接受:对方 remote.request 与预授权匹配时
+     * 按授予交集 remote.respond 接受,返回 true 表示已处理
+     * (含自动接受进行中),调用方不再弹授权窗。
+     */
+    private fun tryAutoAcceptInvite(
+        peerId: String,
+        peerName: String,
+        requestedKnown: Boolean,
+        requestedInput: Boolean,
+        requestedClipboard: Boolean,
+        requestedFile: Boolean,
+    ): Boolean {
+        if (remoteInviteRespondingPeerId == peerId) return true
+        expireRemoteInviteIfNeeded()
+        val grant = _remoteInvite.value?.autoGrant(
+            fromPeerId = peerId,
+            nowMs = System.currentTimeMillis(),
+            requestedKnown = requestedKnown,
+            requestedInput = requestedInput,
+            requestedClipboard = requestedClipboard,
+            requestedFile = requestedFile,
+        ) ?: return false
+        remoteInviteRespondingPeerId = peerId
+        registerRemoteGateRequest(peerId)
+        appendRemoteLog(
+            "$peerName 已按邀请发起请求控制,按预授权自动接受" +
+                "(查看屏幕${if (grant.input) "、操作" else ""}" +
+                "${if (grant.clipboard) "、剪贴板" else ""}" +
+                "${if (grant.file) "、文件" else ""})",
+        )
+        showNotice(
+            "「$peerName」已接受邀请,正在建立被控会话;" +
+                "屏幕共享仍需你在被控界面经系统授权开启",
+        )
+        remoteRespond(
+            peerId, accept = true,
+            input = grant.input,
+            clipboard = grant.clipboard,
+            file = grant.file,
+        )
+        return true
+    }
+
     private fun surfaceRemoteAlertIfNeeded(remote: RemoteStateInfo) {
-        // 事件没赶上时靠 remote.state 回放待授权申请,弹窗不丢。
+        expireRemoteInviteIfNeeded()
+        // 事件没赶上时靠 remote.state 回放:邀请控制先按预授权
+        // 自动接受(申请权限明细未知,按预授权授予),其余弹窗不丢。
+        if (remote.state == "incoming" && remote.peerId.isNotEmpty() &&
+            tryAutoAcceptInvite(
+                peerId = remote.peerId,
+                peerName = remote.pendingPeerName
+                    .ifEmpty { peerNameOf(remote.peerId) },
+                requestedKnown = false,
+                requestedInput = false,
+                requestedClipboard = false,
+                requestedFile = false,
+            )
+        ) {
+            return
+        }
         if (_remoteAlert.value == null && remote.state == "incoming" &&
             remote.peerId.isNotEmpty()
         ) {
@@ -1429,51 +1535,194 @@ class EngineRepository(context: Context) {
     }
 
     /**
-     * 申请协助(remote.request)。transportRouted=false 表示中转
-     * 未连、信令排队,如实标注,不假装已发出。
+     * 请求控制(remote.request):请求操作对方屏幕,对方授权后
+     * 本机是主控。transportRouted=false 表示中转未连、信令
+     * 排队,如实标注,不假装已发出。
      */
     fun remoteRequest(peer: PeerInfo) {
         val current = engineOrNotice() ?: return
         val ready = _state.value as? EngineState.Ready
         if (ready != null && ready.remote.state != "idle") {
-            showNotice("已有协助会话进行中,先断开再申请")
+            showNotice("已有远控会话进行中,先断开再请求控制")
+            return
+        }
+        expireRemoteInviteIfNeeded()
+        _remoteInvite.value?.let { invite ->
+            showNotice(
+                "已邀请「${invite.peerName}」控制本机并等待对方发起," +
+                    "先取消邀请再请求控制对方",
+            )
             return
         }
         remoteInputLogged = false
-        appendRemoteLog("向 ${peer.displayName} 发起协助申请(${peer.linkText})")
+        appendRemoteLog(
+            "向 ${peer.displayName} 发起请求控制(请求操作对方屏幕," +
+                "${peer.linkText})",
+        )
         scope.launch {
             runCatching {
                 current.call(
                     "remote.request",
                     JSONObject()
                         .put("peerId", peer.deviceId)
-                        .put("permissions", permissionsJson()),
+                        .put("permissions", permissionsJson())
+                        .put("reason", "请求控制:请求操作你的屏幕"),
                 )
             }.fold(
                 onSuccess = { outcome ->
                     val routed = outcome.optBoolean("transportRouted", true)
                     val queued = outcome.optInt("queuedSignals")
                     appendRemoteLog(
-                        if (routed) "申请已发出,等待对方授权"
-                        else "中转未连接,申请信令已排队($queued 条),连上后自动发出",
+                        if (routed) "请求控制已发出,等待对方授权"
+                        else "中转未连接,请求控制信令已排队($queued 条),连上后自动发出",
                     )
                     refreshInternal()
                     showNotice(
-                        if (routed) "已向 ${peer.displayName} 发出协助申请,等待对方授权"
-                        else "协助申请已排队:中转未连接,连上后自动发出",
+                        if (routed) {
+                            "已向 ${peer.displayName} 发出请求控制," +
+                                "等待对方授权后即可操作对方屏幕"
+                        } else {
+                            "请求控制已排队:中转未连接,连上后自动发出"
+                        },
                     )
                 },
                 onFailure = {
-                    appendRemoteLog("协助申请失败:${it.message};信令未发出")
+                    appendRemoteLog("请求控制失败:${it.message};信令未发出")
                     refreshInternal()
-                    showNotice("协助申请未发出:${it.message}")
+                    showNotice("请求控制未发出:${it.message}")
                 },
             )
         }
     }
 
     /**
-     * 授权/拒绝协助申请(弹窗勾选权限后调用;未传则用本机默认
+     * 邀请控制:分享我的屏幕、邀请对方操作。内核无邀请消息
+     * 类型(见 RemoteInvite),本机按确认权限限时预授权,再经
+     * 现有加密消息通道通知对方点「请求控制」;对方 remote.request
+     * 到达后按预授权自动 remote.respond,本机是被控。通知发送
+     * 失败即撤销预授权,不留无声敞开的授权。
+     */
+    fun remoteInviteControl(
+        peer: PeerInfo,
+        grantInput: Boolean,
+        grantClipboard: Boolean,
+        grantFile: Boolean,
+    ) {
+        val current = engineOrNotice() ?: return
+        val ready = _state.value as? EngineState.Ready
+        if (ready != null && ready.remote.state != "idle") {
+            showNotice("已有远控会话进行中,先断开再邀请控制")
+            return
+        }
+        expireRemoteInviteIfNeeded()
+        _remoteInvite.value?.let { invite ->
+            showNotice(
+                if (invite.peerId == peer.deviceId) {
+                    "已邀请「${invite.peerName}」控制本机," +
+                        "正在等待对方发起请求控制"
+                } else {
+                    "已邀请「${invite.peerName}」控制本机并等待对方发起," +
+                        "先取消该邀请再邀请其他设备"
+                },
+            )
+            return
+        }
+        val invite = RemoteInvite.arm(
+            peerId = peer.deviceId,
+            peerName = peer.displayName,
+            grantInput = grantInput,
+            grantClipboard = grantClipboard,
+            grantFile = grantFile,
+            nowMs = System.currentTimeMillis(),
+        )
+        _remoteInvite.value = invite
+        appendRemoteLog(
+            "邀请 ${peer.displayName} 控制本机(分享我的屏幕," +
+                "预授权:${invite.grantText()},10 分钟内有效)",
+        )
+        scope.launch {
+            runCatching {
+                current.call(
+                    "sync.sendText",
+                    JSONObject()
+                        .put("peerId", peer.deviceId)
+                        .put("text", RemoteInvite.inviteMessage(invite)),
+                )
+            }.fold(
+                onSuccess = { outcome ->
+                    val queued = outcome.optJSONObject("message")
+                        ?.optInt("sendState", -1) == 3
+                    appendRemoteLog(
+                        if (queued) {
+                            "对方离线,邀请消息已排队,上线后补投;" +
+                                "预授权 10 分钟内有效"
+                        } else {
+                            "邀请已发出,等待对方发起请求控制"
+                        },
+                    )
+                    refreshInternal()
+                    showNotice(
+                        if (queued) {
+                            "对方离线,邀请已排队;预授权 10 分钟内有效," +
+                                "过期自动撤销"
+                        } else {
+                            "已邀请「${peer.displayName}」控制本机," +
+                                "等待对方发起请求控制"
+                        },
+                    )
+                },
+                onFailure = {
+                    if (_remoteInvite.value == invite) {
+                        _remoteInvite.value = null
+                    }
+                    appendRemoteLog(
+                        "邀请消息发送失败:${it.message};预授权已撤销",
+                    )
+                    showNotice("邀请未发出:${it.message};预授权已撤销")
+                },
+            )
+        }
+    }
+
+    /** 取消邀请控制:先撤销本机预授权,再尽力通知对方。 */
+    fun remoteCancelInvite() {
+        val invite = _remoteInvite.value
+        if (invite == null) {
+            showNotice("当前没有待生效的邀请控制")
+            return
+        }
+        _remoteInvite.value = null
+        appendRemoteLog("已取消邀请 ${invite.peerName} 控制本机,预授权撤销")
+        val current = engine
+        if (current == null) {
+            showNotice("邀请已取消、预授权已撤销;内核未连接,取消通知未发出")
+            return
+        }
+        scope.launch {
+            runCatching {
+                current.call(
+                    "sync.sendText",
+                    JSONObject()
+                        .put("peerId", invite.peerId)
+                        .put("text", RemoteInvite.cancelMessage()),
+                )
+            }.fold(
+                onSuccess = {
+                    refreshInternal()
+                    showNotice("邀请已取消,预授权已撤销")
+                },
+                onFailure = {
+                    showNotice(
+                        "邀请已取消、预授权已撤销;" +
+                            "取消通知未发出:${it.message}",
+                    )
+                },
+            )
+        }
+    }
+
+    /**
+     * 授权/拒绝请求控制(弹窗勾选权限后调用;未传则用本机默认
      * 开关)。接受时把勾选结果同步回默认开关与壳侧门控。
      */
     fun remoteRespond(
@@ -1504,6 +1753,12 @@ class EngineRepository(context: Context) {
             }.fold(
                 onSuccess = {
                     _remoteAlert.value = null
+                    if (_remoteInvite.value?.peerId == peerId) {
+                        _remoteInvite.value = null
+                    }
+                    if (remoteInviteRespondingPeerId == peerId) {
+                        remoteInviteRespondingPeerId = null
+                    }
                     // 壳侧门控与内核授权同步:接受即批准 Pending
                     // (注入通道开启),拒绝即清门控。
                     if (accept) {
@@ -1518,6 +1773,14 @@ class EngineRepository(context: Context) {
                     refreshInternal()
                 },
                 onFailure = {
+                    // 预授权自动接受失败:撤销预授权,后续状态回放
+                    // 改走授权弹窗由用户手动决定,不反复自动重试。
+                    if (remoteInviteRespondingPeerId == peerId) {
+                        remoteInviteRespondingPeerId = null
+                        if (_remoteInvite.value?.peerId == peerId) {
+                            _remoteInvite.value = null
+                        }
+                    }
                     appendRemoteLog(
                         "${if (accept) "接受协助" else "拒绝协助"}失败:${it.message}",
                     )
@@ -1533,6 +1796,8 @@ class EngineRepository(context: Context) {
 
     /** 断开/取消协助(remote.end 幂等;本地状态以 remote.state 为准)。 */
     fun remoteEnd() {
+        _remoteInvite.value = null
+        remoteInviteRespondingPeerId = null
         // 本机被控截屏一并停(通知/门控/服务全收尾)。
         RemoteSessionController.disconnect(appContext, "本机断开协助")
         val current = engine ?: return

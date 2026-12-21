@@ -176,6 +176,9 @@ struct Engine {
     /// transfer.memoryData 取回字节;purge/forget 时移除。
     memory_sinks: Mutex<HashMap<String, Arc<Mutex<MemorySinkState>>>>,
     vault_enabled: Mutex<bool>,
+    /// 启动自检的旧 .llenc 自动迁移报告(engine.info 上报;
+    /// 显式开保险库或无 dataDir 时 None)。
+    vault_migration: Mutex<Option<crate::vault_migrate::VaultMigrationReport>>,
 }
 
 struct Handle {
@@ -216,8 +219,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// - `useVault`:transfer 完成落盘是否 FileVault 加密,缺省关
 ///   (明文原格式原名落盘),显式 true 才加密且须有 dataDir;
 ///   transport 模式对应 transport.encryptFilesAtRest,同样
-///   缺省关。旧 .llenc 文件经 transfer.vaultMigrate /
-///   transfer.vaultDecryptExport 解密导出。
+///   缺省关。未显式开启保险库时,启动自动把旧 .llenc
+///   解密迁移为明文原名并更新 store(结果见 engine.info
+///   的 vaultMigration 与 vaultAutoMigrated 事件),重开
+///   app 文件/图片可直接预览;手动迁移/单文件导出仍可经
+///   transfer.vaultMigrate / transfer.vaultDecryptExport。
 ///
 /// 成功时 *out_handle 写不透明句柄,须以 llcore_engine_close 释放。
 /// 构造即把 store 中已配对对端(令牌非空)种入 rendezvous。
@@ -478,6 +484,34 @@ fn build_engine(config: &str) -> Result<Engine> {
         transfer.set_vault(Some(Arc::new(FileVault::open(dir)?)));
     }
 
+    // 启动自检:未显式开启保险库(transport 模式以
+    // encryptFilesAtRest 为准,sans-IO 以 useVault 为准)时,
+    // 自动迁移旧 .llenc 为明文并更新 store,重开 app 即可
+    // 预览。transport 真节点启动时还会再跑一遍(已迁移则
+    // scanned=0,失败项顺带重试一次)。
+    let effective_vault = if transport_enabled(&cfg) {
+        t_bool(transport_obj(&cfg), "encryptFilesAtRest", false)
+    } else {
+        use_vault
+    };
+    let vault_migration = if effective_vault {
+        None
+    } else if let Some(dir) = data_dir.as_deref() {
+        let report = crate::vault_migrate::migrate_legacy_vault_files(&store, dir, true);
+        if report.has_work() {
+            eprintln!("llcore facade: {}", report.summary_line());
+            for failure in &report.failed {
+                eprintln!(
+                    "llcore facade: vault auto-migrate failed {}: {}",
+                    failure.path, failure.message
+                );
+            }
+        }
+        Some(report)
+    } else {
+        None
+    };
+
     let mut rendezvous = RendezvousClient::new(
         identity.clone(),
         RendezvousConfig {
@@ -530,6 +564,7 @@ fn build_engine(config: &str) -> Result<Engine> {
         restart_required: Mutex::new(false),
         memory_sinks: Mutex::new(HashMap::new()),
         vault_enabled: Mutex::new(use_vault),
+        vault_migration: Mutex::new(vault_migration),
         live,
     })
 }
@@ -847,6 +882,56 @@ fn start_live_node(
     }))
 }
 
+fn vault_migration_json(report: &crate::vault_migrate::VaultMigrationReport) -> Value {
+    obj(vec![
+        ("scanned", iv(report.scanned as i64)),
+        ("migratedCount", iv(report.migrated_count() as i64)),
+        ("failedCount", iv(report.failed_count() as i64)),
+        ("skipped", iv(report.skipped as i64)),
+        (
+            "migrated",
+            Value::Array(
+                report
+                    .migrated
+                    .iter()
+                    .map(|m| {
+                        obj(vec![
+                            (
+                                "msgId",
+                                sv(m.msg_ids.first().map(|s| s.as_str()).unwrap_or("")),
+                            ),
+                            ("msgIds", strs(&m.msg_ids)),
+                            ("from", sv(&m.from)),
+                            ("to", sv(&m.to)),
+                            ("bytes", uv(m.bytes)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "failed",
+            Value::Array(
+                report
+                    .failed
+                    .iter()
+                    .map(|f| {
+                        obj(vec![
+                            (
+                                "msgId",
+                                sv(f.msg_ids.first().map(|s| s.as_str()).unwrap_or("")),
+                            ),
+                            ("msgIds", strs(&f.msg_ids)),
+                            ("path", sv(&f.path)),
+                            ("message", sv(&f.message)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
 fn live_event_json(event: &crate::engine::EngineEvent) -> Value {
     use crate::engine::EngineEvent as E;
     match event {
@@ -863,6 +948,13 @@ fn live_event_json(event: &crate::engine::EngineEvent) -> Value {
         E::DiscoveryExpired(id) => tagged(
             "discovery",
             obj(vec![("type", sv("deviceExpired")), ("deviceId", sv(id))]),
+        ),
+        E::VaultAutoMigrated(report) => tagged(
+            "transfer",
+            obj(vec![
+                ("type", sv("vaultAutoMigrated")),
+                ("vaultMigration", vault_migration_json(report)),
+            ]),
         ),
         E::Rendezvous(e) => tagged("rendezvous", rendezvous_event_json(e)),
         E::PublicRendezvous(e) => remote_event(vec![
@@ -990,6 +1082,11 @@ fn drain_live_events(engine: &Engine, live: &LiveNode) -> Vec<Value> {
 
 fn live_info_json(engine: &Engine, live: &LiveNode) -> Value {
     let node = &live.node;
+    // facade 与真节点启动各跑一次迁移,取有实际工作的一份上报。
+    let vault_migration = lock(&engine.vault_migration)
+        .clone()
+        .filter(|r| r.has_work())
+        .or_else(|| node.vault_migration_report().filter(|r| r.has_work()));
     let online: Vec<String> = node
         .peers()
         .into_iter()
@@ -1018,6 +1115,13 @@ fn live_info_json(engine: &Engine, live: &LiveNode) -> Value {
         // (缺省关=明文原名),不读门面 useVault。
         ("vaultEnabled", bv(live.encrypt_files_at_rest)),
         ("encryptFilesAtRest", bv(live.encrypt_files_at_rest)),
+        (
+            "vaultMigration",
+            vault_migration
+                .as_ref()
+                .map(vault_migration_json)
+                .unwrap_or(Value::Null),
+        ),
         (
             "restore",
             lock(&engine.restore_status)
@@ -1615,6 +1719,14 @@ fn dispatch_engine(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             ),
             ("vaultEnabled", bv(*lock(&engine.vault_enabled))),
             (
+                "vaultMigration",
+                lock(&engine.vault_migration)
+                    .as_ref()
+                    .filter(|r| r.has_work())
+                    .map(vault_migration_json)
+                    .unwrap_or(Value::Null),
+            ),
+            (
                 "restore",
                 lock(&engine.restore_status)
                     .as_ref()
@@ -1939,8 +2051,7 @@ fn dispatch_discovery(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
             ]))
         }
         "scanRanges" => {
-            let addresses = str_array(v, "addresses")?;
-            let addr_refs: Vec<&str> = addresses.iter().map(|s| s.as_str()).collect();
+            let mut addresses = str_array(v, "addresses").unwrap_or_default();
             let mut masks = HashMap::new();
             if let Some(Value::Object(pairs)) = v.get("masks") {
                 for (k, val) in pairs {
@@ -1949,6 +2060,17 @@ fn dispatch_discovery(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                     }
                 }
             }
+            // 壳未提供网卡信息时内核枚举兜底(全部网卡+真实
+            // 掩码;Windows 多网卡时只靠默认路由会扫错网段)。
+            if addresses.is_empty() {
+                for iface in crate::discovery_net::local_ipv4_interfaces() {
+                    addresses.push(iface.addr.to_string());
+                    if let Some(mask) = iface.mask {
+                        masks.insert(iface.addr.to_string(), mask.to_string());
+                    }
+                }
+            }
+            let addr_refs: Vec<&str> = addresses.iter().map(|s| s.as_str()).collect();
             let ranges = discovery::local_scan_ranges(
                 &addr_refs,
                 &masks,
@@ -2877,31 +2999,20 @@ fn envelope_payload(v: &Value) -> Result<Option<Payload>> {
 }
 
 /// 旧保险库文件(.llenc)解密导出/迁移共用:打开 dataDir
-/// 保险库(须已有 vault.key;缺失时 FileVault::open 会新
-/// 生成,解密必认证失败并如实报错,不假装成功)。
+/// 已有保险库(vault.key 缺失直接报错,绝不新建密钥——
+/// 新密钥解不开旧文件,只会污染数据目录)。
 fn open_vault(engine: &Engine) -> Result<FileVault> {
     let dir = engine
         .data_dir
         .as_deref()
         .ok_or(Error::Arg("vault operation needs dataDir"))?;
-    FileVault::open(dir)
+    crate::vault_migrate::open_existing_vault(dir)
 }
 
 /// .llenc 路径 → 明文原名路径(去后缀);目标已存在时
 /// 加序号后缀不覆盖。
 fn vault_plain_target(enc_path: &Path) -> PathBuf {
-    let text = enc_path.to_string_lossy().into_owned();
-    let base = text
-        .strip_suffix(crate::transfer::VAULT_ENC_EXT)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("{text}.decrypted"));
-    let mut candidate = PathBuf::from(&base);
-    let mut n = 1;
-    while candidate.exists() {
-        candidate = PathBuf::from(format!("{base}.{n}"));
-        n += 1;
-    }
-    candidate
+    crate::vault_migrate::vault_plain_target(enc_path)
 }
 
 /// transfer.vaultDecryptExport{path,outPath?}:单个旧加密
@@ -2925,59 +3036,44 @@ fn vault_decrypt_export(engine: &Engine, v: &Value) -> Result<Value> {
 }
 
 /// transfer.vaultMigrate{deleteEncrypted?}:一键把 store 中
-/// 全部 .llenc 落盘文件解密迁移为明文原名并更新消息
-/// filePath;deleteEncrypted=true 时迁移成功后删密文
-/// (缺省保留,壳确认后再删)。逐文件流式解密,失败逐条
-/// 报告不中断其余文件。
+/// 全部 .llenc 落盘文件(及 inbox 孤儿密文)解密迁移为
+/// 明文原名并更新消息 filePath;deleteEncrypted=true 时
+/// 迁移成功后删密文(缺省保留,壳确认后再删)。与启动
+/// 自动迁移共用 vault_migrate 模块;逐文件流式解密,
+/// 失败逐条报告不中断其余文件。
 fn vault_migrate(engine: &Engine, v: &Value) -> Result<Value> {
     let delete_encrypted = opt_bool(v, "deleteEncrypted");
-    let vault = open_vault(engine)?;
+    let dir = engine
+        .data_dir
+        .as_deref()
+        .ok_or(Error::Arg("vault operation needs dataDir"))?;
     let store = engine_store(engine);
-    let mut migrated = Vec::new();
-    let mut failed = Vec::new();
-    let messages = store
-        .messages_with_file_state(crate::store::Message::FILE_STATE_DONE)
-        .unwrap_or_default();
-    for msg in messages {
-        let Some(file_path) = msg.file_path.clone() else {
-            continue;
-        };
-        if !file_path.ends_with(crate::transfer::VAULT_ENC_EXT) {
-            continue;
-        }
-        let enc_path = PathBuf::from(&file_path);
-        if !enc_path.exists() {
-            failed.push(obj(vec![
-                ("msgId", sv(&msg.msg_id)),
-                ("path", sv(&file_path)),
-                ("message", sv("encrypted file missing on disk")),
-            ]));
-            continue;
-        }
-        let out_path = vault_plain_target(&enc_path);
-        match vault.decrypt_file(&enc_path, &out_path) {
-            Ok(()) => {
-                let _ = store.update_file_state(
-                    &msg.msg_id,
-                    crate::store::Message::FILE_STATE_DONE,
-                    Some(&out_path.to_string_lossy()),
-                );
-                if delete_encrypted {
-                    let _ = std::fs::remove_file(&enc_path);
-                }
-                migrated.push(obj(vec![
-                    ("msgId", sv(&msg.msg_id)),
-                    ("from", sv(&file_path)),
-                    ("to", sv(&out_path.to_string_lossy())),
-                ]));
-            }
-            Err(e) => failed.push(obj(vec![
-                ("msgId", sv(&msg.msg_id)),
-                ("path", sv(&file_path)),
-                ("message", sv(&format!("{e}"))),
-            ])),
-        }
-    }
+    let report =
+        crate::vault_migrate::migrate_legacy_vault_files(&store, dir, delete_encrypted);
+    let migrated: Vec<Value> = report
+        .migrated
+        .iter()
+        .map(|m| {
+            obj(vec![
+                ("msgId", sv(m.msg_ids.first().map(|s| s.as_str()).unwrap_or(""))),
+                ("msgIds", strs(&m.msg_ids)),
+                ("from", sv(&m.from)),
+                ("to", sv(&m.to)),
+            ])
+        })
+        .collect();
+    let failed: Vec<Value> = report
+        .failed
+        .iter()
+        .map(|f| {
+            obj(vec![
+                ("msgId", sv(f.msg_ids.first().map(|s| s.as_str()).unwrap_or(""))),
+                ("msgIds", strs(&f.msg_ids)),
+                ("path", sv(&f.path)),
+                ("message", sv(&f.message)),
+            ])
+        })
+        .collect();
     Ok(empty_outcome(vec![
         ("ok", bv(true)),
         ("migratedCount", iv(migrated.len() as i64)),
@@ -3185,6 +3281,7 @@ fn dispatch_transfer(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
         )])),
         "setVault" => {
             let enabled = opt_bool(v, "enabled");
+            let mut migration = Value::Null;
             if enabled {
                 let dir = engine
                     .data_dir
@@ -3193,9 +3290,25 @@ fn dispatch_transfer(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 lock(&engine.transfer).set_vault(Some(Arc::new(FileVault::open(dir)?)));
             } else {
                 lock(&engine.transfer).set_vault(None);
+                // 运行时关保险库同样立即迁移旧 .llenc 为明文,
+                // 不必等下次启动才可预览。
+                if let Some(dir) = engine.data_dir.as_deref() {
+                    let store = engine_store(engine);
+                    let report = crate::vault_migrate::migrate_legacy_vault_files(
+                        &store, dir, true,
+                    );
+                    if report.has_work() {
+                        eprintln!("llcore facade: {}", report.summary_line());
+                        migration = vault_migration_json(&report);
+                        *lock(&engine.vault_migration) = Some(report);
+                    }
+                }
             }
             *lock(&engine.vault_enabled) = enabled;
-            Ok(empty_outcome(vec![("vaultEnabled", bv(enabled))]))
+            Ok(empty_outcome(vec![
+                ("vaultEnabled", bv(enabled)),
+                ("vaultMigration", migration),
+            ]))
         }
         "startReceive" => {
             let file_id = req_str(v, "fileId")?.to_string();

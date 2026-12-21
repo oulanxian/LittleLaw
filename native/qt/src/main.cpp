@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFont>
 #include <QIcon>
+#include <QNetworkInterface>
 #include <QPalette>
 #include <QStyleFactory>
 #include <QSettings>
@@ -10,12 +11,98 @@
 #include <QSysInfo>
 #include <QTimer>
 #include <cstdio>
+#include <cstring>
 #ifndef _WIN32
 #include <csignal>
+#else
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include "engine.h"
 #include "mainwindow.h"
+
+namespace {
+
+// Windows GUI 子系统(WIN32_EXECUTABLE)下双击启动无终端窗口;
+// 控制台改可选:--console 显式开控制台看日志,从终端带
+// --help/--selftest-*/--screenshot 启动时附着父终端输出
+// (CI 的 --help 冒烟靠这条),--demo 本身不带控制台。
+// 必须在 QApplication/QCommandLineParser 之前做:parser 的
+// --help 输出与 printf 日志都要落到附着好的 stdout 上。
+void setupConsoleIfRequested(int argc, char *argv[]) {
+#ifdef _WIN32
+  bool wantConsole = false;   // --console:没父终端也新开一个
+  bool attachParent = false;  // 终端型参数:有父终端才附着
+  for (int i = 1; i < argc; ++i) {
+    const char *arg = argv[i];
+    if (std::strcmp(arg, "--console") == 0)
+      wantConsole = true;
+    else if (std::strcmp(arg, "--help") == 0 ||
+             std::strcmp(arg, "-h") == 0 ||
+             std::strncmp(arg, "--selftest", 10) == 0 ||
+             std::strncmp(arg, "--screenshot", 12) == 0)
+      attachParent = true;
+  }
+  if (!wantConsole && !attachParent)
+    return;
+  if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
+    if (!wantConsole)
+      return; // 双击/快捷方式启动:保持无终端,不弹窗
+    if (!AllocConsole())
+      return;
+  }
+  // GUI 子系统进程的 stdio 默认指向 NUL,附着后要重绑 CONOUT$。
+  std::freopen("CONOUT$", "w", stdout);
+  std::freopen("CONOUT$", "w", stderr);
+  std::freopen("CONIN$", "r", stdin);
+  SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+#else
+  Q_UNUSED(argc);
+  Q_UNUSED(argv);
+#endif
+}
+
+// 每个已启用网卡的定向广播地址 -> 发现额外目标("广播IP:端口")。
+// 内核 Windows 侧 local_ipv4_addresses 只取默认路由源地址
+// (无 getifaddrs 等价枚举,HOSTNAME 环境变量 Windows 通常没有),
+// 默认路由走 VPN/虚拟网卡或无外网时广播/扫描范围就落空,
+// 表现为「Windows 发现不了 iOS」。壳侧用 QNetworkInterface
+// 枚举全部网卡广播地址补进 discoveryTargets:内核 announce
+// 对每个目标各发一份宣告,发送 socket 未绑源地址,定向广播
+// 会按路由从对应网卡出。重复宣告由内核 tracker 去重。
+QStringList interfaceBroadcastTargets(int discoveryPort) {
+  QStringList out;
+  for (const QNetworkInterface &iface :
+       QNetworkInterface::allInterfaces()) {
+    const auto flags = iface.flags();
+    if (!(flags & QNetworkInterface::IsUp) ||
+        !(flags & QNetworkInterface::IsRunning) ||
+        (flags & QNetworkInterface::IsLoopBack))
+      continue;
+    for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+      const QHostAddress broadcast = entry.broadcast();
+      if (broadcast.protocol() != QAbstractSocket::IPv4Protocol ||
+          broadcast.isNull())
+        continue;
+      const QString target =
+          QStringLiteral("%1:%2").arg(broadcast.toString()).arg(discoveryPort);
+      if (!out.contains(target))
+        out.push_back(target);
+    }
+  }
+  const QString limited =
+      QStringLiteral("255.255.255.255:%1").arg(discoveryPort);
+  if (!out.contains(limited))
+    out.push_back(limited);
+  return out;
+}
+
+} // namespace
 
 int main(int argc, char *argv[]) {
 #ifndef _WIN32
@@ -24,6 +111,12 @@ int main(int argc, char *argv[]) {
   // 返回 EPIPE,由内核自己的重连逻辑处理。
   std::signal(SIGPIPE, SIG_IGN);
 #endif
+  setupConsoleIfRequested(argc, argv);
+  // Windows 125%/150% 分数缩放:PassThrough 按真实比例缩放,
+  // 不取整到 100%/200% 造成界面发虚/忽大忽小(对齐 iOS 的
+  // 连续缩放观感);须在 QApplication 创建前设置。
+  QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+      Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
   QApplication app(argc, argv);
   QApplication::setOrganizationName(QStringLiteral("LittleLaw"));
   QApplication::setApplicationName(QStringLiteral("LittleLaw"));
@@ -51,9 +144,12 @@ int main(int argc, char *argv[]) {
   palette.setColor(QPalette::HighlightedText, QColor("#1d2b27"));
   palette.setColor(QPalette::PlaceholderText, QColor("#9db0a9"));
   QApplication::setPalette(palette);
-  // 字体栈:Windows 微软雅黑 UI 为主,Linux/macOS 各走系统中文。
+  // 字体栈:Windows 中文走微软雅黑 UI、西文/数字走 Segoe UI
+  // Variable(Win11 系统字体,缺失时自动回退 Segoe UI),
+  // Linux/macOS 各走系统中文。
   QFont font;
   font.setFamilies({QStringLiteral("Microsoft YaHei UI"),
+                    QStringLiteral("Segoe UI Variable Text"),
                     QStringLiteral("Segoe UI"),
                     QStringLiteral("PingFang SC"),
                     QStringLiteral("Noto Sans CJK SC"),
@@ -77,6 +173,10 @@ int main(int argc, char *argv[]) {
   const QCommandLineOption demoOpt(
       QStringLiteral("demo"),
       QStringLiteral("演示数据模式(默认从 llcore 拉真数据)"));
+  const QCommandLineOption consoleOpt(
+      QStringLiteral("console"),
+      QStringLiteral("打开控制台窗口看日志(Windows GUI 子系统下"
+                     "默认无终端;可与 --demo 同用)"));
   const QCommandLineOption selftestOpt(
       QStringLiteral("selftest-send"),
       QStringLiteral("开发自测:启动后在消息页发送一条文本"),
@@ -121,6 +221,7 @@ int main(int argc, char *argv[]) {
   parser.addOption(pageOpt);
   parser.addOption(dataOpt);
   parser.addOption(demoOpt);
+  parser.addOption(consoleOpt);
   parser.addOption(selftestOpt);
   parser.addOption(nameOpt);
   parser.addOption(grpcOpt);
@@ -145,6 +246,14 @@ int main(int argc, char *argv[]) {
   transport.grpcPort = parser.value(grpcOpt).toInt();
   transport.discoveryPort = parser.value(discOpt).toInt();
   transport.discoveryTargets = parser.values(targetOpt);
+  // 补每网卡定向广播目标(见 interfaceBroadcastTargets:内核
+  // Windows 侧只认默认路由地址,多网卡/VPN 时发现落空)。
+  // 手动目标在前,广播目标去重追加;同机双实例自测传了手动
+  // 目标也照补,宣告多发几份由内核去重,不影响配对。
+  for (const QString &target :
+       interfaceBroadcastTargets(transport.discoveryPort))
+    if (!transport.discoveryTargets.contains(target))
+      transport.discoveryTargets.push_back(target);
   // 中转 URL:设置页保存值(QSettings)为默认,命令行可覆盖。
   // 从未保存过时预填官方中转(与移动壳一致);用户主动清空
   // 保存后尊重空值(rendezvous/initialized 标记区分)。

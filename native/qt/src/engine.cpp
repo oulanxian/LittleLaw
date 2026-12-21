@@ -397,7 +397,8 @@ QJsonObject Engine::refreshInfo() {
 }
 
 QString Engine::remoteSendMediaFrame(const QByteArray &jpeg, int width,
-                                     int height, qint64 sequence) {
+                                     int height, qint64 sequence,
+                                     QString *transportOut) {
   QString err;
   const QJsonObject out = call(
       QStringLiteral("remote.sendMediaFrame"),
@@ -417,6 +418,28 @@ QString Engine::remoteSendMediaFrame(const QByteArray &jpeg, int width,
     return dropped;
   if (out.contains("sent") && !out.value("sent").toBool())
     return QStringLiteral("内核未接受该帧");
+  // sent 只表示帧进了内核分片队列;delivered/transport 才是
+  // 真投递结果(直连优先/中转兜底,见 facade_ffi
+  // deliver_media_signal_live)。未投递如实报错,不报共享中。
+  const QString transport = out.value("transport").toString();
+  if (transportOut)
+    *transportOut = transport;
+  if (out.contains("delivered") && !out.value("delivered").toBool()) {
+    const int fragments = out.value("fragments").toInt();
+    const int deliveredFragments =
+        out.value("fragmentsDelivered").toInt();
+    if (transport == QStringLiteral("queued"))
+      return QStringLiteral("帧已排队待投递(transport=queued,"
+                            "分片 %1/%2)")
+          .arg(deliveredFragments)
+          .arg(fragments);
+    return QStringLiteral("帧未投递到对方(transport=%1,分片 %2/%3;"
+                          "对方离线、直连未通且中转未连接时如此)")
+        .arg(transport.isEmpty() ? QStringLiteral("undelivered")
+                                 : transport)
+        .arg(deliveredFragments)
+        .arg(fragments);
+  }
   return {};
 }
 
@@ -443,5 +466,13 @@ QString Engine::callSendMediaFrame(const QString &kind,
     return dropped;
   if (out.contains("accepted") && !out.value("accepted").toBool())
     return QStringLiteral("内核未接受该帧");
+  // 与远控同口径:accepted 只表示封帧成功,delivered 才是
+  // 真投递;未投递如实回原因,通话界面据此显示媒体状态。
+  if (out.contains("delivered") && !out.value("delivered").toBool()) {
+    const QString transport = out.value("transport").toString();
+    return QStringLiteral("undelivered(transport=%1)")
+        .arg(transport.isEmpty() ? QStringLiteral("undelivered")
+                                 : transport);
+  }
   return {};
 }

@@ -36,7 +36,18 @@ QByteArray encodeJpeg(const QImage &image, int quality) {
 // ---------------------------------------------------------------- 截屏
 ScreenCapture::ScreenCapture(Engine *engine, QObject *parent)
     : QObject(parent), engine_(engine) {
+  timer_.setTimerType(Qt::PreciseTimer);
   connect(&timer_, &QTimer::timeout, this, &ScreenCapture::grabOnce);
+}
+
+void ScreenCapture::noteFailure(const QString &reason) {
+  ++failed_;
+  ++consecutiveFailures_;
+  lastError_ = reason;
+  status_ = QStringLiteral("画面未送达:%1(已投递 %2 帧 · 失败 %3 帧)")
+                .arg(reason)
+                .arg(sent_)
+                .arg(failed_);
 }
 
 void ScreenCapture::setConfig(int maxWidth, int maxHeight, int fps) {
@@ -50,6 +61,13 @@ void ScreenCapture::start() {
     return;
   if (timer_.interval() <= 0)
     timer_.setInterval(1000 / 10);
+  // 每会话计数清零(sequence 不清:内核要求单调递增,
+  // 跨会话继续涨才不会被当旧帧丢弃)。
+  sent_ = 0;
+  failed_ = 0;
+  consecutiveFailures_ = 0;
+  blackStreak_ = 0;
+  lastError_.clear();
   status_ = QStringLiteral("屏幕共享启动中…");
   timer_.start();
   grabOnce();
@@ -63,37 +81,69 @@ void ScreenCapture::stop() {
 void ScreenCapture::grabOnce() {
   QScreen *screen = QGuiApplication::primaryScreen();
   if (!screen) {
-    status_ = QStringLiteral("截屏不可用:未找到显示器");
+    noteFailure(QStringLiteral("截屏不可用:未找到显示器"));
     return;
   }
-  // grabWindow(0)=整屏。Wayland 合成器通常拒绝,空图如实报错。
+  // grabWindow(0)=主显示器整屏(多屏只共享主屏,状态里注明)。
+  // Wayland 合成器通常拒绝,空图如实报错;Windows 锁屏/UAC
+  // 安全桌面时返回全黑图,靠下方全黑检测提示,不发假成功。
   const QPixmap pixmap = screen->grabWindow(0);
-  if (pixmap.isNull()) {
-    status_ = QStringLiteral(
-        "截屏失败:系统未返回画面(Wayland 下需门户授权,暂不支持)");
+  if (pixmap.isNull() || pixmap.width() <= 0 || pixmap.height() <= 0) {
+    noteFailure(QStringLiteral(
+        "截屏失败:系统未返回画面(Wayland 下需门户授权,暂不支持)"));
     return;
   }
   QImage image = pixmap.toImage();
+  // 全黑检测:16×9 网格采样,连续约 3 秒全黑判定锁屏/UAC
+  // 安全桌面/受保护内容(单帧全黑可能是真黑屏,不误报)。
+  bool allBlack = true;
+  for (int gy = 0; gy < 9 && allBlack; ++gy) {
+    for (int gx = 0; gx < 16; ++gx) {
+      const QRgb px = image.pixel(image.width() * (gx * 2 + 1) / 32,
+                                  image.height() * (gy * 2 + 1) / 18);
+      if (qRed(px) > 8 || qGreen(px) > 8 || qBlue(px) > 8) {
+        allBlack = false;
+        break;
+      }
+    }
+  }
+  blackStreak_ = allBlack ? blackStreak_ + 1 : 0;
   if (image.width() > maxWidth_ || image.height() > maxHeight_) {
     image = image.scaled(maxWidth_, maxHeight_, Qt::KeepAspectRatio,
                          Qt::SmoothTransformation);
   }
+  if (image.format() != QImage::Format_RGB888)
+    image = image.convertToFormat(QImage::Format_RGB888);
   const QByteArray jpeg = encodeJpeg(image, 70);
   if (jpeg.isEmpty()) {
-    status_ = QStringLiteral("截屏 JPEG 编码失败");
+    noteFailure(QStringLiteral("截屏 JPEG 编码失败"));
     return;
   }
+  QString transport;
   const QString error = engine_->remoteSendMediaFrame(
-      jpeg, image.width(), image.height(), ++sequence_);
-  if (error.isEmpty()) {
-    ++sent_;
-    status_ = QStringLiteral("屏幕共享中:%1×%2 · 已发送 %3 帧")
-                  .arg(image.width())
-                  .arg(image.height())
-                  .arg(sent_);
-  } else {
-    status_ = QStringLiteral("画面帧未送达:%1").arg(error);
+      jpeg, image.width(), image.height(), ++sequence_, &transport);
+  if (!error.isEmpty()) {
+    noteFailure(error);
+    return;
   }
+  ++sent_;
+  consecutiveFailures_ = 0;
+  const QString route = transport == QStringLiteral("direct")
+                            ? QStringLiteral("局域网直连")
+                        : transport == QStringLiteral("relay")
+                            ? QStringLiteral("中转")
+                            : transport;
+  status_ = QStringLiteral("屏幕共享中:%1×%2 · %3 · 已投递 %4 帧")
+                .arg(image.width())
+                .arg(image.height())
+                .arg(route.isEmpty() ? QStringLiteral("已投递") : route)
+                .arg(sent_);
+  if (failed_ > 0)
+    status_ += QStringLiteral(" · 失败 %1 帧").arg(failed_);
+  if (blackStreak_ >= 30)
+    status_ += QStringLiteral(
+        " · 画面持续全黑:可能已锁屏/UAC 安全桌面/受保护内容,"
+        "对方看到的是黑屏");
 }
 
 // ---------------------------------------------------------------- 通话

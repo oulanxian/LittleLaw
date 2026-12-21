@@ -50,6 +50,7 @@ use std::time::Duration;
 
 use crate::crypto::FileVault;
 use crate::discovery::{self, DatagramOutcome, DiscoveredDevice, DiscoveryTracker};
+use crate::discovery_net::{self, InterfaceSockets, Ipv4Interface};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::json::Value;
@@ -73,6 +74,7 @@ use crate::transport::{
     PATH_SYNC_CHANNEL, PATH_TRANSFER_FETCH_FILE, PATH_TRANSFER_SEND_FILE,
 };
 use crate::util::{base64_decode, hex_encode};
+use crate::vault_migrate::{self, VaultMigrationReport};
 
 /// 固定协议端口(正式部署全端一致,与 Dart
 /// `LittleLawEngine.defaultGrpcPort` 一致)。
@@ -160,6 +162,9 @@ pub enum EngineEvent {
     Discovered(DiscoveredDevice),
     /// 设备从局域网消失(宣告超时)。
     DiscoveryExpired(String),
+    /// 启动自检:未显式开保险库时旧 .llenc 自动迁移结果
+    /// (仅发现旧加密文件时发;壳据此刷新文件/图片列表)。
+    VaultAutoMigrated(VaultMigrationReport),
     /// 中转服务器事件(presence/信令/邮箱/错误)。
     Rendezvous(rendezvous::Event),
     /// 公网远控别名连接(9 位 ID 注册)事件;信令载荷
@@ -466,6 +471,11 @@ struct Inner {
     discovery: Mutex<DiscoveryTracker>,
     /// 发现宣告立即触发的信号(rescan/probe 用)。
     discovery_wake: Mutex<Option<UdpSocket>>,
+    /// 上一份宣告报文时间戳(严格递增,防同毫秒多路宣告
+    /// 被对端按重放丢弃)。
+    last_announce_ts: AtomicI64,
+    /// 启动自检的旧 .llenc 自动迁移报告(engine.info 上报)。
+    vault_migration: Mutex<Option<VaultMigrationReport>>,
     rendezvous: Option<Arc<RendezvousHandle>>,
     /// 公网远控别名连接(remote_public:9 位 ID 注册的
     /// 第二条 rendezvous 连接,publicEnable 时建立)。
@@ -2330,139 +2340,23 @@ fn decode_file_chunk_data(data: &[u8]) -> std::result::Result<Vec<u8>, ()> {
 
 // ------------------------------------------------------------ 发现线程
 
-/// 本机非回环 IPv4 地址(网卡枚举的 std 替代:UDP connect 探测
-/// 默认路由源地址 + hostname 解析;完整网卡枚举属平台壳,这里
-/// best-effort 供广播/扫描范围计算,失败时组播+extraTargets
-/// 仍可工作)。
+/// 本机非回环 IPv4 地址(全部网卡,含掩码枚举见
+/// discovery_net:unix getifaddrs / Windows GetIpAddrTable)。
 pub(crate) fn local_ipv4_addresses() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    // unix(含 iOS/macOS/Android)先枚举网卡:UDP connect
-    // 8.8.8.8 探测在无外网路由/本地网络权限未授时可能失败
-    // 或只给默认路由一条,扫描范围随之落空——发现全靠它。
-    // getifaddrs 给全部非回环 IPv4,与 Dart NetworkInterface
-    // .list 同口径。失败再走下面的探测兜底。
-    #[cfg(unix)]
-    {
-        for addr in unix_interface_ipv4_addresses() {
-            if !out.contains(&addr) {
-                out.push(addr);
-            }
-        }
-    }
-    // 默认路由源地址:connect 到公网地址不发包,只查路由表。
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if let IpAddr::V4(v4) = addr.ip() {
-                    if !v4.is_loopback() && !v4.is_unspecified() {
-                        out.push(v4.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(hostname) = std::env::var("HOSTNAME") {
-        if let Ok(addrs) = (hostname.as_str(), 0).to_socket_addrs() {
-            for addr in addrs {
-                if let IpAddr::V4(v4) = addr.ip() {
-                    let s = v4.to_string();
-                    if !v4.is_loopback() && !out.contains(&s) {
-                        out.push(s);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// getifaddrs 枚举非回环、已启用接口的 IPv4 地址(unix)。
-/// 不引 libc crate:手写 extern 与结构体布局。ifaddrs 在
-/// BSD/macOS/iOS 与 Linux 的字段序不同,用 cfg 分开;
-/// 只读 ifa_next/ifa_flags/ifa_addr 三个字段,其余以
-/// 不透明指针占位。sockaddr_in 布局两边一致(首字节
-/// 长度/族序不同,只读 sin_addr 的 4 字节,偏移 4)。
-#[cfg(unix)]
-fn unix_interface_ipv4_addresses() -> Vec<String> {
-    use std::ffi::{c_char, c_int, c_uint, c_void};
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    #[repr(C)]
-    struct Ifaddrs {
-        ifa_next: *mut Ifaddrs,
-        ifa_name: *mut c_char,
-        ifa_flags: c_uint,
-        ifa_addr: *mut c_void,
-        ifa_netmask: *mut c_void,
-        ifa_dstaddr: *mut c_void,
-        ifa_data: *mut c_void,
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    #[repr(C)]
-    struct Ifaddrs {
-        ifa_next: *mut Ifaddrs,
-        ifa_name: *mut c_char,
-        ifa_flags: c_uint,
-        ifa_addr: *mut c_void,
-        ifa_netmask: *mut c_void,
-        ifu_broadaddr: *mut c_void,
-        ifa_data: *mut c_void,
-    }
-    extern "C" {
-        fn getifaddrs(ifap: *mut *mut Ifaddrs) -> c_int;
-        fn freeifaddrs(ifa: *mut Ifaddrs);
-    }
-    const IFF_UP: c_uint = 0x1;
-    const IFF_LOOPBACK: c_uint = 0x8;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const AF_INET: u8 = 2;
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    const AF_INET: u16 = 2;
-    let mut out: Vec<String> = Vec::new();
-    unsafe {
-        let mut head: *mut Ifaddrs = std::ptr::null_mut();
-        if getifaddrs(&mut head) != 0 || head.is_null() {
-            return out;
-        }
-        let mut cur = head;
-        while !cur.is_null() {
-            let entry = &*cur;
-            if entry.ifa_flags & IFF_UP != 0
-                && entry.ifa_flags & IFF_LOOPBACK == 0
-                && !entry.ifa_addr.is_null()
-            {
-                // sockaddr:BSD 为 [len:u8, family:u8],Linux 为
-                // [family:u16 小端];sin_addr 均在偏移 4。
-                let raw = entry.ifa_addr as *const u8;
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
-                let is_inet = *raw.add(1) == AF_INET;
-                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-                let is_inet = u16::from_ne_bytes([*raw, *raw.add(1)]) == AF_INET;
-                if is_inet {
-                    let ip = Ipv4Addr::new(
-                        *raw.add(4),
-                        *raw.add(5),
-                        *raw.add(6),
-                        *raw.add(7),
-                    );
-                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                        let text = ip.to_string();
-                        if !out.contains(&text) {
-                            out.push(text);
-                        }
-                    }
-                }
-            }
-            cur = entry.ifa_next;
-        }
-        freeifaddrs(head);
-    }
-    out
+    discovery_net::local_ipv4_addresses()
 }
 
 impl Inner {
     /// UDP 发现线程:绑定 discovery_port(失败降级重试,不阻塞
-    /// 引擎),组播加入 + 广播开关,宣告/扫描/过期/回执全在此
-    /// 线程串行处理(重放判定依赖报文顺序)。
+    /// 引擎),逐网卡组播加入 + 广播宣告,宣告/扫描/过期/回执
+    /// 全在此线程串行处理(重放判定依赖报文顺序)。
+    ///
+    /// 多网卡口径(Windows 发现不了 iOS 的修复):网卡枚举含
+    /// 掩码(discovery_net),宣告逐网卡绑定源 IP 发定向广播+
+    /// 受限广播+组播,扫描范围按真实掩码;接收同时听监听
+    /// socket、0.0.0.0 发送 socket 与各网卡发送 socket 的
+    /// 回执。Windows 连接重置(WSAECONNRESET)为瞬时错误
+    /// 不丢 socket(另已关 SIO_UDP_CONNRESET,见 discovery_net)。
     fn discovery_thread(
         self: &Arc<Self>,
         discovery_port: u16,
@@ -2474,6 +2368,8 @@ impl Inner {
         let unicast_only = cfg!(any(target_os = "ios", target_os = "macos"));
         let mut socket: Option<UdpSocket> = None;
         let mut send_socket: Option<UdpSocket> = None;
+        let mut iface_sockets = InterfaceSockets::new();
+        let mut interfaces: Vec<Ipv4Interface> = discovery_net::local_ipv4_interfaces();
         let mut next_announce = 0i64;
         let mut next_scan = 0i64;
         let mut next_expire = 0i64;
@@ -2486,9 +2382,14 @@ impl Inner {
         while !self.shutdown.load(Ordering::Relaxed) {
             let now = now_ms();
             if socket.is_none() && now >= next_bind_retry {
-                match bind_discovery_socket(discovery_port, unicast_only) {
+                interfaces = discovery_net::local_ipv4_interfaces();
+                match discovery_net::bind_discovery_socket(
+                    discovery_port,
+                    unicast_only,
+                    &interfaces,
+                ) {
                     Ok(sock) => {
-                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
                         // rescan/probe 借此 socket 立即宣告。
                         if let Ok(clone) = sock.try_clone() {
                             *self.discovery_wake.lock().unwrap() = Some(clone);
@@ -2504,25 +2405,43 @@ impl Inner {
                 }
             }
             if send_socket.is_none() {
-                if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-                    let _ = sock.set_broadcast(true);
-                    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                if let Ok(sock) = discovery_net::make_send_socket(None) {
+                    let _ = sock.set_nonblocking(true);
                     send_socket = Some(sock);
                 }
             }
-            // 宣告:组播 + 定向广播 + extraTargets(unicast_only
-            // 平台只发单播目标,与 Dart 一致)。
+            // 宣告:逐网卡广播/组播 + extraTargets(unicast_only
+            // 平台只发单播目标,与 Dart 一致)。宣告前刷新网卡
+            // 集合,换网/插拔网卡后下一周期即跟上。
             if now >= next_announce {
                 next_announce = now + announce_interval_ms.max(200);
+                interfaces = discovery_net::local_ipv4_interfaces();
+                if !unicast_only {
+                    iface_sockets.refresh(&interfaces);
+                }
                 if let Some(send) = &send_socket {
-                    self.announce(send, discovery_port, &extra_targets, unicast_only);
+                    self.announce(
+                        send,
+                        &iface_sockets,
+                        &interfaces,
+                        discovery_port,
+                        &extra_targets,
+                        unicast_only,
+                    );
                 }
             }
             // 子网扫描:逐地址单播宣告,每 32 个停 5ms。
             if now >= next_scan {
                 next_scan = now + scan_interval_ms.max(1_000);
                 if let Some(send) = &send_socket {
-                    self.scan_subnet(send, discovery_port, unicast_only, include_loopback_scan);
+                    self.scan_subnet(
+                        send,
+                        &iface_sockets,
+                        &interfaces,
+                        discovery_port,
+                        unicast_only,
+                        include_loopback_scan,
+                    );
                 }
             }
             // 过期检测。
@@ -2539,34 +2458,83 @@ impl Inner {
                     next_bind_retry = 0;
                 }
             }
-            // 入向报文(监听 socket + 发送 socket 的回执都收)。
+            // 入向报文:监听 socket(单播扫描/广播/组播)+
+            // 发送 socket 与各网卡 socket 的回执都收,逐个
+            // 排空(上限防单 socket 洪泛饿死其余)。
             let mut handled = false;
-            for is_listen in [true, false] {
-                let sock = if is_listen { &socket } else { &send_socket };
-                let Some(sock) = sock else { continue };
-                match sock.recv_from(&mut buf) {
-                    Ok((n, src)) => {
-                        handled = true;
-                        self.handle_discovery_datagram(
-                            &buf[..n],
-                            src,
-                            discovery_port,
-                            send_socket.as_ref(),
-                        );
+            let mut dead_listen = false;
+            let mut dead_send = false;
+            let mut dead_ifaces: Vec<Ipv4Addr> = Vec::new();
+            // 回执发送 socket:优先与来源同网段的网卡 socket。
+            let reply_socket = |src: SocketAddr| -> Option<&UdpSocket> {
+                if let IpAddr::V4(v4) = src.ip() {
+                    if let Some(sock) = iface_sockets.for_target(&interfaces, v4) {
+                        return Some(sock);
                     }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut => {}
-                    Err(_) => {
-                        // socket 失聪:丢弃重绑(监听)或重建(发送)。
-                        if is_listen {
-                            socket = None;
-                            next_bind_retry = now_ms() + 300;
-                        } else {
-                            send_socket = None;
+                }
+                send_socket.as_ref()
+            };
+            let drain = |sock: &UdpSocket, buf: &mut [u8]| -> std::result::Result<bool, ()> {
+                let mut any = false;
+                for _ in 0..32 {
+                    match sock.recv_from(buf) {
+                        Ok((n, src)) => {
+                            any = true;
+                            let data = buf[..n].to_vec();
+                            self.handle_discovery_datagram(
+                                &data,
+                                src,
+                                discovery_port,
+                                reply_socket(src),
+                            );
+                        }
+                        Err(e) if discovery_net::is_transient_recv_error(&e) => break,
+                        // 非瞬时错误:socket 失聪,标记丢弃重建。
+                        // Windows WSAECONNRESET 已在瞬时类,不走这里。
+                        Err(_) => return Err(()),
+                    }
+                }
+                Ok(any)
+            };
+            if let Some(sock) = &socket {
+                match drain(sock, &mut buf) {
+                    Ok(any) => handled |= any,
+                    Err(()) => dead_listen = true,
+                }
+            }
+            if let Some(sock) = &send_socket {
+                match drain(sock, &mut buf) {
+                    Ok(any) => handled |= any,
+                    Err(()) => dead_send = true,
+                }
+            }
+            for sock in iface_sockets.iter() {
+                // 网卡 socket 以本地地址标识,死后按 IP 移除。
+                let ip = match sock.local_addr() {
+                    Ok(addr) => match addr.ip() {
+                        IpAddr::V4(v4) => Some(v4),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                };
+                match drain(sock, &mut buf) {
+                    Ok(any) => handled |= any,
+                    Err(()) => {
+                        if let Some(ip) = ip {
+                            dead_ifaces.push(ip);
                         }
                     }
                 }
+            }
+            if dead_listen {
+                socket = None;
+                next_bind_retry = now_ms() + 300;
+            }
+            if dead_send {
+                send_socket = None;
+            }
+            for ip in dead_ifaces {
+                iface_sockets.drop_socket(ip);
             }
             if !handled {
                 std::thread::sleep(Duration::from_millis(20));
@@ -2579,12 +2547,28 @@ impl Inner {
     fn build_announce_bytes(&self) -> Option<Vec<u8>> {
         let identity = self.identity.lock().unwrap().clone();
         let grpc_port = self.grpc_port.load(Ordering::Relaxed) as i32;
-        discovery::build_announce(&identity, grpc_port, now_ms()).ok()
+        // 时间戳严格递增:宣告/扫描/回执/手动重扫在同一毫秒
+        // 内各建一份时,后到的会被对端按重放丢弃,双向发现
+        // 随机缺一腿;单调化后每份都是新报文。
+        let ts = loop {
+            let last = self.last_announce_ts.load(Ordering::Relaxed);
+            let next = now_ms().max(last + 1);
+            if self
+                .last_announce_ts
+                .compare_exchange(last, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break next;
+            }
+        };
+        discovery::build_announce(&identity, grpc_port, ts).ok()
     }
 
     fn announce(
         &self,
         send: &UdpSocket,
+        iface_sockets: &InterfaceSockets,
+        interfaces: &[Ipv4Interface],
         discovery_port: u16,
         extra_targets: &[String],
         unicast_only: bool,
@@ -2593,21 +2577,21 @@ impl Inner {
             return;
         };
         if !unicast_only {
-            udp_send(
-                send,
-                &data,
-                &format!("{}:{}", discovery::DEFAULT_MULTICAST_GROUP, discovery_port),
-            );
-            let addresses = local_ipv4_addresses();
-            let addr_refs: Vec<&str> = addresses.iter().map(|s| s.as_str()).collect();
-            for bcast in discovery::broadcast_addresses(&addr_refs, &HashMap::new()) {
-                udp_send(send, &data, &format!("{bcast}:{discovery_port}"));
+            // 逐网卡绑定源 IP 发定向广播+受限广播+组播:
+            // Windows 受限广播/组播只从绑定网卡出,源 IP
+            // 必须是 iOS 所在网段的真实地址它才回连得上。
+            for step in discovery_net::announce_plan(interfaces, discovery_port) {
+                let sock = step
+                    .bind
+                    .and_then(|ip| iface_sockets.get(ip))
+                    .unwrap_or(send);
+                discovery_net::udp_send(sock, &data, step.target);
             }
         }
         for target in extra_targets {
             if let Some((host, port)) = discovery::parse_extra_target(target, discovery_port) {
-                if (1..=65535).contains(&port) {
-                    udp_send(send, &data, &format!("{host}:{port}"));
+                if let Some(addr) = resolve_udp_target(&host, port) {
+                    discovery_net::udp_send(send, &data, addr);
                 }
             }
         }
@@ -2616,6 +2600,8 @@ impl Inner {
     fn scan_subnet(
         &self,
         send: &UdpSocket,
+        iface_sockets: &InterfaceSockets,
+        interfaces: &[Ipv4Interface],
         discovery_port: u16,
         unicast_only: bool,
         include_loopback_scan: bool,
@@ -2623,14 +2609,8 @@ impl Inner {
         let Some(data) = self.build_announce_bytes() else {
             return;
         };
-        let addresses = local_ipv4_addresses();
-        let addr_refs: Vec<&str> = addresses.iter().map(|s| s.as_str()).collect();
-        let ranges = discovery::local_scan_ranges(
-            &addr_refs,
-            &HashMap::new(),
-            unicast_only,
-            include_loopback_scan,
-        );
+        let ranges =
+            discovery_net::scan_ranges(interfaces, unicast_only, include_loopback_scan);
         for (base, host_bits) in ranges {
             // 回环 /8 是 1600 万目标,钳到 /22 窗口防扫描线程
             // 长占,同机多实例靠 extraTargets/回执互发现。
@@ -2646,8 +2626,12 @@ impl Inner {
                 if self.shutdown.load(Ordering::Relaxed) {
                     return;
                 }
-                let addr = SocketAddr::from((Ipv4Addr::from(target), discovery_port));
-                udp_send(send, &data, &addr.to_string());
+                let ip = Ipv4Addr::from(target);
+                let addr = SocketAddr::from((ip, discovery_port));
+                // 同网段网卡 socket 发送:源 IP 正确、回执回
+                // 同一 socket;无匹配回退 0.0.0.0 路由选源。
+                let sock = iface_sockets.for_target(interfaces, ip).unwrap_or(send);
+                discovery_net::udp_send(sock, &data, addr);
                 if i % 32 == 31 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -2676,7 +2660,7 @@ impl Inner {
         // 回执:单播一份新宣告回来源端点(双向可见,限频在 tracker)。
         if reply_due {
             if let (Some(send), Some(bytes)) = (send_socket, self.build_announce_bytes()) {
-                udp_send(send, &bytes, &src.to_string());
+                discovery_net::udp_send(send, &bytes, src);
             }
         }
         self.emit(EngineEvent::Discovered(device.clone()));
@@ -2749,38 +2733,17 @@ impl Inner {
     }
 }
 
-/// UDP 发送:优先未连接 send_to(Dart RawDatagramSocket 同路);
-/// 受限环境(沙箱防火墙只放行 connected UDP)下 send_to 报
-/// PermissionDenied,回退为临时 connected socket 发送——回执
-/// 会发往临时端口而丢失,但周期宣告仍保证互发现。
-fn udp_send(socket: &UdpSocket, data: &[u8], target: &str) {
-    match socket.send_to(data, target) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            if let Ok(fallback) = UdpSocket::bind("0.0.0.0:0") {
-                let _ = fallback.set_broadcast(true);
-                if fallback.connect(target).is_ok() {
-                    let _ = fallback.send(data);
-                }
-            }
-        }
-        Err(_) => {}
+/// 解析发现目标 host:port 为 SocketAddr(host 可为 IP
+/// 或主机名;端口须 1..=65535)。
+fn resolve_udp_target(host: &str, port: i32) -> Option<SocketAddr> {
+    if !(1..=65535).contains(&port) {
+        return None;
     }
-}
-
-fn bind_discovery_socket(port: u16, unicast_only: bool) -> io::Result<UdpSocket> {
-    // SO_REUSEADDR:同机多实例/快速重启时端口可复用。std 无此
-    // 选项的跨平台 API,这里直接 bind;被占时由调用方退避重试
-    // (Dart RawDatagramSocket 同样独占绑定)。
-    let socket = UdpSocket::bind(("0.0.0.0", port))?;
-    socket.set_broadcast(true)?;
-    if !unicast_only {
-        if let Ok(group) = discovery::DEFAULT_MULTICAST_GROUP.parse::<Ipv4Addr>() {
-            // 组播加入失败不致命:广播+扫描兜底(Dart 同口径)。
-            let _ = socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
-        }
-    }
-    Ok(socket)
+    (host, port as u16)
+        .to_socket_addrs()
+        .ok()?
+        .find(|a| a.is_ipv4())
+        .or_else(|| (host, port as u16).to_socket_addrs().ok()?.next())
 }
 
 // ------------------------------------------------------------ 维护线程
@@ -3702,6 +3665,28 @@ impl Engine {
         fs::create_dir_all(&inbox_dir)?;
         fs::create_dir_all(&avatar_dir)?;
 
+        // 启动自检:未显式开启保险库时,把旧版本加密落盘的
+        // .llenc 自动迁移为明文原名并更新 store filePath,
+        // 重开 app 文件/图片即可直接预览(否则壳拿密文路径
+        // 预览全失败)。同步执行在起服务/发现之前,首屏列表
+        // 即明文;单文件失败逐条报告不阻塞启动,密文保留
+        // 下次启动重试。显式 encrypt_files_at_rest 时不迁移。
+        let vault_migration = if config.encrypt_files_at_rest {
+            None
+        } else {
+            let report = vault_migrate::migrate_legacy_vault_files(&store, &data_dir, true);
+            if report.has_work() {
+                eprintln!("llcore engine: {}", report.summary_line());
+                for failure in &report.failed {
+                    eprintln!(
+                        "llcore engine: vault auto-migrate failed {}: {}",
+                        failure.path, failure.message
+                    );
+                }
+            }
+            Some(report)
+        };
+
         let rendezvous = match &config.rendezvous_url {
             Some(url) if !url.is_empty() => {
                 // URL 先行校验,配置错误在启动期暴露而非线程里。
@@ -3756,12 +3741,21 @@ impl Engine {
                 config.announce_interval_ms,
             )),
             discovery_wake: Mutex::new(None),
+            last_announce_ts: AtomicI64::new(0),
+            vault_migration: Mutex::new(vault_migration),
             rendezvous,
             public_rendezvous: Mutex::new(None),
             grpc_receiving: Mutex::new(HashSet::new()),
             cancelled_receives: Mutex::new(HashSet::new()),
             threads: Mutex::new(Vec::new()),
         });
+
+        // 迁移结果事件:壳据此刷新文件/图片列表并可提示用户。
+        if let Some(report) = inner.vault_migration.lock().unwrap().clone() {
+            if report.has_work() {
+                inner.emit(EngineEvent::VaultAutoMigrated(report));
+            }
+        }
 
         // TLS 服务端:固定端口重试 3 次后退化随机端口。
         let handler: Arc<dyn Handler> = Arc::new(EngineHandler {
@@ -4256,33 +4250,45 @@ impl Engine {
         let Some(bytes) = self.inner.build_announce_bytes() else {
             return;
         };
-        let socket = {
+        let unicast_only = cfg!(any(target_os = "ios", target_os = "macos"));
+        let interfaces = discovery_net::local_ipv4_interfaces();
+        // 监听 socket 克隆(回执直接回 discovery_port);
+        // 绑定失败/未启用时用临时发送 socket,不再静默无事
+        // 发生(Windows 端口被占时重扫仍须能互发现)。
+        let listen_socket = {
             let guard = self.inner.discovery_wake.lock().unwrap();
             guard.as_ref().and_then(|s| s.try_clone().ok())
         };
-        let Some(socket) = socket else { return };
-        let unicast_only = cfg!(any(target_os = "ios", target_os = "macos"));
+        let mut iface_sockets = InterfaceSockets::new();
         if !unicast_only {
-            udp_send(
-                &socket,
-                &bytes,
-                &format!(
-                    "{}:{}",
-                    discovery::DEFAULT_MULTICAST_GROUP,
-                    self.discovery_port
-                ),
-            );
-            // 定向广播与周期宣告同口径,手动重扫不比周期弱。
-            let addresses = local_ipv4_addresses();
-            let addr_refs: Vec<&str> = addresses.iter().map(|s| s.as_str()).collect();
-            for bcast in discovery::broadcast_addresses(&addr_refs, &HashMap::new()) {
-                udp_send(&socket, &bytes, &format!("{bcast}:{}", self.discovery_port));
+            iface_sockets.refresh(&interfaces);
+            // 逐网卡绑定源 IP 广播/组播,与周期宣告同口径,
+            // 手动重扫不比周期弱(多网卡时受限广播/组播只
+            // 从绑定网卡出,见 discovery_net)。
+            for step in discovery_net::announce_plan(&interfaces, self.discovery_port) {
+                let sock = step
+                    .bind
+                    .and_then(|ip| iface_sockets.get(ip))
+                    .or(listen_socket.as_ref());
+                if let Some(sock) = sock {
+                    discovery_net::udp_send(sock, &bytes, step.target);
+                }
             }
         }
-        for target in self.discovery_targets.iter().chain(extra.iter()) {
-            if let Some((host, port)) = discovery::parse_extra_target(target, self.discovery_port) {
-                if (1..=65535).contains(&port) {
-                    udp_send(&socket, &bytes, &format!("{host}:{port}"));
+        let fresh_send = if listen_socket.is_none() {
+            discovery_net::make_send_socket(None).ok()
+        } else {
+            None
+        };
+        let primary = listen_socket.as_ref().or(fresh_send.as_ref());
+        if let Some(sock) = primary {
+            for target in self.discovery_targets.iter().chain(extra.iter()) {
+                if let Some((host, port)) =
+                    discovery::parse_extra_target(target, self.discovery_port)
+                {
+                    if let Some(addr) = resolve_udp_target(&host, port) {
+                        discovery_net::udp_send(sock, &bytes, addr);
+                    }
                 }
             }
         }
@@ -4292,12 +4298,59 @@ impl Engine {
         // (15s)才可能发现。扫描在独立线程跑(4094 目标约
         // 0.7s),不堵 facade 调用;借监听 socket 发送,回执
         // 直接回 47521 监听口。周期扫描与本轮重叠无害
-        // (宣告幂等,tracker 限频回执)。
+        // (宣告时间戳单调,tracker 限频回执)。
+        // 临时网卡/发送 socket 的回执发现线程收不到,本线程
+        // 扫后短暂排空处理,不让回执发往已关闭端口丢失。
         let inner = self.inner.clone();
         let discovery_port = self.discovery_port;
         std::thread::spawn(move || {
-            if let Ok(scan_socket) = socket.try_clone() {
-                inner.scan_subnet(&scan_socket, discovery_port, unicast_only, false);
+            let scan_socket = match (&listen_socket, &fresh_send) {
+                (Some(sock), _) => sock.try_clone().ok(),
+                (None, Some(sock)) => sock.try_clone().ok(),
+                (None, None) => None,
+            };
+            if let Some(scan_socket) = &scan_socket {
+                inner.scan_subnet(
+                    scan_socket,
+                    &iface_sockets,
+                    &interfaces,
+                    discovery_port,
+                    unicast_only,
+                    false,
+                );
+            }
+            // 排空临时 socket 回执(监听 socket 的由发现线程收)。
+            let mut buf = vec![0u8; 65536];
+            let deadline = now_ms() + 1_500;
+            while now_ms() < deadline && !inner.shutdown.load(Ordering::Relaxed) {
+                let mut handled = false;
+                let mut drain_one = |sock: &UdpSocket, buf: &mut [u8]| {
+                    for _ in 0..32 {
+                        match sock.recv_from(buf) {
+                            Ok((n, src)) => {
+                                handled = true;
+                                let data = buf[..n].to_vec();
+                                inner.handle_discovery_datagram(
+                                    &data,
+                                    src,
+                                    discovery_port,
+                                    Some(sock),
+                                );
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                };
+                for sock in iface_sockets.iter() {
+                    drain_one(sock, &mut buf);
+                }
+                if let Some(sock) = &fresh_send {
+                    let _ = sock.set_nonblocking(true);
+                    drain_one(sock, &mut buf);
+                }
+                if !handled {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         });
     }
@@ -5070,6 +5123,12 @@ impl Engine {
 
     pub fn avatar_dir(&self) -> PathBuf {
         self.inner.avatar_dir.clone()
+    }
+
+    /// 启动自检的旧 .llenc 自动迁移报告(显式开保险库时
+    /// 为 None;未发现旧文件时 scanned=0)。
+    pub fn vault_migration_report(&self) -> Option<VaultMigrationReport> {
+        self.inner.vault_migration.lock().unwrap().clone()
     }
 
     pub fn inbox_dir(&self) -> PathBuf {

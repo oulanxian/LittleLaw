@@ -191,6 +191,12 @@ public final class AppState: ObservableObject {
     @Published public var pairAlert: PendingPairRequest?
     /// 协助授权弹窗（remoteRequested 到达时置位）。
     @Published public var remoteAlert: RemoteIncoming?
+    /// 已发出「邀请控制」等待对方发起请求控制的对端
+    /// （邀请=本机被控：先上报能力/权限上限并给对方发
+    /// 邀请消息，对方点「请求控制」后走 remote.request
+    /// 到本机、本机在授权弹窗点允许才真正共享；内核
+    /// 无反向邀请信令，不假装已建立会话）。
+    @Published public private(set) var remoteInvitePeer: Peer?
     @Published public var notice: NoticeItem?
     /// 最近一次删除同步（聊天页增量移除用）。
     @Published public private(set) var deletedNotice: DeletedNotice?
@@ -222,6 +228,14 @@ public final class AppState: ObservableObject {
     @Published public private(set) var remoteFrameNote: String?
     /// 被控采集状态文案（权限/停帧原因如实展示）。
     @Published public private(set) var screenCaptureNote: String?
+    /// 被控采集结构化诊断（阶段/下一步/能否重试/原始
+    /// 错误），远控界面据此给重试按钮，不靠文案猜。
+    @Published private(set) var screenCaptureStatus: ScreenCaptureStatus?
+    /// 画面帧上行失败文案（与采集诊断分开：采集正常
+    /// 但发送失败时两条都可见，互不覆盖）。
+    @Published public private(set) var screenFrameSendNote: String?
+    /// 本次被控已成功上行的帧数（节流发布，证明真在发）。
+    @Published public private(set) var screenFramesSent: Int64 = 0
     /// 通话对端视频最新帧 / 本地预览帧（后台解码）。
     @Published public private(set) var callRemoteVideoImage: CGImage?
     @Published public private(set) var callLocalVideoImage: CGImage?
@@ -283,8 +297,13 @@ public final class AppState: ObservableObject {
     private var callMedia: CallMediaEngine?
     private var callMediaActive = false
     private var screenCapture: ScreenCaptureEngine?
-    /// 媒体帧上行失败计数（节流提示，不逐帧刷 toast）。
+    /// 媒体帧上行连续失败计数（节流提示，不逐帧刷 toast）。
     private var mediaSendFailures = 0
+    /// 帧上行单飞合并：发送慢时只留最新一帧，
+    /// 不让 Task 排队堆积出过期画面与连环失败。
+    private var screenFrameSending = false
+    private var pendingScreenFrame: (Data, Int, Int, Int64)?
+    private var screenFramesSentTotal: Int64 = 0
     private var lastRemoteFrameAtMs: Int64?
 
     public init() {
@@ -521,6 +540,8 @@ public final class AppState: ObservableObject {
         callMedia?.stop()
         callMediaActive = false
         screenCapture?.stop()
+        pendingScreenFrame = nil
+        screenFrameSendNote = nil
         engine?.close()
         engine = nil
     }
@@ -577,6 +598,12 @@ public final class AppState: ObservableObject {
 
     public func handleScenePhase(isActive: Bool) async {
         isForeground = isActive
+        if isActive {
+            // 回前台同步被控采集意图；后台暂停的恢复由
+            // 采集引擎监听 didBecomeActive 自动重试，
+            // 被拒绝的不会在这里偷偷重弹授权。
+            syncScreenCapture()
+        }
         guard let engine else { return }
         if isActive {
             _ = try? await engine.pollEvents()
@@ -850,6 +877,11 @@ public final class AppState: ObservableObject {
 
     func applyRemoteState(_ new: RemoteStateInfo) {
         let prev = remoteState
+        if new.state == "incoming" || new.state == "active" {
+            // 对方已发起请求控制（或会话已建立），邀请等待结束，
+            // 后续走授权弹窗 / 远控界面，不再显示等待行。
+            remoteInvitePeer = nil
+        }
         if new.state == "requesting", prev.state != "requesting" {
             remoteLocalEnd = false
             if remoteRequestSince == nil { remoteRequestSince = Date() }
@@ -1852,7 +1884,76 @@ public final class AppState: ObservableObject {
         }
     }
 
-    /// 申请协助。transportRouted=false 表示中转未连、信令排队，
+    /// 邀请控制（本机被控）：分享我的屏幕，邀请对方操作。
+    /// 内核 remote 信令只有主控->被控的 remote.request，
+    /// 没有反向邀请消息，所以邀请分两步走现有通道：
+    /// 1) remote.configure 上报本机能力与被协助权限上限
+    ///    （本机被控授权准备，授权弹窗时按此收紧）；
+    /// 2) 给对方发一条邀请消息，写清请对方在设备详情/
+    ///    协助页点「请求控制」，对方的 remote.request
+    ///    到达后本机弹授权窗、点允许才真正开始共享。
+    /// 邀请本身不共享屏幕、不绕过本机授权。
+    public func remoteInvite(peer: Peer) async {
+        guard let engine else {
+            showNotice("内核未连接，无法发出邀请")
+            return
+        }
+        if remoteState.state != "idle" {
+            showNotice("已有协助会话进行中，先断开再邀请")
+            return
+        }
+        if let waiting = remoteInvitePeer {
+            showNotice(
+                "已邀请 \(waiting.displayName) 控制本机，等待对方发起；先取消等待再邀请其他设备")
+            return
+        }
+        await configureRemote()
+        #if os(iOS)
+        let capabilityNote =
+            "本机是 iPhone/iPad，iOS 只允许共享屏幕看屏指导、不能远程注入操作"
+        #else
+        let capabilityNote = permInput
+            ? "我已开启「允许对方操作」，授权后你可操作我的鼠标与键盘"
+            : "我当前只开启了查看权限（操作权限未开），授权后你只能看我的屏幕"
+        #endif
+        let text = "【远程协助邀请】我邀请你控制我的屏幕（分享我的屏幕，邀请对方操作）。"
+            + "请打开 LittleLaw，在「设备」里点我的设备 ->「请求控制」"
+            + "（或协助页的「请求控制：请求操作对方屏幕」），"
+            + "我会在这边点「允许」授权后才开始共享。\(capabilityNote)。"
+        appendRemoteLog(
+            "邀请 \(peer.displayName) 控制本机（\(linkText(peerId: peer.deviceId))）")
+        do {
+            let outcome = try await engine.sendText(
+                peerId: peer.deviceId, text: text)
+            remoteInvitePeer = peer
+            await refresh()
+            let queued = outcome["message"]?["sendState"]?.intValue == 3
+            appendRemoteLog(queued
+                ? "邀请消息已排队（对方离线，上线后补投），等待对方发起请求控制"
+                : "邀请已发出，等待对方发起请求控制；对方发起后本机弹授权窗")
+            showNotice(queued
+                ? "邀请已排队：对方离线，上线收到后点「请求控制」，你再点允许授权"
+                : "已邀请 \(peer.displayName) 控制本机：对方点「请求控制」后，你再点允许授权",
+                seconds: 6)
+        } catch {
+            appendRemoteLog(failureText("邀请控制", error) + "；邀请未发出")
+            await refresh()
+            showNotice(failureText("邀请未发出", error))
+        }
+    }
+
+    /// 取消等待邀请（邀请消息已发出的无法撤回，如实说明；
+    /// 对方之后若仍发起请求控制，本机授权窗照常可拒绝）。
+    public func cancelRemoteInvite() {
+        guard let waiting = remoteInvitePeer else { return }
+        remoteInvitePeer = nil
+        appendRemoteLog("已取消等待 \(waiting.displayName) 的邀请（已发出的邀请消息无法撤回）")
+        showNotice("已取消等待邀请；已发出的邀请消息无法撤回，对方发起时你可拒绝")
+    }
+
+    /// 请求控制（本机主控）：请求操作对方屏幕，向对方发
+    /// 协助申请（remote.request），对方授权后才建立会话。
+    /// transportRouted=false 表示中转未连、信令排队，
     /// 如实标注，不假装已发出。
     public func remoteRequest(peer: Peer, unattendedPassword: String = "") async {
         guard let engine else {
@@ -1861,6 +1962,11 @@ public final class AppState: ObservableObject {
         }
         if remoteState.state != "idle" {
             showNotice("已有协助会话进行中，先断开再申请")
+            return
+        }
+        if let waiting = remoteInvitePeer {
+            showNotice(
+                "正在等待 \(waiting.displayName) 接受邀请控制本机，先取消等待再请求控制对方")
             return
         }
         remoteInputLogged = false
@@ -2115,12 +2221,31 @@ public final class AppState: ObservableObject {
         framePeerId = peerId
         frameTask = Task { [weak self] in
             var failures = 0
+            var lastSeenAtMs: Int64?
+            var lastNewFrameAt = Date()
             while !Task.isCancelled {
                 guard let self, let engine = self.engine else { return }
                 do {
                     if let frame = try await engine.remoteFrameLatest(
                         peerId: peerId) {
+                        if frame.atMs == nil
+                            || frame.atMs != lastSeenAtMs {
+                            lastSeenAtMs = frame.atMs
+                            lastNewFrameAt = Date()
+                        }
                         await self.ingestRemoteFrame(frame)
+                    }
+                    // 长时间无新帧给主控可执行诊断，而不是
+                    // 只显示「等待帧」：最常见是被控拒绝了
+                    // 系统录制授权或切了后台，主控这边
+                    // 无法直接得知，只能提示去核对被控界面。
+                    if Date().timeIntervalSince(lastNewFrameAt) > 8 {
+                        let hint = self.remoteFrameImage == nil
+                            ? "等待对方画面帧已超过 8 秒：请让对方确认已在系统录制弹窗点「允许」、LittleLaw 在前台，且被控界面显示正在共享；若对方拒绝过授权，可在被控界面点「重新授权并开始共享」"
+                            : "对方画面已暂停（8 秒无新帧）：对方可能切到后台/锁屏或停止共享，回前台后自动恢复"
+                        if self.remoteFrameNote != hint {
+                            self.remoteFrameNote = hint
+                        }
                     }
                     failures = 0
                     // 轮询间隔跟随所选帧率（15fps->66ms），
@@ -2189,33 +2314,58 @@ public final class AppState: ObservableObject {
 
     // MARK: - 被控采集上行（截屏 -> remote.sendMediaFrame）
 
-    /// 被控 active（已配对 host 或公网 host）时启动
-    /// 真实采集；离开 active 立即停。主控侧不采集。
-    private func syncScreenCapture() {
-        let hosting = (remoteState.state == "active"
-                && remoteState.role != "controller")
+    /// 本机是否处于被控 active（已配对 host 或公网 host）。
+    private var isScreenCaptureHost: Bool {
+        (remoteState.state == "active"
+            && remoteState.role != "controller")
             || publicRemote.hostState == "active"
-        guard hosting else {
-            if screenCapture?.isRunning == true {
+    }
+
+    /// 被控 active 时表达采集意图；离开 active 立即停。
+    /// 主控侧不采集。start() 对同一意图幂等：每秒轮询
+    /// 调用不会重弹系统授权，被拒绝后等用户点重试。
+    /// 状态文案只来自引擎诊断回调，不在这里乐观宣称
+    /// 「正在共享」——首帧真上行后引擎才报 capturing。
+    private func syncScreenCapture() {
+        guard isScreenCaptureHost else {
+            if screenCapture?.isDesiredRunning == true {
                 screenCapture?.stop()
                 appendRemoteLog("被控采集已停止")
             }
+            pendingScreenFrame = nil
+            screenCaptureStatus = nil
             screenCaptureNote = nil
+            screenFrameSendNote = nil
+            screenFramesSent = 0
+            screenFramesSentTotal = 0
+            mediaSendFailures = 0
             return
         }
         let capture = ensureScreenCapture()
         capture.setTarget(
             width: remoteMediaWidth, fps: min(remoteMediaFps, 15))
-        if !capture.isRunning {
+        if !capture.isDesiredRunning {
+            screenFramesSent = 0
+            screenFramesSentTotal = 0
+            mediaSendFailures = 0
+            screenFrameSendNote = nil
             capture.start()
-            appendRemoteLog("被控采集已启动，画面帧上行中")
-            #if os(iOS)
-            screenCaptureNote =
-                "正在共享本机画面（仅 App 内；切到后台/锁屏会停帧，回前台恢复）"
-            #else
-            screenCaptureNote = "正在共享本机屏幕"
-            #endif
+            appendRemoteLog("被控采集已请求启动，等待系统授权与首帧")
         }
+    }
+
+    /// 远控界面「重新授权并开始共享」：用户明确点按后
+    /// 才重新触发系统录制授权弹窗（拒绝后不自动重弹）。
+    public func retryScreenCapture() {
+        guard isScreenCaptureHost else {
+            showNotice("当前不是被控会话，无需启动屏幕采集", seconds: 5)
+            return
+        }
+        let capture = ensureScreenCapture()
+        capture.setTarget(
+            width: remoteMediaWidth, fps: min(remoteMediaFps, 15))
+        appendRemoteLog("用户手动重试被控采集（重新请求系统授权）")
+        capture.retry()
     }
 
     private func ensureScreenCapture() -> ScreenCaptureEngine {
@@ -2223,46 +2373,89 @@ public final class AppState: ObservableObject {
         let capture = ScreenCaptureEngine()
         capture.onFrame = { [weak self] data, width, height, sequence in
             Task { @MainActor [weak self] in
-                await self?.sendScreenFrame(
+                self?.enqueueScreenFrame(
                     data: data, width: width,
                     height: height, sequence: sequence)
             }
         }
-        capture.onError = { [weak self] text in
+        capture.onStatus = { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.screenCaptureNote = text
-                self.appendRemoteLog(text)
+                if status.phase == .idle {
+                    self.screenCaptureStatus = nil
+                    self.screenCaptureNote = nil
+                    return
+                }
+                let changed = self.screenCaptureStatus != status
+                self.screenCaptureStatus = status
+                self.screenCaptureNote = status.message
+                if changed {
+                    self.appendRemoteLog(status.message)
+                }
             }
         }
         screenCapture = capture
         return capture
     }
 
+    /// 单飞合并上行：上一帧还没发完时只保留最新帧，
+    /// 中间帧直接丢弃（远控要最新画面，不要排队补发
+    /// 过期帧把链路越拖越堵）。
+    private func enqueueScreenFrame(
+        data: Data, width: Int, height: Int, sequence: Int64
+    ) {
+        pendingScreenFrame = (data, width, height, sequence)
+        guard !screenFrameSending else { return }
+        screenFrameSending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            while let frame = self.pendingScreenFrame {
+                self.pendingScreenFrame = nil
+                await self.sendScreenFrame(
+                    data: frame.0, width: frame.1,
+                    height: frame.2, sequence: frame.3)
+            }
+            self.screenFrameSending = false
+        }
+    }
+
     private func sendScreenFrame(
         data: Data, width: Int, height: Int, sequence: Int64
     ) async {
-        guard let engine else { return }
+        guard let engine else {
+            noteScreenFrameSendFailure("内核未连接，画面帧未发送")
+            return
+        }
         do {
             _ = try await engine.remoteSendMediaFrame(
                 sequence: sequence, width: width, height: height,
                 payloadBase64: data.base64EncodedString())
+            // 节流发布帧数：证明真在发，又不每帧刷界面。
+            screenFramesSentTotal += 1
+            if screenFramesSentTotal == 1
+                || screenFramesSentTotal % 15 == 0 {
+                screenFramesSent = screenFramesSentTotal
+            }
             if mediaSendFailures > 0 {
+                appendRemoteLog(
+                    "画面帧上行已恢复（此前连续失败 \(mediaSendFailures) 次）")
                 mediaSendFailures = 0
-                #if os(iOS)
-                screenCaptureNote =
-                    "正在共享本机画面（仅 App 内；切到后台/锁屏会停帧，回前台恢复）"
-                #else
-                screenCaptureNote = "正在共享本机屏幕"
-                #endif
+                screenFrameSendNote = nil
             }
         } catch {
-            mediaSendFailures += 1
-            if mediaSendFailures == 1 || mediaSendFailures % 100 == 0 {
-                let text = failureText("画面帧上行", error)
-                screenCaptureNote = text
-                appendRemoteLog(text)
-            }
+            noteScreenFrameSendFailure(failureText("画面帧上行", error))
+        }
+    }
+
+    /// 帧发送失败必须被控可见（此前只在第 1/100 次
+    /// 写进采集文案、还会被「正在共享」覆盖）。与采集
+    /// 诊断分开存放：采集正常但发送失败时两条同显。
+    private func noteScreenFrameSendFailure(_ reason: String) {
+        mediaSendFailures += 1
+        if mediaSendFailures == 1 || mediaSendFailures % 15 == 0 {
+            let text = "画面帧发送失败（连续 \(mediaSendFailures) 次）：\(reason)。对方画面会停在最后一帧或一直等待；采集本身仍在运行"
+            screenFrameSendNote = text
+            appendRemoteLog(text)
         }
     }
 

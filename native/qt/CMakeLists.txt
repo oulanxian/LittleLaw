@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-# 正式版定版 3.0.0(四端统一;发版只改这一处,经 LL_APP_VERSION
+# 正式版定版 3.0.1(四端统一;发版只改这一处,经 LL_APP_VERSION
 # 注入 main/about 与 packaging 脚本读取)。
-project(littlelaw-qt VERSION 3.0.0 LANGUAGES CXX)
+project(littlelaw-qt VERSION 3.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -79,6 +79,21 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico")
   list(APPEND LL_QT_SOURCES resources/app_icon.rc)
 endif()
 add_executable(littlelaw-qt ${LL_QT_SOURCES})
+if(WIN32)
+  # GUI 子系统(/SUBSYSTEM:WINDOWS):双击启动不再额外开终端窗口。
+  # 控制台日志改可选:main.cpp 里 --console 时 AllocConsole,
+  # 从终端带 --help/--selftest-*/--screenshot 启动时 AttachConsole
+  # 附着父终端输出,--demo 本身不带控制台(要日志加 --console)。
+  set_target_properties(littlelaw-qt PROPERTIES WIN32_EXECUTABLE TRUE)
+  # WinMain 入口由 Qt EntryPoint 库提供(转调 main 并做参数
+  # UTF-8 转换);Qt6::Core 多数配置已自动带上,这里显式补链
+  # 兜底,避免个别 Qt 包/配置下 WIN32_EXECUTABLE 链接缺 WinMain。
+  if(TARGET Qt6::EntryPointPrivate)
+    target_link_libraries(littlelaw-qt PRIVATE Qt6::EntryPointPrivate)
+  elseif(TARGET Qt6::EntryPoint)
+    target_link_libraries(littlelaw-qt PRIVATE Qt6::EntryPoint)
+  endif()
+endif()
 target_include_directories(littlelaw-qt PRIVATE
   src
   "${LL_NATIVE_DIR}/llcore/include"
@@ -112,8 +127,9 @@ set_target_properties(littlelaw-qt PROPERTIES
 #        包内 README 由 CI workflow 写入并注明依赖。
 # Windows:staging 即 zip 内容(exe + llcore.dll + windeployqt 部署的
 #        Qt DLL 与 platforms/ 插件,全部平铺在 bin/ 下)。
-# 注:Windows 暂用控制台子系统(保留 --help/--selftest-* 输出),
-# 双击启动会带一个控制台窗口;切 GUI 子系统是后续事项。
+# 注:Windows 用 GUI 子系统(WIN32_EXECUTABLE,双击无终端窗口);
+# --help/--selftest-* 从终端启动时 main.cpp AttachConsole 回父
+# 终端输出,--console 显式开控制台看日志,CI --help 冒烟不受影响。
 install(TARGETS littlelaw-qt RUNTIME DESTINATION bin)
 if(WIN32)
   install(FILES "${LLCORE_RUNTIME_LIB}" DESTINATION bin)

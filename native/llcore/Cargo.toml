@@ -1,6 +1,6 @@
 [package]
 name = "llcore"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 description = "LittleLaw Rust core kernel (identity/crypto/oob/store over llcrypto, C ABI)"
 license = "MIT OR Apache-2.0"

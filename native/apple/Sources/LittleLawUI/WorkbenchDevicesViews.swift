@@ -256,14 +256,14 @@ struct WorkbenchView: View {
                 }
             }
             if state.peers.isEmpty {
-                quickAction("申请协助", "person.wave.2") {
+                quickAction("远程协助", "person.wave.2") {
                     showingPairGuide = true
                 }
             } else {
                 NavigationLink {
                     AssistView()
                 } label: {
-                    quickActionLabel("申请协助", "person.wave.2")
+                    quickActionLabel("远程协助", "person.wave.2")
                 }
             }
         }
@@ -630,8 +630,9 @@ struct ManualPairView: View {
     }
 }
 
-/// 设备协作面板：发消息/传文件/剪贴板/协助/连接详情都在这里，
-/// 全部真动作（聊天页附件、sync.sendClipboard、remote.request）。
+/// 设备协作面板：发消息/传文件/剪贴板/远控双模式/连接详情
+/// 都在这里，全部真动作（聊天页附件、sync.sendClipboard、
+/// 邀请控制=本机被控授权准备+邀请消息、请求控制=remote.request）。
 struct DeviceDetailView: View {
     @EnvironmentObject private var state: AppState
     let peer: Peer
@@ -665,11 +666,6 @@ struct DeviceDetailView: View {
                 } label: {
                     IconLabel(title: "同步剪贴板", systemImage: "doc.on.clipboard")
                 }
-                NavigationLink {
-                    AssistView(targetPeer: peer)
-                } label: {
-                    IconLabel(title: "远程协助", systemImage: "person.wave.2")
-                }
                 Button {
                     Task { await state.startCall(peer: peer, video: false) }
                 } label: {
@@ -681,6 +677,67 @@ struct DeviceDetailView: View {
                     IconLabel(title: "视频通话", systemImage: "video")
                 }
                 Text("通话需对方在线；接通后麦克风/摄像头媒体实时传输，状态以通话界面为准")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            // 远控双模式入口，与协助页同一套文案口径：
+            // 邀请控制=本机被控（分享我的屏幕给对方操作，
+            // 对方发起后本机授权）；请求控制=本机主控
+            // （向对方发申请，操作对方屏幕）。
+            Section("远程协助") {
+                if let waiting = state.remoteInvitePeer {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(
+                            "已邀请 \(waiting.displayName) 控制本机",
+                            systemImage: "hourglass")
+                            .font(.headline)
+                        Text("等待对方点「请求控制」发起；对方发起后本机弹授权窗，你点「允许」才开始共享你的屏幕")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button("取消等待邀请", role: .destructive) {
+                            state.cancelRemoteInvite()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 4)
+                }
+                Button {
+                    Task { await state.remoteInvite(peer: peer) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        IconLabel(title: "邀请控制", systemImage: "display")
+                        Text(inviteSubtitle)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(remoteBusy)
+                Button {
+                    Task { await state.remoteRequest(peer: peer) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        IconLabel(
+                            title: "请求控制",
+                            systemImage: "cursorarrow.click")
+                        Text("请求操作对方屏幕：向对方发申请，对方授权后我来操作")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(remoteBusy)
+                if state.remoteState.state != "idle" {
+                    Text("已有协助会话进行中，断开后才能再邀请或请求（会话在协助页/远控界面管理）")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                NavigationLink {
+                    AssistView(targetPeer: peer)
+                } label: {
+                    IconLabel(
+                        title: "协助设置与记录",
+                        systemImage: "person.wave.2")
+                }
+                Text("被协助权限（操作/剪贴板/文件）、无人值守密码与公网远控在协助页设置")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -747,6 +804,25 @@ struct DeviceDetailView: View {
         } message: {
             Text("本机将删除该设备的配对记录并通知对方。")
         }
+    }
+
+    private var remoteBusy: Bool {
+        !state.engineReady
+            || state.remoteState.state != "idle"
+            || state.remoteInvitePeer != nil
+    }
+
+    /// 与协助页邀请按钮同一口径：方向文案固定，能力/
+    /// 权限上限如实补一句。
+    private var inviteSubtitle: String {
+        let base = "分享我的屏幕，邀请对方操作：对方发起后由我授权"
+        #if os(iOS)
+        return base + "（iOS 只能共享看屏指导，对方不能注入操作）"
+        #else
+        return state.permInput
+            ? base
+            : base + "（当前「允许对方操作」未开，对方只能查看，可在协助页打开）"
+        #endif
     }
 
     private var routeExplanation: String {

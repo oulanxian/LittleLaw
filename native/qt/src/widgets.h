@@ -39,7 +39,7 @@ protected:
     // 顶部氛围渐变:上浓下淡,到中部消失。
     QLinearGradient top(0, 0, 0, height() * 0.55);
     QColor washTop = skin_.washA;
-    washTop.setAlpha(120);
+    washTop.setAlpha(88);
     QColor washClear = skin_.washA;
     washClear.setAlpha(0);
     top.setColorAt(0, washTop);
@@ -58,8 +58,8 @@ protected:
       g.setColorAt(1, outer);
       p.fillRect(rect(), g);
     };
-    blob(1.02, 1.05, 0.60, skin_.washB, 105);
-    blob(0.82, 0.10, 0.36, skin_.washC, 80);
+    blob(1.02, 1.05, 0.60, skin_.washB, 72);
+    blob(0.82, 0.10, 0.36, skin_.washC, 52);
   }
 
 private:
@@ -205,8 +205,8 @@ inline QLabel *chip(const QString &text, const QColor &fg,
                     const QColor &bg) {
   auto *l = label(text, 11, QFont::Medium, fg);
   l->setStyleSheet(QStringLiteral(
-                       "color:%1;background:%2;border-radius:9px;"
-                       "padding:3px 9px;")
+                       "color:%1;background:%2;border-radius:10px;"
+                       "padding:4px 10px;")
                        .arg(fg.name(), bg.name()));
   l->setAlignment(Qt::AlignCenter);
   return l;

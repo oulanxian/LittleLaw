@@ -69,14 +69,18 @@ public:
   // ---- 媒体帧上行(内核自动投递,壳只喂已编码帧) ----
   // 被控截屏 JPEG -> remote.sendMediaFrame{codec:"jpeg",
   // keyframe,sequence,width,height,payloadBase64};主控经
-  // remote.frameLatest 取 jpeg。返回空串=已接受,否则
-  // droppedReason/错误原因。
+  // remote.frameLatest 取 jpeg。返回空串=已真投递到对端
+  // (outcome.delivered=true),否则 droppedReason/未投递原因。
+  // 只看 sent 会假成功:帧进了内核但直连/中转都送不出去时
+  // sent=true 而 delivered=false,界面曾报「共享中」却无画面。
+  // transportOut 非空时回填投递通道 direct/relay/undelivered。
   QString remoteSendMediaFrame(const QByteArray &jpeg, int width,
-                               int height, qint64 sequence);
+                               int height, qint64 sequence,
+                               QString *transportOut = nullptr);
   // 通话帧 -> call.sendMediaFrame{kind,codec,payloadBase64}
   // (音频 pcm16 16k 单声道,视频 jpeg);对端收
-  // callMediaFrame 事件。返回空串=已接受,否则原因
-  // (muted/cameraOff/notInCall 等)。
+  // callMediaFrame 事件。返回空串=已真投递,否则原因
+  // (muted/cameraOff/notInCall/undelivered 等)。
   QString callSendMediaFrame(const QString &kind, const QString &codec,
                              const QByteArray &payload, int width = 0,
                              int height = 0);
