@@ -107,6 +107,17 @@ build_xcframework() {
   echo "    拖入 Xcode App target 的 Frameworks, Libraries, and"
   echo "    Embedded Content（Do Not Embed，静态库）。工程化构建"
   echo "    （project.yml）走 LIBRARY_SEARCH_PATHS 直链 Libs/<triple>。"
+  # CI 可观测探针:workflow 的 swift build 步失败只剩 exit 1
+  # annotation,这里先跑一遍并把首批 error 行发 ::error::。
+  if command -v swift >/dev/null 2>&1; then
+    echo "==> swift build 探针(host triple)"
+    if ! LIBRARY_PATH="$LIBS_DIR/$(host_triple)" swift build > /tmp/ll-swift-build.log 2>&1; then
+      grep -E "error:|duplicate symbol|Undefined symbols|ld: " /tmp/ll-swift-build.log | head -5 | while IFS= read -r line; do echo "::error::swift build: $line" >&2; done
+      tail -20 /tmp/ll-swift-build.log >&2
+      exit 1
+    fi
+    echo "    swift build 探针通过"
+  fi
 }
 
 host_triple() {
