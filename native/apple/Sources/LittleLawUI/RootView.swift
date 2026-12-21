@@ -131,7 +131,8 @@ public struct RootView: View {
                 RemoteInviteView(incoming: incoming, isPublic: false)
                     .id(incoming.id)
                     #if os(iOS)
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents([.large])
+                    .presentationBackground(.background)
                     .interactiveDismissDisabled()
                     #else
                     .frame(minWidth: 440, minHeight: 520)
@@ -140,8 +141,10 @@ public struct RootView: View {
         case .publicInvite:
             if let incoming = state.publicAlert {
                 RemoteInviteView(incoming: incoming, isPublic: true)
+                    .id(incoming.safetyCode)
                     #if os(iOS)
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents([.large])
+                    .presentationBackground(.background)
                     .interactiveDismissDisabled()
                     #else
                     .frame(minWidth: 440, minHeight: 520)

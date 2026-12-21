@@ -595,6 +595,13 @@ struct RemoteInviteView: View {
         incoming.deadlineMs.map { max(0, Int(ceil(Double($0) / 1000 - now.timeIntervalSince1970))) }
     }
 
+    private var hasOptionalPermissions: Bool {
+        #if os(macOS)
+        if incoming.requested?.input == true { return true }
+        #endif
+        return isPublic || incoming.requested?.clipboard == true || incoming.requested?.file == true
+    }
+
     private var canShare: Bool {
         #if os(macOS)
         if !isPublic && !state.screenAllowed { return false }
@@ -635,7 +642,8 @@ struct RemoteInviteView: View {
                         #endif
                     }
                     Divider()
-                    Text("本次允许对方").font(.subheadline.bold())
+                    Text(hasOptionalPermissions ? "本次允许对方" : "仅查看屏幕")
+                        .font(.subheadline.bold())
                     #if os(macOS)
                     if incoming.requested?.input == true || isPublic {
                         Toggle("操作鼠标和键盘", isOn: $grant.input)
@@ -648,7 +656,7 @@ struct RemoteInviteView: View {
                     if incoming.requested?.file == true || isPublic {
                         Toggle("传输文件", isOn: $grant.file)
                     }
-                    Text("可随时断开，本次选择不会修改默认权限。")
+                    Text(hasOptionalPermissions ? "可随时断开，本次选择不会修改默认权限。" : "对方无法操作设备、读取剪贴板或传输文件。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -660,7 +668,7 @@ struct RemoteInviteView: View {
                 .buttonStyle(.bordered)
                 .disabled(responding)
                 Button { respond(accept: true) } label: {
-                    Text(responding ? "处理中…" : (isPublic ? "允许连接" :
+                    Text(responding ? "处理中…" : (remaining == 0 ? "已过期" : isPublic ? "允许连接" :
                         (grant.input ? "允许操作" : "共享屏幕"))).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -672,10 +680,10 @@ struct RemoteInviteView: View {
         .task(id: incoming.id) {
             #if os(macOS)
             state.checkMacPermissions()
-            grant.input = state.inputAllowed && state.permInput && (incoming.requested?.input ?? isPublic)
+            grant.input = !isPublic && state.inputAllowed && state.permInput && incoming.requested?.input == true
             #endif
-            grant.clipboard = state.permClipboard && (incoming.requested?.clipboard ?? isPublic)
-            grant.file = state.permFile && (incoming.requested?.file ?? isPublic)
+            grant.clipboard = !isPublic && state.permClipboard && incoming.requested?.clipboard == true
+            grant.file = !isPublic && state.permFile && incoming.requested?.file == true
             while !Task.isCancelled, remaining != nil, remaining != 0 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 now = Date()

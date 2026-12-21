@@ -285,18 +285,7 @@ struct AssistView: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    if state.publicRemote.hostState == "incoming" {
-                        HStack(spacing: 12) {
-                            Button("允许") {
-                                Task { await state.publicRespond(accept: true) }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            Button("拒绝") {
-                                Task { await state.publicRespond(accept: false) }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
+
                 }
                 Divider()
                 TextField("对方设备 ID（9 位）", text: $publicTargetId)
