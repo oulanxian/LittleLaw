@@ -101,7 +101,7 @@ jobs:
           ls -lh native/apple/Libs/*/libllcore.a
           ls native/apple/Libs/llcore.xcframework
 
-      # SPM systemLibrary 只声明库名,搜索路径靠 LIBRARY_PATH 传给链接器
+      # SPM systemLibrary 只声明库名,显式向链接器传递库路径以兼容 Xcode 27
       # (与 build.sh mac/test 同法;此处直接跑 swift 避免 build.sh 重编 core)。
       # runner 为 arm64 时 host triple 是 aarch64-apple-darwin,按 uname 现算。
       - name: swift build(macOS 壳,未签名)
@@ -112,7 +112,7 @@ jobs:
             x86_64) HOST_TRIPLE=x86_64-apple-darwin ;;
             *) echo "未知主机架构 $(uname -m)" >&2; exit 1 ;;
           esac
-          LIBRARY_PATH="$PWD/Libs/$HOST_TRIPLE" swift build
+          swift build -Xlinker "-L$PWD/Libs/$HOST_TRIPLE"
 
       - name: swift test(LittleLawCoreTests)
         working-directory: native/apple
@@ -122,7 +122,7 @@ jobs:
             x86_64) HOST_TRIPLE=x86_64-apple-darwin ;;
             *) echo "未知主机架构 $(uname -m)" >&2; exit 1 ;;
           esac
-          LIBRARY_PATH="$PWD/Libs/$HOST_TRIPLE" swift test
+          swift test -Xlinker "-L$PWD/Libs/$HOST_TRIPLE"
 
       # 打包:iOS 未签名 IPA + macOS .app(ad-hoc 签名)zip。
       # package.sh 内部:xcodegen generate(App/project.yml)-> xcodebuild

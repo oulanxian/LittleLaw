@@ -126,7 +126,7 @@ build_xcframework() {
   # annotation,这里先跑一遍并把首批 error 行发 ::error::。
   if command -v swift >/dev/null 2>&1; then
     echo "==> swift build 探针(host triple)"
-    if ! LIBRARY_PATH="$LIBS_DIR/$(host_triple)" swift build > /tmp/ll-swift-build.log 2>&1; then
+    if ! swift build -Xlinker "-L$LIBS_DIR/$(host_triple)" > /tmp/ll-swift-build.log 2>&1; then
       # annotation 只发真错误行(排除 ld warning 占位):
       # 编译 error、duplicate/undefined 符号及其上下文。
       grep -v "ld: warning:" /tmp/ll-swift-build.log \
@@ -151,16 +151,16 @@ host_triple() {
 build_mac() {
   build_core
   require swift "请先装 Xcode（自带 Swift 工具链）。"
-  # SPM systemLibrary 只声明库名，搜索路径靠 LIBRARY_PATH 传给链接器。
-  LIBRARY_PATH="$LIBS_DIR/$(host_triple)" swift build
-  echo "==> swift build 完成。预览三栏骨架："
-  echo "    LIBRARY_PATH=\"$LIBS_DIR/$(host_triple)\" swift run LittleLawApp"
+  # SPM systemLibrary 只声明库名，显式传递库路径，兼容新版 SwiftPM 构建系统。
+  swift build -Xlinker "-L$LIBS_DIR/$(host_triple)"
+  echo "==> swift build 完成。启动本地预览"
+  echo "    swift run --skip-build LittleLawApp"
 }
 
 run_test() {
   build_core
   require swift "请先装 Xcode（自带 Swift 工具链）。"
-  LIBRARY_PATH="$LIBS_DIR/$(host_triple)" swift test
+  swift test -Xlinker "-L$LIBS_DIR/$(host_triple)"
 }
 
 print_ios_steps() {

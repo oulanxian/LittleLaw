@@ -102,9 +102,9 @@ cd native/apple
 ./build.sh ios           # 打印 iOS 真机步骤（无 .xcodeproj）
 ```
 
-`swift build` 需让链接器找到 `libllcore.a` 与 `libllwebrtc.a`，
-build.sh 用 `LIBRARY_PATH=Libs/<host-triple>` 传入；手动跑
-swift 命令时别漏。
+SwiftPM 链接 macOS 客户端和测试时需要找到 `libllwebrtc.a`（包含 llcore 入口）。
+在 `native/apple` 下手动运行时请使用 `swift test -Xlinker "-L$PWD/Libs/<host-triple>"`，
+将 `<host-triple>` 替换为 `aarch64-apple-darwin` 或 `x86_64-apple-darwin`。
 
 ## iOS 真机步骤
 

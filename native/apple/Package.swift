@@ -14,7 +14,7 @@
 // 供 Xcode App target 嵌入。
 // SPM 本身不负责找 .a：`swift build`（macOS）需先跑 ./build.sh core，
 // 并让链接器能找到库，例如：
-//   LIBRARY_PATH="$PWD/Libs/aarch64-apple-darwin" swift build
+//   swift build -Xlinker "-L$PWD/Libs/<host-triple>"
 // iOS 真机/模拟器构建走 Xcode App target + XCFramework，不走 swift build。
 import PackageDescription
 
