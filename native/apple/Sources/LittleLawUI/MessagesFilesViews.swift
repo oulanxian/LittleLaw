@@ -684,6 +684,25 @@ struct ChatView: View {
                   let peer = state.peers.first(
                     where: { $0.deviceId == peerId }) {
             ToolbarItem {
+                Menu {
+                    Button {
+                        Task { await state.remoteRequest(peer: peer) }
+                    } label: {
+                        Label("请求控制（操作对方屏幕）",
+                              systemImage: "cursorarrow.click")
+                    }
+                    Button {
+                        Task { await state.remoteInvite(peer: peer) }
+                    } label: {
+                        Label("邀请控制（分享我的屏幕）",
+                              systemImage: "display")
+                    }
+                } label: {
+                    Image(systemName: "display")
+                }
+                .accessibilityLabel("远程协助")
+            }
+            ToolbarItem {
                 Button {
                     Task { await state.startCall(peer: peer, video: false) }
                 } label: {
@@ -1323,9 +1342,41 @@ struct MessageBubble: View {
         return URL(fileURLWithPath: path)
     }
 
+    /// 远控邀请消息识别（新旧文案都认）：对方发的渲染
+    /// 可点卡片一键请求控制，不再纯文本刷屏。
+    private var isRemoteInvite: Bool {
+        !mine && (message.text?.contains("远程协助邀请") ?? false)
+    }
+
     @ViewBuilder
     private var bubbleContent: some View {
-        if message.isFileLike {
+        if isRemoteInvite, let peerId = item.peerId,
+           let peer = state.peers.first(where: { $0.deviceId == peerId }) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("远程协助邀请", systemImage: "display")
+                    .font(.headline)
+                Text("对方邀请你控制他的屏幕。点下方按钮发起请求，对方点「允许」授权后开始共享")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button {
+                    Task { await state.remoteRequest(peer: peer) }
+                } label: {
+                    Label("请求控制", systemImage: "cursorarrow.click")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.remoteState.state != "idle")
+                if state.remoteState.state != "idle" {
+                    Text("已有协助会话进行中，断开后才能再请求")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: 300, alignment: .leading)
+            .background(Color.secondary.opacity(0.1),
+                        in: RoundedRectangle(cornerRadius: 14))
+        } else if message.isFileLike {
             VStack(alignment: .leading, spacing: 6) {
                 // 媒体内嵌：图片直显、视频可播、语音点按播放；
                 // 本体不在本机时只显示卡片信息 + 接收入口（详情页）。

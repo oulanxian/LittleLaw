@@ -100,6 +100,7 @@ public struct RootView: View {
             RemoteSessionView()
                 #if os(iOS)
                 .presentationDetents([.large])
+                .presentationCompactAdaptation(.fullScreenCover)
                 #else
                 .frame(minWidth: 720, minHeight: 640)
                 #endif

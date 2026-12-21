@@ -557,9 +557,24 @@ public final class AppState: ObservableObject {
         routeInfo(peerId: peerId).route != "offline"
     }
 
-    private var permissions: RemotePermissions {
-        RemotePermissions(view: true, input: permInput,
-                          clipboard: permClipboard, file: permFile)
+    /// 本机被协助权限上限（configure/respond 用）。
+    /// iOS 系统禁止注入触控，input 恒 false，如实标注。
+    private var hostPermissions: RemotePermissions {
+        #if os(iOS)
+        return RemotePermissions(view: true, input: false,
+                                 clipboard: permClipboard, file: permFile)
+        #else
+        return RemotePermissions(view: true, input: permInput,
+                                 clipboard: permClipboard, file: permFile)
+        #endif
+    }
+
+    /// 本机主控时申请的权限：查看+操作+剪贴板+文件全申请，
+    /// 由被控方授权窗收紧。此前与被协助上限共用 permInput
+    /// （默认关），iOS 主控 Windows 只申请到查看、无法操作。
+    private var requestedPermissions: RemotePermissions {
+        RemotePermissions(view: true, input: true,
+                          clipboard: true, file: true)
     }
 
     // MARK: - 引擎生命周期
@@ -658,7 +673,7 @@ public final class AppState: ObservableObject {
             try await engine.remoteConfigure(
                 capability: capability,
                 displays: Self.localDisplays(),
-                allowedPermissions: permissions)
+                allowedPermissions: hostPermissions)
         } catch {
             appendRemoteLog(failureText("上报本机远控能力", error))
         }
@@ -2037,8 +2052,10 @@ public final class AppState: ObservableObject {
             return
         }
         if let waiting = remoteInvitePeer {
-            showNotice(
-                "已邀请 \(waiting.displayName) 控制本机，等待对方发起；先取消等待再邀请其他设备")
+            // 同一设备重复点邀请不重复发消息刷屏。
+            showNotice(waiting.deviceId == peer.deviceId
+                ? "已邀请 \(waiting.displayName) 控制本机，等待对方点邀请卡片发起，不重复发送"
+                : "已邀请 \(waiting.displayName) 控制本机，等待对方发起；先取消等待再邀请其他设备")
             return
         }
         await configureRemote()
@@ -2050,10 +2067,11 @@ public final class AppState: ObservableObject {
             ? "我已开启「允许对方操作」，授权后你可操作我的鼠标与键盘"
             : "我当前只开启了查看权限（操作权限未开），授权后你只能看我的屏幕"
         #endif
-        let text = "【远程协助邀请】我邀请你控制我的屏幕（分享我的屏幕，邀请对方操作）。"
-            + "请打开 LittleLaw，在「设备」里点我的设备 ->「请求控制」"
-            + "（或协助页的「请求控制：请求操作对方屏幕」），"
-            + "我会在这边点「允许」授权后才开始共享。\(capabilityNote)。"
+        // 邀请消息在聊天里渲染为可点卡片（一键请求控制），
+        // 文案保持短；旧版客户端看到纯文本也能照做。
+        let text = "【远程协助邀请】我邀请你控制我的屏幕。"
+            + "点下方「请求控制」发起，我点「允许」授权后开始共享。"
+            + "\(capabilityNote)。"
         appendRemoteLog(
             "邀请 \(peer.displayName) 控制本机（\(linkText(peerId: peer.deviceId))）")
         do {
@@ -2107,7 +2125,7 @@ public final class AppState: ObservableObject {
         appendRemoteLog("向 \(peer.displayName) 发起协助申请（\(linkText(peerId: peer.deviceId))）")
         do {
             let outcome = try await engine.remoteRequest(
-                peerId: peer.deviceId, permissions: permissions,
+                peerId: peer.deviceId, permissions: requestedPermissions,
                 unattendedPassword: unattendedPassword)
             let routed = outcome["transportRouted"]?.boolValue ?? true
             let queued = outcome["queuedSignals"]?.intValue ?? 0
@@ -2141,7 +2159,7 @@ public final class AppState: ObservableObject {
                 await configureRemote()
             }
             _ = try await engine.remoteRespond(
-                peerId: peerId, accept: accept, permissions: permissions)
+                peerId: peerId, accept: accept, permissions: hostPermissions)
             remoteAlert = nil
             appendRemoteLog(accept
                 ? "已接受 \(peerName(peerId)) 的协助请求"
@@ -2197,7 +2215,7 @@ public final class AppState: ObservableObject {
         do {
             let outcome = try await engine.remotePublicEnable(
                 requireClickConfirm: publicRemote.requireClickConfirm,
-                permissions: permissions)
+                permissions: hostPermissions)
             publicCode = outcome["code"]?.stringValue
             appendRemoteLog("公网远控已开启，等待对方拨入")
             await refresh()
@@ -2261,7 +2279,7 @@ public final class AppState: ObservableObject {
         do {
             _ = try await engine.remotePublicRequest(
                 deviceId: target, code: trimmedCode,
-                permissions: permissions)
+                permissions: requestedPermissions)
             appendRemoteLog("已拨号公网远控 \(target)，等待对方确认")
             publicLocalEnd = false
             publicRequestSince = Date()
@@ -2281,7 +2299,7 @@ public final class AppState: ObservableObject {
         }
         do {
             _ = try await engine.remotePublicRespond(
-                accept: accept, permissions: permissions)
+                accept: accept, permissions: hostPermissions)
             publicAlert = nil
             appendRemoteLog(accept ? "已接受公网远控请求" : "已拒绝公网远控请求")
             await refresh()

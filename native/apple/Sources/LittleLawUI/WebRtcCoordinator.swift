@@ -523,7 +523,7 @@ final class WebRtcCoordinator {
             case "failed":
                 failRemote(reason: "ICE 连接失败", sendBye: true)
             case "disconnected":
-                log("WebRTC 远控连接中断（disconnected），8 秒未恢复将判定失败（不回退 JPEG）")
+                log("WebRTC 远控连接中断（disconnected），20 秒未恢复将判定失败（不回退 JPEG）")
                 scheduleRemoteDisconnectCheck(epoch: epoch)
             case "closed":
                 if !remoteFailed {
@@ -649,39 +649,57 @@ final class WebRtcCoordinator {
         }
     }
 
+    /// 建连阶段诊断（超时/等待提示用）：卡在哪一步一眼可见，
+    /// 不只报「无连接」。
+    private var remoteStageText: String {
+        let role = remoteRole == "host" ? "被控" : "主控"
+        let desc = remoteDescSet ? "已交换 SDP" : "未收到对方 SDP"
+        let ice = remoteConnState.isEmpty ? "ICE 未开始" : "ICE \(remoteConnState)"
+        return "\(role)·\(desc)·\(ice)·候选 \(remoteSeenCandidates.count) 条"
+    }
+
     private func startRemoteWatchdog() {
         guard remoteWatchdog == nil, !remoteVideoLive else { return }
         let epoch = remoteEpoch
         remoteWatchdog = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard let self, !Task.isCancelled,
-                  epoch == self.remoteEpoch,
-                  !self.remoteVideoLive,
-                  !self.remoteFailed,
-                  self.remoteSessionKey != nil else { return }
-            if self.remoteConnected {
-                // ICE 已通但 H264 未产出/未到帧：关 PC 只会
-                // 连 DataChannel 输入一起丢。保留会话等编解
-                // 码自恢复，界面/日志明确报错。
-                self.noteRemoteDegraded(
-                    reason: "已连接 8 秒 H264 仍未产出/未到帧")
-                return
+            // 8 秒太短：TURN 凭据拉取+ICE 打洞/中继在弱网
+            // 经常超 8 秒，真机误判失败。分阶段提示，30 秒
+            // 仍无连接才判定失败。
+            for waitSeconds in [8, 10, 12] {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(waitSeconds) * 1_000_000_000)
+                guard let self, !Task.isCancelled,
+                      epoch == self.remoteEpoch,
+                      !self.remoteVideoLive,
+                      !self.remoteFailed,
+                      self.remoteSessionKey != nil else { return }
+                if self.remoteConnected {
+                    self.noteRemoteDegraded(
+                        reason: "已连接但 H264 仍未产出/未到帧（\(self.remoteStageText)）")
+                    return
+                }
+                if waitSeconds != 12 {
+                    let note = "WebRTC 建连中（\(self.remoteStageText)），继续等待…"
+                    self.log(note)
+                    self.onRemoteNote?(note)
+                }
             }
+            guard let self else { return }
             self.failRemote(
-                reason: self.remoteRole == "host"
-                    ? "8 秒无连接" : "8 秒无连接/无画面帧",
+                reason: "30 秒无连接（\(self.remoteStageText)）",
                 sendBye: self.remotePeer != nil)
         }
     }
 
     private func scheduleRemoteDisconnectCheck(epoch: Int) {
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
             guard let self, epoch == self.remoteEpoch,
                   self.remoteConnState == "disconnected",
                   !self.remoteFailed else { return }
             self.failRemote(
-                reason: "连接中断 8 秒未恢复", sendBye: true)
+                reason: "连接中断 20 秒未恢复（\(self.remoteStageText)）",
+                sendBye: true)
         }
     }
 

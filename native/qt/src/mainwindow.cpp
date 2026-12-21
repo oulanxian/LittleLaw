@@ -3582,9 +3582,9 @@ QWidget *MainWindow::buildAssist() {
                               {"code", code},
                               {"permissions",
                                QJsonObject{{"view", true},
-                                           {"input", permInput_},
-                                           {"clipboard", permClipboard_},
-                                           {"file", permFile_}}}},
+                                           {"input", true},
+                                           {"clipboard", true},
+                                           {"file", true}}}},
                   &err);
               hint(err.isEmpty()
                        ? QStringLiteral("临时协助申请已发出,等待对方确认")
@@ -3700,17 +3700,18 @@ void MainWindow::remoteRequest(const Device &d) {
                                "(%2,权限:查看%3%4%5)")
                 .arg(d.name,
                      d.online ? QStringLiteral("在线") : QStringLiteral("离线"),
-                     permInput_ ? QStringLiteral("+操作") : QString(),
-                     permClipboard_ ? QStringLiteral("+剪贴板") : QString(),
-                     permFile_ ? QStringLiteral("+文件") : QString()));
+                     QStringLiteral("+操作"), QStringLiteral("+剪贴板"),
+                     QStringLiteral("+文件")));
   QString err;
   engine_->call(QStringLiteral("remote.request"),
                 QJsonObject{{"peerId", d.deviceId},
                             {"reason", QStringLiteral(
                                            "请求控制:请求操作你的屏幕")},
-                            {"permissions", remotePermissions(
-                                                permInput_, permClipboard_,
-                                                permFile_)}},
+                            // 主控申请全权限,由被控授权窗收紧;
+                            // 此前用被协助上限 permInput_(默认关)
+                            // 申请,对方只能给查看、无法操作。
+                            {"permissions",
+                             remotePermissions(true, true, true)}},
                 &err);
   if (!err.isEmpty()) {
     remoteState_ = RemoteState::Idle;

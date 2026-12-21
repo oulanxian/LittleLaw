@@ -240,17 +240,29 @@ struct RemoteFrameView: View {
     @State private var annotationMode = false
     @State private var keyboardText = ""
     @State private var lastDragSent = Date.distantPast
+    /// 画面缩放/平移：双指捏合缩放（操作模式下也可），
+    /// 「缩放」模式单指拖动平移，双击复位。默认完整
+    /// 适配不裁切（scaledToFit letterbox）。
+    @State private var zoom: CGFloat = 1
+    @State private var pan: CGSize = .zero
+    @State private var panStart: CGSize = .zero
+    @State private var zoomMode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             frameArea
             HStack(spacing: 12) {
-                Picker("操作模式", selection: $annotationMode) {
-                    Text("操作").tag(false)
-                    Text("标注指引").tag(true)
+                Picker("操作模式", selection: modeSelection) {
+                    Text("操作").tag(0)
+                    Text("标注").tag(1)
+                    Text("缩放").tag(2)
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 220)
+                .frame(maxWidth: 240)
+                if zoom > 1.01 {
+                    Button("复位") { resetZoom() }
+                        .font(.caption)
+                }
                 Spacer()
                 if let atMs = state.remoteFrameAtMs {
                     Text("帧 \(Format.timeMs(atMs))")
@@ -261,6 +273,23 @@ struct RemoteFrameView: View {
             if showKeyboard {
                 keyboardSection
             }
+        }
+    }
+
+    private var modeSelection: Binding<Int> {
+        Binding(
+            get: { zoomMode ? 2 : (annotationMode ? 1 : 0) },
+            set: { value in
+                zoomMode = value == 2
+                annotationMode = value == 1
+            })
+    }
+
+    private func resetZoom() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            zoom = 1
+            pan = .zero
+            panStart = .zero
         }
     }
 
@@ -310,6 +339,8 @@ struct RemoteFrameView: View {
                     Image(decorative: image, scale: 1)
                         .resizable()
                         .scaledToFit()
+                        .scaleEffect(zoom)
+                        .offset(pan)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 } else {
                     Text(state.remoteFrameNote
@@ -341,11 +372,28 @@ struct RemoteFrameView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        handleDrag(value, in: geometry.size, ended: false)
+                        if zoomMode {
+                            pan = CGSize(
+                                width: panStart.width + value.translation.width,
+                                height: panStart.height + value.translation.height)
+                        } else {
+                            handleDrag(value, in: geometry.size, ended: false)
+                        }
                     }
                     .onEnded { value in
-                        handleDrag(value, in: geometry.size, ended: true)
+                        if zoomMode {
+                            panStart = pan
+                        } else {
+                            handleDrag(value, in: geometry.size, ended: true)
+                        }
                     })
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        zoom = min(5, max(1, value))
+                        if zoom <= 1.01 { pan = .zero; panStart = .zero }
+                    })
+            .onTapGesture(count: 2) { resetZoom() }
         }
         .frame(
             minHeight: frameHeight ?? 240,
@@ -375,9 +423,14 @@ struct RemoteFrameView: View {
     ) -> (x: Double, y: Double) {
         let rect = displayRect(in: size)
         guard rect.width > 0, rect.height > 0 else { return (0, 0) }
+        // 反变换缩放/平移：画面以容器中心为锚 scale+offset。
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let content = CGPoint(
+            x: center.x + (point.x - center.x - pan.width) / zoom,
+            y: center.y + (point.y - center.y - pan.height) / zoom)
         return (
-            min(1, max(0, Double((point.x - rect.minX) / rect.width))),
-            min(1, max(0, Double((point.y - rect.minY) / rect.height))))
+            min(1, max(0, Double((content.x - rect.minX) / rect.width))),
+            min(1, max(0, Double((content.y - rect.minY) / rect.height))))
     }
 
     private func handleDrag(
@@ -691,22 +744,51 @@ struct RemoteSessionView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            header
-            if isControlling {
-                controllingBody
-            } else if isHost {
-                hostBody
-            } else if isWaiting {
-                waitingStatus
+        GeometryReader { geometry in
+            if isControlling, geometry.size.width > geometry.size.height {
+                // 横屏主控：画面全屏撑满，头部/工具栏浮层叠加，
+                // 不再上下挤压画面（此前横屏少一块/被裁）。
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    RemoteFrameView(
+                        frameHeight: nil, showKeyboard: keyboardShown)
+                        .padding(.horizontal, 8)
+                    VStack {
+                        header
+                            .padding(8)
+                            .background(
+                                .regularMaterial,
+                                in: RoundedRectangle(cornerRadius: 12))
+                        Spacer()
+                        if toolbarExpanded {
+                            toolbar
+                                .padding(8)
+                                .background(
+                                    .regularMaterial,
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                    .padding(8)
+                }
             } else {
-                EmptyStateView(
-                    title: "暂无进行中的远控会话",
-                    message: "在协助页申请或接受协助后，这里显示画面与控制")
-                Spacer()
+                VStack(spacing: 10) {
+                    header
+                    if isControlling {
+                        controllingBody
+                    } else if isHost {
+                        hostBody
+                    } else if isWaiting {
+                        waitingStatus
+                    } else {
+                        EmptyStateView(
+                            title: "暂无进行中的远控会话",
+                            message: "在协助页申请或接受协助后，这里显示画面与控制")
+                        Spacer()
+                    }
+                }
+                .padding(isControlling ? 10 : 16)
             }
         }
-        .padding(isControlling ? 10 : 16)
         .task {
             while !Task.isCancelled {
                 now = Date()

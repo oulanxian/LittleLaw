@@ -38,7 +38,15 @@ struct AssistView: View {
                 #endif
                 // 被协助权限上限只在此处预设（邀请弹窗与
                 // 被控界面是会话内确认，不再第三处重复）。
+                #if os(iOS)
+                Toggle("允许对方操作（鼠标与键盘）", isOn: .constant(false))
+                    .disabled(true)
+                Text("iOS 系统禁止注入触控：本机被控只能共享看屏指导，此开关在 iOS 上无法开启（不是故障）。本机主控其他设备时操作权限正常申请，由对方授权")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                #else
                 Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
+                #endif
                 Toggle("同步剪贴板", isOn: $state.permClipboard)
                 Toggle("传输文件", isOn: $state.permFile)
                 Text("以上为本机被协助的权限上限，授权时按此收紧；关闭「允许对方操作」即仅查看")

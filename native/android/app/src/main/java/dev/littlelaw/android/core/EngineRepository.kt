@@ -1172,6 +1172,11 @@ class EngineRepository(context: Context) {
 
     // ---- 动作(发送/配对/附件/协助);结果经 notice 回报 ----
 
+    /** 主控申请全权限,由被控授权窗收紧(此前用被协助上限
+     *  permInput 默认关申请,对方只能给查看)。 */
+    private fun requestedPermissionsJson(): JSONObject =
+        permissionsJson(input = true, clipboard = true, file = true)
+
     private fun permissionsJson(
         input: Boolean = permInput,
         clipboard: Boolean = permClipboard,
@@ -1608,7 +1613,7 @@ class EngineRepository(context: Context) {
                     "remote.request",
                     JSONObject()
                         .put("peerId", peer.deviceId)
-                        .put("permissions", permissionsJson())
+                        .put("permissions", requestedPermissionsJson())
                         .put("reason", "请求控制:请求操作你的屏幕"),
                 )
             }.fold(
@@ -2730,7 +2735,7 @@ class EngineRepository(context: Context) {
                     "remote.publicRequest",
                     JSONObject().put("deviceId", deviceId.trim())
                         .put("code", code.trim())
-                        .put("permissions", permissionsJson()),
+                        .put("permissions", requestedPermissionsJson()),
                 )
             }.fold(
                 onSuccess = {
