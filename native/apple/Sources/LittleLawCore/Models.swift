@@ -1088,10 +1088,10 @@ extension LittleLawEngine {
     }
 }
 
-// MARK: - 通话 / 远控画面帧（与内核侧并行开发的约定方法名）
+// MARK: - 通话（与内核侧并行开发的约定方法名）
 //
-// 约定名与内核并行实现已对齐（facade_ffi.rs dispatch_call /
-// dispatch_remote_media 同名同形，含 dataBase64/startedAtMs
+// 约定名与内核并行实现已对齐（facade_ffi.rs dispatch_call
+// 同名同形，含 dataBase64/startedAtMs
 // 别名）；以下包装按约定形状解析：
 //   call.request{peerId,video} -> {call{...},transportRouted?}
 //   call.respond{peerId,accept} / call.end{peerId}
@@ -1100,9 +1100,8 @@ extension LittleLawEngine {
 //     callAccepted/callRejected/callEnded{message}
 //     （另兼容 sync 层已有的 callOfferReceived/
 //     callAnswerReceived/callEndReceived 事件名）
-//   remote.frameLatest{peerId} -> {frame{width,height,
-//     format:"jpeg"|"png",dataBase64,atMs}|null}
-//   remote.frameStop{peerId}
+//   远控画面只走 WebRTC H264（remote.webrtc* 信令，
+//   见 WebRtcSignaling.swift），没有静图帧拉取/上行方法。
 // 调用失败时 UI 必须如实报错并保留完整界面，
 // 不得假装已接通/有画面。
 
@@ -1137,34 +1136,6 @@ public struct CallStateInfo: Equatable, Sendable {
         startedAtMs = raw["startedAtMs"]?.intValue.map { Int64($0) }
         reason = raw["reason"]?.stringValue
             ?? raw["message"]?.stringValue
-    }
-}
-
-/// 一帧远控画面（remote.frameLatest 的 frame 子对象）。
-public struct RemoteFrame: Equatable, Sendable {
-    public var width: Int
-    public var height: Int
-    public var format: String
-    public var dataBase64: String
-    public var atMs: Int64?
-
-    public init?(raw: JSONValue) {
-        // frameLatest 用 dataBase64，媒体帧事件用
-        // payloadBase64，同义都认。
-        guard let data = raw["dataBase64"]?.stringValue
-                ?? raw["payloadBase64"]?.stringValue,
-              !data.isEmpty else {
-            return nil
-        }
-        width = raw["width"]?.intValue ?? 0
-        height = raw["height"]?.intValue ?? 0
-        // frameLatest 形状 format:"jpeg"；媒体帧事件侧
-        // 同义字段叫 codec，两边都认，避免格式漂移误判。
-        format = raw["format"]?.stringValue
-            ?? raw["codec"]?.stringValue ?? "jpeg"
-        dataBase64 = data
-        atMs = raw["atMs"]?.intValue.map { Int64($0) }
-            ?? raw["timestampMs"]?.intValue.map { Int64($0) }
     }
 }
 
@@ -1212,25 +1183,6 @@ extension LittleLawEngine {
             params: ["cameraOff": .bool(cameraOff)])
     }
 
-    /// 拉取最新一帧远控画面（约定 remote.frameLatest{peerId}
-    /// -> {frame|null}；无新帧返回 nil，不是错误）。
-    public func remoteFrameLatest(peerId: String) async throws -> RemoteFrame? {
-        let outcome = try await call(
-            method: "remote.frameLatest",
-            params: ["peerId": .string(peerId)])
-        guard let frame = outcome["frame"], frame != .null else {
-            return nil
-        }
-        return RemoteFrame(raw: frame)
-    }
-
-    /// 停止画面帧推送（约定 remote.frameStop{peerId}）。
-    public func remoteFrameStop(peerId: String) async throws {
-        _ = try await call(
-            method: "remote.frameStop",
-            params: ["peerId": .string(peerId)])
-    }
-
     /// 通话媒体帧上行（call.sendMediaFrame{kind,codec,
     /// payloadBase64}）：音频 kind="audio" codec="pcm16"
     /// （16kHz 单声道小端 PCM16 分片）；视频 kind="video"
@@ -1256,41 +1208,4 @@ extension LittleLawEngine {
         return try await call(method: "call.sendMediaFrame", params: params)
     }
 
-    /// 被控画面帧上行（remote.sendMediaFrame{codec:"jpeg",
-    /// keyframe:true,sequence,width,height,payloadBase64}）：
-    /// 壳截屏缩放编码 JPEG 后逐帧注入，内核自动投递
-    /// 主控端，主控以 remote.frameLatest 拉到 format="jpeg"
-    /// 最新帧。sequence 必须 >=1 且单调递增（壳侧计数）。
-    @discardableResult
-    public func remoteSendMediaFrame(
-        codec: String = "jpeg", keyframe: Bool = true,
-        sequence: Int64, width: Int, height: Int,
-        payloadBase64: String
-    ) async throws -> JSONValue {
-        try await call(
-            method: "remote.sendMediaFrame",
-            params: [
-                "codec": .string(codec),
-                "keyframe": .bool(keyframe),
-                "sequence": .number(Double(sequence)),
-                "width": .number(Double(width)),
-                "height": .number(Double(height)),
-                "payloadBase64": .string(payloadBase64),
-            ])
-    }
-
-    /// 远控画面画质/帧率（remote.mediaConfigure{width,height,
-    /// maxFps}，内核媒体管线据此编码/限帧）。旧内核无此方法
-    /// 时抛错，调用方如实提示，不假装已生效。
-    public func remoteMediaConfigure(
-        width: Int, height: Int, maxFps: Int
-    ) async throws {
-        _ = try await call(
-            method: "remote.mediaConfigure",
-            params: [
-                "width": .number(Double(width)),
-                "height": .number(Double(height)),
-                "maxFps": .number(Double(maxFps)),
-            ])
-    }
 }

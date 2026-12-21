@@ -232,15 +232,6 @@ data class CallStateInfo(
     val inCall: Boolean get() = state != "idle"
 }
 
-/** 一帧远控画面(约定 remote.frameLatest -> {frame|null})。 */
-data class RemoteFrameInfo(
-    val width: Int,
-    val height: Int,
-    val format: String,
-    val dataBase64: String,
-    val atMs: Long = 0,
-)
-
 /** 扫码/粘贴引导码处理结果;answerBlob 非空表示需对方扫应答码兜底。 */
 data class ScanPairOutcome(
     val message: String,
@@ -368,8 +359,9 @@ class EngineRepository(context: Context) {
 
     /**
      * WebRTC 会话总控(远控/通话 PeerConnection,3.1.0):
-     * 信令经 facade 搬运,媒体双发过渡、8 秒未连通回退
-     * JPEG/PCM 帧通道。状态文案供远控/通话页展示。
+     * 信令经 facade 搬运;远控只走 WebRTC,失败如实诊断
+     * 无 JPEG 回退,通话保留 JPEG/PCM 帧通道回退。
+     * 状态文案供远控/通话页展示。
      */
     val webrtc = WebRtcSessionManager(object : WebRtcSessionManager.Host {
         override fun facadeCall(
@@ -400,18 +392,10 @@ class EngineRepository(context: Context) {
     @Volatile var captureFps: Int = 15
 
     init {
-        // 截屏服务帧出口:JPEG 帧直送内核 remote.sendMediaFrame,
-        // 内核自动投递给主控(frameLatest jpeg),壳不搬运分片。
-        RemoteSessionController.frameSink = { jpeg, w, h, seq ->
-            remoteSendMediaFrame(jpeg, w, h, seq)
-        }
-        // 截屏 Bitmap 先喂 WebRTC H264 硬编;JPEG 是否还需
-        // 编码由 WebRTC 连通状态决定(真连通后停 JPEG)。
+        // 截屏 Bitmap 只喂 WebRTC H264 硬编(远控唯一画面路,
+        // 无 JPEG 上行/回退);未消费时截屏服务如实报错。
         RemoteSessionController.bitmapSink = { bitmap, w, h ->
             webrtc.onCaptureBitmap(bitmap, w, h)
-        }
-        RemoteSessionController.jpegNeeded = {
-            webrtc.shouldSendRemoteJpeg()
         }
         RemoteSessionController.onDisconnectRequest = { remoteEnd() }
     }
@@ -649,7 +633,8 @@ class EngineRepository(context: Context) {
                     webrtc.handleRemoteSignal(event)
                 }
                 "remoteMediaFrame" -> {
-                    // 主控画面走 frameLatest 拉取,事件帧不重复渲染。
+                    // 远控只走 WebRTC:旧版对端 JPEG/原始帧
+                    // 事件一律不渲染,失败由 WebRTC 状态诊断。
                 }
                 "callRequested", "callAccepted", "callRejected",
                 "callEnded", "callStateChanged", "callMediaChanged",
@@ -1916,8 +1901,8 @@ class EngineRepository(context: Context) {
                 current.call(
                     "remote.mediaConfigure",
                     JSONObject()
-                        .put("codec", "jpeg")
-                        .put("allowRawFallback", true)
+                        .put("codec", "h264")
+                        .put("allowRawFallback", false)
                         .put("maxFps", maxFps)
                         .put("width", width)
                         .put("height", height),
@@ -2636,86 +2621,7 @@ class EngineRepository(context: Context) {
         _callAlert.value = null
     }
 
-    // ---- 远控画面帧(约定 remote.frameLatest/frameStop) ----
-
-    /** 拉最新一帧;无新帧返回 null 不是错误,内核未提供抛错带原因。 */
-    suspend fun remoteFrameLatest(peerId: String): RemoteFrameInfo? {
-        val current = engine
-            ?: throw LlCoreException(-102, "remote.frameLatest", "引擎未启动")
-        return withContext(Dispatchers.IO) {
-            val outcome = current.call(
-                "remote.frameLatest",
-                JSONObject().put("peerId", peerId),
-            )
-            val frame = outcome.optJSONObject("frame") ?: return@withContext null
-            val data = frame.optString("dataBase64")
-                .ifEmpty { frame.optString("payloadBase64") }
-            if (data.isEmpty()) return@withContext null
-            RemoteFrameInfo(
-                width = frame.optInt("width"),
-                height = frame.optInt("height"),
-                format = frame.optString("format")
-                    .ifEmpty { frame.optString("codec", "jpeg") },
-                dataBase64 = data,
-                atMs = frame.optLong("atMs")
-                    .takeIf { it > 0 } ?: frame.optLong("timestampMs")
-                    .takeIf { it > 0 } ?: frame.optLong("sequence"),
-            )
-        }
-    }
-
-    fun remoteFrameStop(peerId: String) {
-        val current = engine ?: return
-        scope.launch {
-            runCatching {
-                current.call(
-                    "remote.frameStop",
-                    JSONObject().put("peerId", peerId),
-                )
-            }
-        }
-    }
-
-    /**
-     * 被控截屏 JPEG 帧上行(remote.sendMediaFrame,codec=jpeg,
-     * 每帧关键帧;内核自动投递,主控 frameLatest 取 jpeg)。
-     * 同步调用(截屏线程),返回 null=已接受,否则丢弃/失败原因。
-     */
-    fun remoteSendMediaFrame(
-        jpeg: ByteArray, width: Int, height: Int, sequence: Long,
-    ): String? {
-        val current = engine ?: return "引擎未启动"
-        val ready = _state.value as? EngineState.Ready
-        val hostActive = (ready?.remote?.state == "active" &&
-            ready.remote.role != "controller") ||
-            ready?.publicRemote?.hostState == "active"
-        if (!hostActive) return "被控会话未建立"
-        return runCatching {
-            val outcome = current.call(
-                "remote.sendMediaFrame",
-                JSONObject()
-                    .put("codec", "jpeg")
-                    .put("keyframe", true)
-                    .put("sequence", sequence)
-                    .put("width", width)
-                    .put("height", height)
-                    .put("timestampMs", System.currentTimeMillis())
-                    .put(
-                        "payloadBase64",
-                        android.util.Base64.encodeToString(
-                            jpeg, android.util.Base64.NO_WRAP,
-                        ),
-                    ),
-            )
-            val dropped = outcome.optString("droppedReason")
-            when {
-                dropped.isNotEmpty() -> dropped
-                outcome.has("sent") && !outcome.optBoolean("sent") ->
-                    "内核未接受该帧"
-                else -> null
-            }
-        }.getOrElse { it.message ?: "sendMediaFrame 失败" }
-    }
+    // ---- 通话帧上行(远控无帧通道,只走 WebRTC) ----
 
     /**
      * 通话音/视频帧上行(call.sendMediaFrame:音频 pcm16 16k

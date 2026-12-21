@@ -514,14 +514,32 @@ impl SampleWriter {
             None => {
                 let sender = self.sender.clone();
                 let mime = self.mime;
-                let pt = runtime().block_on(async move {
+                // 协商结果一并取回:区分"尚未协商"(codecs 空)
+                // 与"协商 codec 不符"(如本端发 H264、对端只
+                // 选 VP8),后者靠壳回退 JPEG,错误须说清实际
+                // 协商集,不能只报 not negotiated yet 让壳
+                // 无限重试 0 帧。
+                let negotiated = runtime().block_on(async move {
                     let params = sender.get_parameters().await.ok()?;
-                    params
-                        .rtp_parameters
-                        .codecs
+                    Some(
+                        params
+                            .rtp_parameters
+                            .codecs
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.rtp_codec.mime_type.clone(),
+                                    c.payload_type,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                let pt = negotiated.as_ref().and_then(|codecs| {
+                    codecs
                         .iter()
-                        .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(mime))
-                        .map(|c| c.payload_type)
+                        .find(|(m, _)| m.eq_ignore_ascii_case(mime))
+                        .map(|(_, pt)| *pt)
                 });
                 match pt {
                     Some(pt) => {
@@ -529,10 +547,22 @@ impl SampleWriter {
                         pt
                     }
                     None => {
-                        return err(
-                            LLRTC_ERR_STATE,
-                            format!("{} not negotiated yet (no payload type)", self.mime),
-                        )
+                        let detail = match &negotiated {
+                            Some(codecs) if !codecs.is_empty() => format!(
+                                "codec mismatch: {} not in negotiated [{}]",
+                                self.mime,
+                                codecs
+                                    .iter()
+                                    .map(|(m, pt)| format!("{m} pt={pt}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            _ => format!(
+                                "{} not negotiated yet (no payload type)",
+                                self.mime
+                            ),
+                        };
+                        return err(LLRTC_ERR_STATE, detail);
                     }
                 }
             }

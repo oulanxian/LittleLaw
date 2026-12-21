@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import LittleLawCore
 import SwiftUI
@@ -63,15 +64,50 @@ public struct ConversationItem: Identifiable, Equatable, Sendable {
     public var convKey: String { groupId ?? peerId ?? "" }
 }
 
-/// 线程安全 Bool 标志（采集队列读、主线程写）。
-/// 采集层 wantsJpegFrame 在采集队列回调，不能碰
-/// MainActor 隔离的 AppState/协调器状态，靠它镜像。
+/// 线程安全 Bool 标志（编码回调线程读、主线程写；
+/// 通话降级标志靠它镜像，回调不能碰 MainActor 状态）。
 final class BoolFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = false
     var value: Bool {
         get { lock.lock(); defer { lock.unlock() }; return storage }
         set { lock.lock(); storage = newValue; lock.unlock() }
+    }
+}
+
+/// 最新帧合并盒：采集队列逐帧回调、编码在 MainActor
+/// 串行执行。旧实现逐帧 spawn Task，主线程一忙就排队
+/// 堆积过期帧（IOSurface 被占、编码节拍与 PTS 脱节，
+/// 硬编被突发旧帧顶到连续失败）。这里只保留最新一帧，
+/// 中间帧直接丢弃，远控/通话要最新画面不要补发旧帧。
+final class LatestPixelBufferBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer: CVPixelBuffer?
+    private var scheduled = false
+
+    /// 存入最新帧；返回 true 表示调用方需 spawn 消费
+    /// Task（此前无消费在途）。
+    func store(_ pixelBuffer: CVPixelBuffer) -> Bool {
+        lock.lock()
+        buffer = pixelBuffer
+        let shouldSchedule = !scheduled
+        scheduled = true
+        lock.unlock()
+        return shouldSchedule
+    }
+
+    /// 取下一帧；无帧时原子清 scheduled 并返回 nil
+    /// （与 store 竞态时新帧必被已有或新 spawn 的
+    /// 消费 Task 取走，不丢最新帧）。
+    func next() -> CVPixelBuffer? {
+        lock.lock()
+        let taken = buffer
+        buffer = nil
+        if taken == nil {
+            scheduled = false
+        }
+        lock.unlock()
+        return taken
     }
 }
 
@@ -233,8 +269,8 @@ public final class AppState: ObservableObject {
     @Published public private(set) var publicAudit: [String] = []
     /// 公网远控待确认弹窗（publicRequested 事件）。
     @Published public var publicAlert: RemoteIncoming?
-    /// 远控画面最新帧（remote.frameLatest 轮询，后台
-    /// 降采样解码后发布 CGImage；主线程不解整帧）。
+    /// 远控画面最新帧（WebRTC H264 硬解，唯一画面来源；
+    /// 远控没有 JPEG 拉帧/回退通道）。
     @Published public private(set) var remoteFrameImage: CGImage?
     @Published public private(set) var remoteFrameAtMs: Int64?
     @Published public private(set) var remoteFrameNote: String?
@@ -243,10 +279,11 @@ public final class AppState: ObservableObject {
     /// 被控采集结构化诊断（阶段/下一步/能否重试/原始
     /// 错误），远控界面据此给重试按钮，不靠文案猜。
     @Published private(set) var screenCaptureStatus: ScreenCaptureStatus?
-    /// 画面帧上行失败文案（与采集诊断分开：采集正常
-    /// 但发送失败时两条都可见，互不覆盖）。
+    /// 远控 H264 编码/发送诊断文案（与采集诊断分开：
+    /// 采集正常但硬编持续失败时两条都可见，互不覆盖）。
     @Published public private(set) var screenFrameSendNote: String?
-    /// 本次被控已成功上行的帧数（节流发布，证明真在发）。
+    /// 本次被控已成功发出的 H264 帧数（节流发布，
+    /// 证明真在发）。
     @Published public private(set) var screenFramesSent: Int64 = 0
     /// 通话对端视频最新帧 / 本地预览帧（后台解码）。
     @Published public private(set) var callRemoteVideoImage: CGImage?
@@ -264,8 +301,8 @@ public final class AppState: ObservableObject {
     @Published public var remoteSessionPresented = false
     /// 远控会话开始时刻（界面计时；idle 时 nil）。
     @Published public private(set) var remoteSessionSince: Date?
-    /// 远控画质/帧率选择（工具栏；经 remote.mediaConfigure
-    /// 下发内核，帧轮询间隔随帧率调整）。
+    /// 远控画质/帧率选择（工具栏；本机被控时作用于
+    /// 采集与 H264 硬编档位）。
     @Published public private(set) var remoteMediaWidth = 1280
     @Published public private(set) var remoteMediaHeight = 720
     @Published public private(set) var remoteMediaFps = 30
@@ -291,8 +328,10 @@ public final class AppState: ObservableObject {
     /// 已处理过的 answerDelivered 引导包，防事件重放重复入账
     /// （重复入账会被内核以令牌已消费拒绝，误报配对失败）。
     private var handledAnswerBlobs: Set<String> = []
-    private var frameTask: Task<Void, Never>?
-    private var framePeerId: String?
+    /// 公网远控画面不可用已提示标记（防 1 秒轮询刷日志）。
+    private var publicUnsupportedLogged = false
+    /// 收到旧版远控静图帧事件已提示标记（防逐帧刷日志）。
+    private var remoteStillFrameLogged = false
     /// 本机主动结束标记：区分「我挂断/取消」与「对方拒绝/
     /// 超时/断线」，后者必须给明确原因提示，前者不误报失败。
     private var callLocalEnd = false
@@ -311,25 +350,22 @@ public final class AppState: ObservableObject {
     private var screenCapture: ScreenCaptureEngine?
     /// 媒体帧上行连续失败计数（节流提示，不逐帧刷 toast）。
     private var mediaSendFailures = 0
-    /// 帧上行单飞合并：发送慢时只留最新一帧，
-    /// 不让 Task 排队堆积出过期画面与连环失败。
-    private var screenFrameSending = false
-    private var pendingScreenFrame: (Data, Int, Int, Int64)?
-    private var screenFramesSentTotal: Int64 = 0
-    private var lastRemoteFrameAtMs: Int64?
-    /// WebRTC 媒体轨协调器（远控/通话 H264+PCM，
-    /// 失败回退 JPEG/PCM 信令帧，见 WebRtcCoordinator）。
+    /// WebRTC 媒体轨协调器（远控只走 WebRTC H264、
+    /// 失败如实报错；通话保留 JPEG/PCM 信令帧回退，
+    /// 见 WebRtcCoordinator）。
     private let webRtc = WebRtcCoordinator()
-    /// webRtc.isRemoteHostLive 的跨线程镜像（采集队列读）。
-    private let remoteHostLiveFlag = BoolFlag()
+    /// 被控/通话采集帧最新帧合并（防 MainActor 排队旧帧）。
+    private let screenBufferBox = LatestPixelBufferBox()
+    private let callBufferBox = LatestPixelBufferBox()
 
     public init() {
         loadLocalFeatures()
         wireWebRtc()
     }
 
-    /// WebRTC 协调器回调接线：硬解帧发布到既有画面区
-    /// （与 JPEG 帧同为 CGImage，界面不用改），DataChannel
+    /// WebRTC 协调器回调接线：硬解帧发布到画面区，
+    /// 降级/失败诊断同时显示到主控画面区与被控状态区，
+    /// DataChannel
     /// 输入先过权限门控再注入（绕过内核门控的通道必须
     /// 本地复核授权，见 handleWebRtcRemoteInput）。
     private func wireWebRtc() {
@@ -343,9 +379,14 @@ public final class AppState: ObservableObject {
             self.remoteFrameAtMs =
                 Int64(Date().timeIntervalSince1970 * 1000)
             self.remoteFrameNote = nil
+            self.screenFrameSendNote = nil
         }
-        webRtc.onRemoteLiveChanged = { [weak self] in
-            self?.syncFramePolling()
+        webRtc.onRemoteNote = { [weak self] text in
+            self?.remoteFrameNote = text
+            self?.screenFrameSendNote = text
+        }
+        webRtc.onRemoteEncodedCount = { [weak self] count in
+            self?.screenFramesSent = count
         }
         webRtc.onRemoteInput = { [weak self] event in
             self?.handleWebRtcRemoteInput(event)
@@ -587,12 +628,13 @@ public final class AppState: ObservableObject {
         tickTask = nil
         eventTask?.cancel()
         eventTask = nil
-        stopFramePolling()
         callMedia?.stop()
         callMediaActive = false
         screenCapture?.stop()
         webRtc.teardownAll()
-        pendingScreenFrame = nil
+        remoteFrameImage = nil
+        remoteFrameAtMs = nil
+        remoteFrameNote = nil
         screenFrameSendNote = nil
         engine?.close()
         engine = nil
@@ -943,6 +985,7 @@ public final class AppState: ObservableObject {
             remoteSessionPresented = true
         }
         if new.state == "active", prev.state != "active" {
+            remoteStillFrameLogged = false
             remoteRequestSince = nil
             remoteSessionSince = Date()
             remoteSessionPresented = true
@@ -965,15 +1008,16 @@ public final class AppState: ObservableObject {
             remoteSessionSince = nil
             remoteSessionPresented = false
             remoteLocalEnd = false
+            remoteFrameImage = nil
+            remoteFrameAtMs = nil
         }
         remoteState = new
         surfaceRemoteAlertIfNeeded()
-        // WebRTC 先同步（被控建 PC 发 offer / 主控等 offer），
-        // 帧轮询再按 remoteVideoLive 决定跑不跑 JPEG。
+        // 远控画面只走 WebRTC H264（被控建 PC 发 offer /
+        // 主控等 offer），没有 JPEG 拉帧/上行切换。
         webRtc.syncRemote(
             active: new.state == "active",
             role: new.role, peerId: new.peerId)
-        syncFramePolling()
         syncScreenCapture()
     }
 
@@ -1034,11 +1078,38 @@ public final class AppState: ObservableObject {
         }
         publicRemote = new
         // 公网远控 facade 无 remote.webrtc* 信令通道
-        // （webrtc 信令只绑已配对活动会话），公网会话
-        // 继续 JPEG 画面 + publicSendInput，不假装 WebRTC。
+        // （webrtc 信令只绑已配对活动会话），远控只走
+        // WebRTC、不回退 JPEG：公网会话画面不可用并如实
+        // 报错（输入仍走 publicSendInput），不假装有画面。
         surfacePublicAlertIfNeeded()
-        syncFramePolling()
+        notePublicRemoteUnsupported()
         syncScreenCapture()
+    }
+
+    /// 公网远控 active 时把「画面不可用」写进界面与日志
+    /// （只提示一次）；会话结束清掉该提示。
+    private func notePublicRemoteUnsupported() {
+        let active = publicRemote.controllerState == "active"
+            || publicRemote.hostState == "active"
+        let text = "公网远控画面不可用：公网会话没有 WebRTC "
+            + "信令通道，远控只走 WebRTC、不回退 JPEG"
+            + "（输入/剪贴板仍可用）"
+        if active {
+            if remoteFrameNote != text { remoteFrameNote = text }
+            if screenFrameSendNote != text {
+                screenFrameSendNote = text
+            }
+            if !publicUnsupportedLogged {
+                publicUnsupportedLogged = true
+                appendRemoteLog(text)
+            }
+        } else if publicUnsupportedLogged {
+            publicUnsupportedLogged = false
+            if remoteFrameNote == text { remoteFrameNote = nil }
+            if screenFrameSendNote == text {
+                screenFrameSendNote = nil
+            }
+        }
     }
 
     /// 远控会话是否进行中/申请中（独立界面与悬浮条口径）。
@@ -2262,139 +2333,14 @@ public final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - 远控画面帧（约定 remote.frameLatest）+ 主控输入
+    // MARK: - 被控采集上行（截屏 -> WebRTC H264）
 
-    /// 会话 active 时轮询画面帧；非 active 停轮询清帧。
-    /// 内核帧管线未上线时调用报错：标注原因并降频重试
-    /// （5 秒），不刷屏、不放假画面。
-    private func syncFramePolling() {
-        remoteHostLiveFlag.value = webRtc.isRemoteHostLive
-        // WebRTC 硬解帧已在走：停 JPEG 轮询但保留画面；
-        // 回退时 onRemoteLiveChanged 会再调本函数恢复轮询。
-        if webRtc.isRemoteControllerLive {
-            stopFramePolling(clearImage: false)
-            remoteFrameNote = nil
-            return
-        }
-        let activePeer: String?
-        if remoteState.state == "active", remoteState.role == "controller" {
-            activePeer = remoteState.peerId
-        } else if publicRemote.controllerState == "active" {
-            activePeer = publicRemote.controllerTarget
-        } else {
-            activePeer = nil
-        }
-        guard let peerId = activePeer, !peerId.isEmpty else {
-            stopFramePolling()
-            return
-        }
-        guard framePeerId != peerId else { return }
-        stopFramePolling()
-        framePeerId = peerId
-        frameTask = Task { [weak self] in
-            var failures = 0
-            var lastSeenAtMs: Int64?
-            var lastNewFrameAt = Date()
-            while !Task.isCancelled {
-                guard let self, let engine = self.engine else { return }
-                do {
-                    if let frame = try await engine.remoteFrameLatest(
-                        peerId: peerId) {
-                        if frame.atMs == nil
-                            || frame.atMs != lastSeenAtMs {
-                            lastSeenAtMs = frame.atMs
-                            lastNewFrameAt = Date()
-                        }
-                        await self.ingestRemoteFrame(frame)
-                    }
-                    // 长时间无新帧给主控可执行诊断，而不是
-                    // 只显示「等待帧」：最常见是被控拒绝了
-                    // 系统录制授权或切了后台，主控这边
-                    // 无法直接得知，只能提示去核对被控界面。
-                    if Date().timeIntervalSince(lastNewFrameAt) > 8 {
-                        let hint = self.remoteFrameImage == nil
-                            ? "等待对方画面帧已超过 8 秒：请让对方确认已在系统录制弹窗点「允许」、LittleLaw 在前台，且被控界面显示正在共享；若对方拒绝过授权，可在被控界面点「重新授权并开始共享」"
-                            : "对方画面已暂停（8 秒无新帧）：对方可能切到后台/锁屏或停止共享，回前台后自动恢复"
-                        if self.remoteFrameNote != hint {
-                            self.remoteFrameNote = hint
-                        }
-                    }
-                    failures = 0
-                    // 轮询间隔跟随所选帧率（15fps->66ms），
-                    // 下限 50ms 防引擎串行队列被帧请求占满、
-                    // 饿死信令与输入。
-                    let fps = max(5, min(30, self.remoteMediaFps))
-                    let intervalMs = max(50, 1000 / fps)
-                    try? await Task.sleep(
-                        nanoseconds: UInt64(intervalMs) * 1_000_000)
-                } catch {
-                    failures += 1
-                    if failures == 1 {
-                        self.remoteFrameNote =
-                            "画面帧拉取失败：\(self.failureText("remote.frameLatest", error))。信令与输入已通，正在重试"
-                    }
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                }
-            }
-        }
-    }
-
-    /// 主控帧入站：atMs 未变不重复解码；JPEG/PNG 后台
-    /// 降采样解码（上限 1920，显示足够）后发布。
-    private func ingestRemoteFrame(_ frame: RemoteFrame) async {
-        // WebRTC 硬解帧优先：迟到 JPEG 帧不覆盖新画面。
-        if webRtc.isRemoteControllerLive { return }
-        if let atMs = frame.atMs, atMs == lastRemoteFrameAtMs,
-           remoteFrameImage != nil {
-            return
-        }
-        guard frame.format == "jpeg" || frame.format == "jpg"
-            || frame.format == "png" else {
-            // vp8/raw 等编码帧需解码器，壳暂不能直显；
-            // 如实标注格式，不放假画面。
-            remoteFrameNote =
-                "已收到画面帧（\(frame.format) \(frame.width)×\(frame.height)），本机解码未接"
-            return
-        }
-        guard let data = Data(base64Encoded: frame.dataBase64) else {
-            remoteFrameNote = "画面帧数据损坏（base64 解码失败）"
-            return
-        }
-        let image = await ImageDownsampler.load(
-            data: data, maxPixel: 1920)
-        guard let image else {
-            remoteFrameNote = "画面帧解码失败（\(frame.format)）"
-            return
-        }
-        remoteFrameImage = image
-        remoteFrameAtMs = frame.atMs
-        lastRemoteFrameAtMs = frame.atMs
-        remoteFrameNote = nil
-    }
-
-    private func stopFramePolling(clearImage: Bool = true) {
-        frameTask?.cancel()
-        frameTask = nil
-        if framePeerId != nil, let engine {
-            let peerId = framePeerId ?? ""
-            Task { _ = try? await engine.remoteFrameStop(peerId: peerId) }
-        }
-        framePeerId = nil
-        if clearImage {
-            remoteFrameImage = nil
-            remoteFrameAtMs = nil
-            remoteFrameNote = nil
-            lastRemoteFrameAtMs = nil
-        }
-    }
-
-    // MARK: - 被控采集上行（截屏 -> remote.sendMediaFrame）
-
-    /// 本机是否处于被控 active（已配对 host 或公网 host）。
+    /// 本机是否处于已配对被控 active。公网 host 没有
+    /// WebRTC 信令通道、画面发不出去，不启动采集假装
+    /// 共享（界面已由 notePublicRemoteUnsupported 报错）。
     private var isScreenCaptureHost: Bool {
-        (remoteState.state == "active"
-            && remoteState.role != "controller")
-            || publicRemote.hostState == "active"
+        remoteState.state == "active"
+            && remoteState.role != "controller"
     }
 
     /// 被控 active 时表达采集意图；离开 active 立即停。
@@ -2407,14 +2353,14 @@ public final class AppState: ObservableObject {
             if screenCapture?.isDesiredRunning == true {
                 screenCapture?.stop()
                 appendRemoteLog("被控采集已停止")
+                // 只在真停采集时清诊断：主控/公网的画面
+                // 报错文案也存在 screenFrameSendNote 里，
+                // 每秒轮询无条件清会把报错刷没。
+                screenFrameSendNote = nil
             }
-            pendingScreenFrame = nil
             screenCaptureStatus = nil
             screenCaptureNote = nil
-            screenFrameSendNote = nil
             screenFramesSent = 0
-            screenFramesSentTotal = 0
-            mediaSendFailures = 0
             return
         }
         let capture = ensureScreenCapture()
@@ -2424,8 +2370,6 @@ public final class AppState: ObservableObject {
         webRtc.remoteFps = min(remoteMediaFps, 15)
         if !capture.isDesiredRunning {
             screenFramesSent = 0
-            screenFramesSentTotal = 0
-            mediaSendFailures = 0
             screenFrameSendNote = nil
             capture.start()
             appendRemoteLog("被控采集已请求启动，等待系统授权与首帧")
@@ -2449,22 +2393,13 @@ public final class AppState: ObservableObject {
     private func ensureScreenCapture() -> ScreenCaptureEngine {
         if let screenCapture { return screenCapture }
         let capture = ScreenCaptureEngine()
-        capture.onFrame = { [weak self] data, width, height, sequence in
+        capture.onVideoBuffer = { [weak self, box = screenBufferBox] pixelBuffer in
+            guard box.store(pixelBuffer) else { return }
             Task { @MainActor [weak self] in
-                self?.enqueueScreenFrame(
-                    data: data, width: width,
-                    height: height, sequence: sequence)
+                while let latest = box.next() {
+                    self?.webRtc.sendScreenBuffer(latest)
+                }
             }
-        }
-        capture.onVideoBuffer = { [weak self] pixelBuffer in
-            Task { @MainActor [weak self] in
-                self?.webRtc.sendScreenBuffer(pixelBuffer)
-            }
-        }
-        capture.wantsJpegFrame = { [flag = remoteHostLiveFlag] in
-            // WebRTC 接通后停 JPEG 编码/上行。采集队列
-            // 回调只读跨线程镜像标志，不碰 MainActor 状态。
-            !flag.value
         }
         capture.onStatus = { [weak self] status in
             Task { @MainActor [weak self] in
@@ -2484,70 +2419,6 @@ public final class AppState: ObservableObject {
         }
         screenCapture = capture
         return capture
-    }
-
-    /// 单飞合并上行：上一帧还没发完时只保留最新帧，
-    /// 中间帧直接丢弃（远控要最新画面，不要排队补发
-    /// 过期帧把链路越拖越堵）。
-    private func enqueueScreenFrame(
-        data: Data, width: Int, height: Int, sequence: Int64
-    ) {
-        // WebRTC 已接通时 JPEG 帧不上行（采集层 wantsJpeg
-        // 已省编码，这里防竞态漏帧双发）。
-        if webRtc.isRemoteHostLive { return }
-        pendingScreenFrame = (data, width, height, sequence)
-        guard !screenFrameSending else { return }
-        screenFrameSending = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            while let frame = self.pendingScreenFrame {
-                self.pendingScreenFrame = nil
-                await self.sendScreenFrame(
-                    data: frame.0, width: frame.1,
-                    height: frame.2, sequence: frame.3)
-            }
-            self.screenFrameSending = false
-        }
-    }
-
-    private func sendScreenFrame(
-        data: Data, width: Int, height: Int, sequence: Int64
-    ) async {
-        guard let engine else {
-            noteScreenFrameSendFailure("内核未连接，画面帧未发送")
-            return
-        }
-        do {
-            _ = try await engine.remoteSendMediaFrame(
-                sequence: sequence, width: width, height: height,
-                payloadBase64: data.base64EncodedString())
-            // 节流发布帧数：证明真在发，又不每帧刷界面。
-            screenFramesSentTotal += 1
-            if screenFramesSentTotal == 1
-                || screenFramesSentTotal % 15 == 0 {
-                screenFramesSent = screenFramesSentTotal
-            }
-            if mediaSendFailures > 0 {
-                appendRemoteLog(
-                    "画面帧上行已恢复（此前连续失败 \(mediaSendFailures) 次）")
-                mediaSendFailures = 0
-                screenFrameSendNote = nil
-            }
-        } catch {
-            noteScreenFrameSendFailure(failureText("画面帧上行", error))
-        }
-    }
-
-    /// 帧发送失败必须被控可见（此前只在第 1/100 次
-    /// 写进采集文案、还会被「正在共享」覆盖）。与采集
-    /// 诊断分开存放：采集正常但发送失败时两条同显。
-    private func noteScreenFrameSendFailure(_ reason: String) {
-        mediaSendFailures += 1
-        if mediaSendFailures == 1 || mediaSendFailures % 15 == 0 {
-            let text = "画面帧发送失败（连续 \(mediaSendFailures) 次）：\(reason)。对方画面会停在最后一帧或一直等待；采集本身仍在运行"
-            screenFrameSendNote = text
-            appendRemoteLog(text)
-        }
     }
 
     // MARK: - 通话媒体（采集/播放 <-> call.sendMediaFrame）
@@ -2603,17 +2474,21 @@ public final class AppState: ObservableObject {
         media.onVideoFrame = { [weak self] data, width, height in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // WebRTC 接通时视频走 H264 轨（onVideoBuffer），
-                // JPEG 只作本地预览，不再上行双发。
-                if self.webRtc.callLive { return }
+                // WebRTC 视频轨真在走时走 H264（onVideoBuffer），
+                // JPEG 只作本地预览；硬编降级时 callVideoLive
+                // 为 false，JPEG 信令帧自动保底上行。
+                if self.webRtc.callVideoLive { return }
                 await self.sendCallMedia(
                     kind: "video", codec: "jpeg", data: data,
                     width: width, height: height)
             }
         }
-        media.onVideoBuffer = { [weak self] pixelBuffer in
+        media.onVideoBuffer = { [weak self, box = callBufferBox] pixelBuffer in
+            guard box.store(pixelBuffer) else { return }
             Task { @MainActor [weak self] in
-                _ = self?.webRtc.sendCallVideoBuffer(pixelBuffer)
+                while let latest = box.next() {
+                    _ = self?.webRtc.sendCallVideoBuffer(latest)
+                }
             }
         }
         media.onLocalPreview = { [weak self] data in
@@ -2865,32 +2740,22 @@ public final class AppState: ObservableObject {
         showNotice(wasActive ? "通话已结束" : "已取消呼叫")
     }
 
-    /// 远控画质/帧率（工具栏）：下发 remote.mediaConfigure，
-    /// 失败如实提示且不改本地选择（不假装已生效）。
+    /// 远控画质/帧率（工具栏）：作用于本机被控采集与
+    /// H264 硬编档位（远控只走 WebRTC，没有内核静图
+    /// 管线可下发；主控侧选择只作本机记录，不假装已
+    /// 同步到对方）。
     public func applyRemoteMedia(
         width: Int, height: Int, fps: Int
     ) async {
-        guard let engine else {
-            showNotice("内核未连接，画质未生效", seconds: 6)
-            return
-        }
-        do {
-            try await engine.remoteMediaConfigure(
-                width: width, height: height, maxFps: fps)
-            remoteMediaWidth = width
-            remoteMediaHeight = height
-            remoteMediaFps = fps
-            // 本机被控采集同步新档位（采集帧率上限 15，
-            // 中继带宽优先；主控轮询按所选帧率拉帧）。
-            screenCapture?.setTarget(
-                width: width, fps: min(fps, 15))
-            webRtc.remoteMaxWidth = width
-            webRtc.remoteFps = min(fps, 15)
-            appendRemoteLog("画质已切换 \(width)×\(height) · \(fps)fps")
-            showNotice("画质已切换：\(height)p · \(fps)fps")
-        } catch {
-            showNotice(failureText("画质切换", error), seconds: 7)
-        }
+        remoteMediaWidth = width
+        remoteMediaHeight = height
+        remoteMediaFps = fps
+        screenCapture?.setTarget(
+            width: width, fps: min(fps, 15))
+        webRtc.remoteMaxWidth = width
+        webRtc.remoteFps = min(fps, 15)
+        appendRemoteLog("画质选择已更新 \(width)×\(height) · \(fps)fps（本机被控采集/硬编档位）")
+        showNotice("画质已切换：\(height)p · \(fps)fps")
     }
 
     /// 把本机剪贴板文本同步到被控端（remote.sendInput
@@ -3103,11 +2968,11 @@ public final class AppState: ObservableObject {
             webRtc.handleRemoteEvent(
                 type: event.type, payload: event.payload)
         case "remoteMediaFrame":
-            // 内核若以事件推帧（与 frameLatest 二选一），
-            // 同形状入站解码；轮询去重靠 atMs。
-            let frame = RemoteFrame(raw: event.payload)
-            if let frame {
-                await ingestRemoteFrame(frame)
+            // 旧版静图帧事件：远控只走 WebRTC H264，
+            // 不解码显示 JPEG 帧；提示一次说明原因。
+            if !remoteStillFrameLogged {
+                remoteStillFrameLogged = true
+                appendRemoteLog("收到远控静图帧事件，已忽略（远控只走 WebRTC H264，不显示 JPEG 帧；请确认对方版本支持 WebRTC 远控）")
             }
         case "remoteInput":
             // 门控通过的键鼠事件交平台注入层：macOS 走

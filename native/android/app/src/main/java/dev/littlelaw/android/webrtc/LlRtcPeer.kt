@@ -19,7 +19,8 @@ import org.json.JSONObject
  *
  * 可用性:libllwebrtc.so 未随包构建时 [isAvailable] 为
  * false,[create] 抛带详细原因的 [LlRtcException],
- * 调用方据此如实回退 JPEG,不假装 WebRTC 可用。
+ * 调用方据此如实诊断(远控失败无 JPEG 回退,通话回退
+ * 帧通道),不假装 WebRTC 可用。
  */
 class LlRtcPeer private constructor(
     private val listener: Listener,
@@ -206,7 +207,7 @@ class LlRtcPeer private constructor(
         /**
          * 加载 libllwebrtc.so + JNI 桥(libllcore_jni.so 内含
          * llrtc 桥)。任一失败都记录详细原因并返回 false,
-         * 不抛:WebRTC 是增强通道,缺失时 JPEG 兜底照常。
+         * 不抛:缺失时远控如实失败(无 JPEG 回退),通话走帧通道。
          */
         @Synchronized
         fun ensureLoaded(): Boolean {
@@ -275,5 +276,5 @@ class LlRtcPeer private constructor(
     }
 }
 
-/** WebRTC 建连/信令失败:带详细原因,调用方据此回退并上屏。 */
+/** WebRTC 建连/信令失败:带详细原因,调用方据此上屏诊断(远控无回退,通话回退帧通道)。 */
 class LlRtcException(message: String) : Exception(message)

@@ -5,7 +5,8 @@
 // 已打,CMake 用 -l:libllwebrtc.so 记文件名不记路径)。
 // 构建时 jniLibs 缺 libllwebrtc.so 则 LL_HAVE_LLWEBRTC
 // 未定义,本桥退化为「不可用」桩:nativeAvailable=false,
-// Kotlin 层据此如实回退 JPEG,不假装 WebRTC 可用。
+// Kotlin 层据此如实诊断:远控失败无 JPEG 回退,通话回退
+// 帧通道,不假装 WebRTC 可用。
 //
 // 回调线程:llwebrtc 在其运行时线程回调 event/media,
 // 本桥 AttachCurrentThread 后调 Kotlin LlRtcPeer 的

@@ -24,7 +24,8 @@ import java.nio.ByteBuffer
  * SPS/PPS(csd-0/1)在关键帧前补齐(部分厂商编码器
  * 样本内不带,WebRTC 对端解码需要)。
  *
- * 失败不静默:[start] 返回详细原因,调用方回退 JPEG。
+ * 失败不静默:[start] 返回详细原因,远控据此如实失败
+ * (无 JPEG 回退),通话回退 JPEG 帧通道。
  */
 class H264Encoder(
     private val width: Int,

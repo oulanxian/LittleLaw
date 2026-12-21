@@ -2260,6 +2260,12 @@ private fun PublicAssistSection(
             }
         }
         if (pub.hostState == "active") {
+            Text(
+                "临时协助画面不可用:WebRTC 信令需配对会话," +
+                    "且已取消 JPEG 回退",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
             OutlinedButton(onClick = { repository.publicEnd() }) {
                 Text("结束临时协助")
             }

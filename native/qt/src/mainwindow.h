@@ -189,9 +189,9 @@ private:
        grantedFile_ = false;
   QString remoteRole_; // host/controller
   // 非模态弹窗/窗口(防重复打开;关闭后置空)。
-  // 真实媒体采集:被控截屏 JPEG 上行 / 通话音视频。
+  // 真实媒体采集:被控截屏 WebRTC 上行 / 通话音视频。
   ScreenCapture *screenCapture_ = nullptr;
-  // WebRTC 会话总控(远控/通话 PC,8 秒回退 JPEG)。
+  // WebRTC 会话总控(远控/通话 PC;远控失败明确诊断)。
   WebRtcSessions *webrtc_ = nullptr;
   QPixmap webrtcRemoteFrame_; // 主控 WebRTC 最新画面
   qint64 webrtcRemoteFrameAtMs_ = 0;

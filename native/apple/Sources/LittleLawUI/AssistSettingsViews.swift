@@ -9,7 +9,7 @@ import UIKit
 /// 协助页：待确认配对请求、远控双模式入口（邀请控制/
 /// 请求控制）、远控会话、状态日志。
 /// 信令走 remote.* facade 真路由（中转加密通道；未连中转排队
-/// 如实标注）；画面媒体（WebRTC/帧管线）未接，不放假画面。
+/// 如实标注）；画面只走 WebRTC H264，不放假画面、不回退 JPEG。
 /// iOS 入口在工作台快捷动作与设备详情（底部 tab 不放协助）；
 /// macOS 左栏直接有协助项。
 /// 能力上限如实标注：iOS 被控只能看屏指导，系统禁止注入触控。
@@ -324,19 +324,20 @@ struct AssistView: View {
             // 被控采集诊断在协助页也可见可重试，不必先
             // 打开远控界面才发现画面根本没共享出去。
             if !isControlling,
-               (state.remoteState.state == "active"
-                || state.publicRemote.hostState == "active"),
-               let status = state.screenCaptureStatus {
-                Text(status.message)
-                    .font(.footnote)
-                    .foregroundStyle(
-                        status.phase == .capturing ? Color.green : Color.orange)
+               state.remoteState.state == "active"
+                || state.publicRemote.hostState == "active" {
+                if let status = state.screenCaptureStatus {
+                    Text(status.message)
+                        .font(.footnote)
+                        .foregroundStyle(
+                            status.phase == .capturing ? Color.green : Color.orange)
+                }
                 if let sendNote = state.screenFrameSendNote {
                     Text(sendNote)
                         .font(.footnote)
                         .foregroundStyle(.red)
                 }
-                if status.canRetry {
+                if state.screenCaptureStatus?.canRetry == true {
                     Button {
                         state.retryScreenCapture()
                     } label: {

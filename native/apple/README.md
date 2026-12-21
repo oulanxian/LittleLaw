@@ -46,7 +46,7 @@ native/apple/
 │   │   └── AssistSettingsViews.swift     # 协助（含公网远控）+ 设置（备份/恢复）
 │   │   ├── CallViews.swift       # 通话界面 + 远控画面/输入区
 │   │   ├── H264Codec.swift       # VideoToolbox H264 硬编/硬解（Annex-B）
-│   │   └── WebRtcCoordinator.swift # 远控/通话 WebRTC 协调（8 秒回退 JPEG/PCM）
+│   │   └── WebRtcCoordinator.swift # 远控/通话 WebRTC 协调（远控只走 H264；通话回退 JPEG/PCM）
 │   ├── LittleLawApp/LittleLawApp.swift   # @main 入口（macOS 可 swift run）
 │   └── LittleLawBroadcast/SampleHandler.swift  # ReplayKit 扩展占位（仅 iOS 编译）
 ├── Support/
@@ -86,7 +86,7 @@ native/apple/
   ReplayKit 共享画面 + 主控方标注/语音指导，操作由机主本人完成。
   UI 文案已如实标注；macOS 被控键鼠注入已接 CGEvent
   （需辅助功能权限），截屏帧源已接（mac 定时截屏/
-  iOS 应用内 ReplayKit，JPEG 经 remote.sendMediaFrame 上行）。
+  iOS 应用内 ReplayKit，像素缓冲经 WebRTC H264 上行；远控无 JPEG 回退）。
 
 ## 构建（Mac 上）
 
@@ -146,7 +146,7 @@ swift 命令时别漏。
 | 发文件/接收/进度/打开分享 | 已接 transfer + ShareLink。未真机验证 | 真机互传大文件看进度 |
 | 剪贴板同步 | 已接发送+接收落本机剪贴板+本地历史。未真机验证 | 双机互同步 |
 | 语音/视频通话 | 信令 call.* + WebRTC 媒体轨（callActions 建 PC，H264 硬编/硬解 + PCM16，ICE 经 webrtc.iceServers）；接通前/8 秒无连接回退 call.sendMediaFrame JPEG/PCM 信令帧。未编译未真机验证 | 真机双机联调音质/延迟/回退 |
-| 协助远控 | 信令/授权/输入/标注 + 公网远控全接；已配对会话 WebRTC H264 媒体轨（被控 offer/主控 answer，输入优先 DataChannel ll-input/ll-pointer，本地复核权限门控），8 秒无连接/无帧回退 JPEG（remote.sendMediaFrame/frameLatest）；公网远控无 webrtc 信令、继续 JPEG。未编译未真机验证 | 真机联调帧率/权限/回退 |
+| 协助远控 | 信令/授权/输入/标注 + 公网远控全接；已配对会话 WebRTC H264 媒体轨（被控 offer/主控 answer，输入优先 DataChannel ll-input/ll-pointer，本地复核权限门控），编解码持续失败自恢复并界面/日志报错、8 秒无连接判定失败，均不回退 JPEG；公网远控无 webrtc 信令，画面不可用并如实报错。未编译未真机验证 | 真机联调帧率/权限/失败诊断 |
 | llrtc.h 签名对照 | LlRtcPeer 按契约 + llwebrtc ffi.rs 实现推定类型（event_cb NUL JSON、media_cb 九参、duration/sampleRate uint32），llrtc.h 落地后须逐项对照 | 头文件落地后 diff 本文件 C 调用 |
 | libllwebrtc.a 链接 | build.sh 四 target 同编 llwebrtc 并打 XCFramework；系统框架 VideoToolbox/CoreMedia/CoreVideo/AVFoundation 已在 Package.swift 与 project.yml 声明 | `./build.sh xcframework` + ld 报错核对 |
 | App 图标 | 现版 base64 源解码生成 AppIcon/AppIconMac，package.sh 自动解码 | 打包后看主屏/Dock 图标 |

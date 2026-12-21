@@ -58,7 +58,7 @@ enum ImageDownsampler {
         }
     }
 
-    /// 内存数据版（远控帧/通话视频帧 JPEG）：按调用方给的
+    /// 内存数据版（通话视频帧 JPEG 等）：按调用方给的
     /// key 缓存最新一帧即可，帧本身已是显示尺寸量级，
     /// 降采样上限只防异常大帧拖垮主线程。
     static func decode(data: Data, maxPixel: Int) -> CGImage? {
@@ -173,7 +173,8 @@ struct DownsampledImageView: View {
     }
 }
 
-/// JPEG 编码与缩放工具（截屏/摄像头帧上行共用）。
+/// JPEG 编码与缩放工具（通话摄像头帧 JPEG 上行用
+/// encode；被控截屏只用 scale 缩放后走 WebRTC H264）。
 /// 全部纯 CoreGraphics/ImageIO，双平台同代码；
 /// 调用方保证在后台队列执行，不占主线程。
 enum JPEGEncoder {

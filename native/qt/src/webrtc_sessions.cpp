@@ -9,15 +9,22 @@
 
 #include "engine.h"
 #include "llrtc_peer.h"
-#ifdef _WIN32
 #include "mf_h264.h"
-#endif
 
 namespace {
 constexpr int kConnectTimeoutMs = 8000;
 constexpr int kDisconnectGraceMs = 3000;
 const QString kInputLabel = QStringLiteral("ll-input");
 const QString kPointerLabel = QStringLiteral("ll-pointer");
+// 发送 codec 定版:Windows MF H264(对齐 iOS 主控期望,
+// 不依赖未打包的 libvpx.dll);Linux libvpx VP8 软编
+// (发行版系统库)。offer 偏好由 llwebrtc 按
+// sendVideoCodec 排第一(h264/vp8/vp9 全列)。
+#ifdef _WIN32
+const QString kSendVideoCodec = QStringLiteral("h264");
+#else
+const QString kSendVideoCodec = QStringLiteral("vp8");
+#endif
 } // namespace
 
 struct WebRtcSessions::RemoteSession {
@@ -26,9 +33,13 @@ struct WebRtcSessions::RemoteSession {
   LlRtcPeer *peer = nullptr;
   bool connected = false;
   bool gotVideo = false;
-  bool fallback = false;
-  bool jpegResumeRequested = false;
+  bool failed = false;
   bool i420UnsupportedLogged = false;
+  // WebRTC 视频首帧是否真投递成功(状态/诊断用)。
+  bool hostVideoSent = false;
+  int encodeFailStreak = 0;
+  int sendFailStreak = 0;
+  int noOutputStreak = 0;
   QTimer *watchdog = nullptr;
   QTimer *disconnectGrace = nullptr;
 };
@@ -39,6 +50,9 @@ struct WebRtcSessions::CallSession {
   LlRtcPeer *peer = nullptr;
   bool connected = false;
   bool mediaFallback = false;
+  bool videoSent = false;
+  int encodeFailStreak = 0;
+  int sendFailStreak = 0;
   QTimer *watchdog = nullptr;
 };
 
@@ -65,26 +79,11 @@ void WebRtcSessions::setCallStatus(const QString &text) {
 }
 
 bool WebRtcSessions::remoteWebRtcActive() const {
-  return remote_ != nullptr && remote_->connected && !remote_->fallback;
+  return remote_ != nullptr && remote_->connected && !remote_->failed;
 }
 
 bool WebRtcSessions::callWebRtcConnected() const {
   return call_ != nullptr && call_->connected && !call_->mediaFallback;
-}
-
-bool WebRtcSessions::shouldSendRemoteJpeg() const {
-  if (remote_ == nullptr || remote_->role != QStringLiteral("host"))
-    return true;
-  return !remote_->connected || remote_->fallback ||
-         remote_->jpegResumeRequested;
-}
-
-bool WebRtcSessions::shouldPollRemoteJpeg() const {
-  if (remote_ == nullptr ||
-      remote_->role != QStringLiteral("controller"))
-    return true;
-  return remote_->fallback ||
-         !(remote_->connected && remote_->gotVideo);
 }
 
 QJsonArray WebRtcSessions::fetchIceServers(const QString &scene) {
@@ -130,7 +129,8 @@ void WebRtcSessions::syncRemote(const QString &state, const QString &role,
   if (!active) {
     if (publicHostActive && remote_ == nullptr) {
       setRemoteStatus(QStringLiteral(
-          "公网临时协助走 JPEG 帧通道(WebRTC 信令需配对会话)"));
+          "公网临时协助暂无 WebRTC 画面:信令需配对会话,"
+          "远控画面只走 WebRTC(无 JPEG 回退)"));
     } else if (!publicHostActive &&
                remoteStatus_.startsWith(QStringLiteral("公网"))) {
       setRemoteStatus(QString());
@@ -140,7 +140,7 @@ void WebRtcSessions::syncRemote(const QString &state, const QString &role,
   }
   if (remote_ != nullptr && remote_->peerId == peerId &&
       remote_->role == role)
-    return; // 已在尝试/已连通/已回退,本会话内不重试
+    return; // 已在尝试/已连通/已失败,本会话内不重试
   stopRemote(QStringLiteral("会话切换"));
   auto *session = new RemoteSession;
   session->peerId = peerId;
@@ -154,9 +154,9 @@ void WebRtcSessions::startRemotePeer(RemoteSession *session) {
   config.iceServers = fetchIceServers(QStringLiteral("远控"));
   config.dataChannels = true;
   if (session->role == QStringLiteral("host")) {
-    // 被控 VP8 软编(I420 上行);libvpx 缺失时 send 报错
-    // 回退 JPEG 并在 UI/日志标注。
-    config.sendVideoCodec = QStringLiteral("vp8");
+    // Windows MF H264 / Linux VP8 软编(见 kSendVideoCodec);
+    // 编码不可用时 onCaptureImage 明确报错,不回退 JPEG。
+    config.sendVideoCodec = kSendVideoCodec;
     config.recvVideo = false;
   } else {
     config.sendVideoCodec = QStringLiteral("none");
@@ -177,7 +177,7 @@ void WebRtcSessions::startRemotePeer(RemoteSession *session) {
           });
   QString err;
   if (!peer->create(config, &err)) {
-    fallbackRemote(session, QStringLiteral("WebRTC 不可用:%1").arg(err));
+    failRemote(session, QStringLiteral("WebRTC 不可用:%1").arg(err));
     return;
   }
   setRemoteStatus(session->role == QStringLiteral("host")
@@ -188,8 +188,8 @@ void WebRtcSessions::startRemotePeer(RemoteSession *session) {
   session->watchdog = new QTimer(this);
   session->watchdog->setSingleShot(true);
   connect(session->watchdog, &QTimer::timeout, this, [this, session] {
-    if (remote_ == session && !session->connected && !session->fallback)
-      fallbackRemote(session,
+    if (remote_ == session && !session->connected && !session->failed)
+      failRemote(session,
                      QStringLiteral("8 秒内未连通(ICE 候选不通或对端未响应)"));
   });
   session->watchdog->start(kConnectTimeoutMs);
@@ -198,7 +198,7 @@ void WebRtcSessions::startRemotePeer(RemoteSession *session) {
     QString offerErr;
     const QString offer = peer->createOffer(&offerErr);
     if (offer.isEmpty()) {
-      fallbackRemote(session,
+      failRemote(session,
                      QStringLiteral("createOffer 失败:%1").arg(offerErr));
       return;
     }
@@ -219,7 +219,7 @@ void WebRtcSessions::sendRemoteSignal(RemoteSession *session,
                                       const QString &method,
                                       const QJsonObject &fields,
                                       int attempt) {
-  if (remote_ != session || session->fallback)
+  if (remote_ != session || session->failed)
     return;
   QString err;
   engine_->call(method, fields, &err);
@@ -270,26 +270,31 @@ void WebRtcSessions::onRemoteEvent(RemoteSession *session,
           session->watchdog->stop();
         setRemoteStatus(
             session->role == QStringLiteral("host")
-                ? QStringLiteral("WebRTC 已连通 · VP8 软编传输中")
+                ? QStringLiteral("WebRTC 已连通 · %1 编码传输中"
+                                 "(等待首帧投递)")
+                      .arg(kSendVideoCodec.toUpper())
                 : QStringLiteral("WebRTC 已连通 · 等待首帧画面…"));
+        if (session->role == QStringLiteral("host") &&
+            remoteEncoder_ != nullptr)
+          remoteEncoder_->requestKeyframe();
         if (session->role == QStringLiteral("controller")) {
           QTimer::singleShot(kConnectTimeoutMs, this, [this, session] {
             if (remote_ == session && session->connected &&
-                !session->gotVideo && !session->fallback)
-              fallbackRemote(session,
+                !session->gotVideo && !session->failed)
+              failRemote(session,
                              QStringLiteral("WebRTC 已连通但 8 秒无画面帧"));
           });
         }
       }
     } else if (state == QStringLiteral("disconnected")) {
-      if (session->connected && !session->fallback) {
+      if (session->connected && !session->failed) {
         if (session->disconnectGrace == nullptr) {
           session->disconnectGrace = new QTimer(this);
           session->disconnectGrace->setSingleShot(true);
           connect(session->disconnectGrace, &QTimer::timeout, this,
                   [this, session] {
-                    if (remote_ == session && !session->fallback)
-                      fallbackRemote(
+                    if (remote_ == session && !session->failed)
+                      failRemote(
                           session,
                           QStringLiteral("WebRTC 连接中断(disconnected)"));
                   });
@@ -298,8 +303,8 @@ void WebRtcSessions::onRemoteEvent(RemoteSession *session,
       }
     } else if (state == QStringLiteral("failed") ||
                state == QStringLiteral("closed")) {
-      if (!session->fallback)
-        fallbackRemote(session,
+      if (!session->failed)
+        failRemote(session,
                        QStringLiteral("WebRTC 连接%1").arg(state));
     }
   } else if (type == QStringLiteral("dataChannel")) {
@@ -319,11 +324,10 @@ void WebRtcSessions::onRemoteEvent(RemoteSession *session,
       return;
     if (input.value(QStringLiteral("kind")).toString() ==
         QStringLiteral("fallbackRequest")) {
-      session->jpegResumeRequested = true;
-      setRemoteStatus(
-          QStringLiteral("对方要求回退 JPEG 画面(WebRTC 输入通道保留)"));
-      emit logMessage(
-          QStringLiteral("主控要求回退 JPEG 画面,已恢复 JPEG 上行"));
+      // 旧版对端请求 JPEG 回退:已删除该功能,明确忽略并
+      // 记录,画面继续只走 WebRTC。
+      emit logMessage(QStringLiteral(
+          "对方请求 JPEG 回退:该功能已删除,忽略(画面只走 WebRTC)"));
       return;
     }
     emit inputReceived(input);
@@ -341,7 +345,7 @@ void WebRtcSessions::onRemoteEvent(RemoteSession *session,
 void WebRtcSessions::onRemoteMedia(RemoteSession *session, int kind,
                                    int codec, bool /*keyframe*/, int width,
                                    int height, const QByteArray &data) {
-  if (remote_ != session || session->fallback)
+  if (remote_ != session || session->failed)
     return;
   if (kind == 2) { // I420(VP8/VP9 软解)
     const QImage image = i420ToImage(data, width, height);
@@ -350,7 +354,7 @@ void WebRtcSessions::onRemoteMedia(RemoteSession *session, int kind,
     if (!session->gotVideo) {
       session->gotVideo = true;
       setRemoteStatus(QStringLiteral("WebRTC 已连通 · 画面传输中"));
-      emit logMessage(QStringLiteral("远控 WebRTC 首帧到达,停 JPEG 拉帧"));
+      emit logMessage(QStringLiteral("远控 WebRTC 首帧到达"));
     }
     emit remoteFrameReady(image);
     return;
@@ -359,64 +363,43 @@ void WebRtcSessions::onRemoteMedia(RemoteSession *session, int kind,
     return;
   if (codec != 0) {
     // VP8/VP9 样本后紧随 I420(decodeVp8),样本丢弃;
-    // libvpx 缺失无 I420 时 8 秒无画面看门狗回退。
+    // libvpx 缺失无 I420 时 8 秒无画面看门狗报错。
     return;
   }
-  // H264 编码样本:Windows MF 硬解;Linux 无解码器,
-  // 发 fallbackRequest 让被控恢复 JPEG,本地回退拉帧
-  // (PC 保留,输入仍走 DataChannel)。
+  // H264 编码样本:Windows MF 硬解;Linux 无解码器时
+  // 明确失败报错(远控画面只走 WebRTC,无 JPEG 回退)。
 #ifdef _WIN32
   if (remoteDecoder_ == nullptr) {
     remoteDecoder_ = new MfH264Decoder;
     const QString error = remoteDecoder_->start(
         width > 0 ? width : 1280, height > 0 ? height : 720);
     if (!error.isEmpty()) {
-      emit logMessage(error + QStringLiteral(",远控画面回退 JPEG"));
-      delete remoteDecoder_;
-      remoteDecoder_ = nullptr;
-      session->peer->sendData(
-          kInputLabel,
-          QByteArrayLiteral("{\"kind\":\"fallbackRequest\"}"));
-      session->fallback = true;
-      setRemoteStatus(QStringLiteral(
-          "H264 硬解不可用,已回退 JPEG 画面(WebRTC 输入保留)"));
+      failRemote(session,
+                 QStringLiteral("H264 硬解不可用:%1").arg(error));
       return;
     }
   }
   QImage image;
   const QString error = remoteDecoder_->feed(data, &image);
   if (!error.isEmpty()) {
-    emit logMessage(error + QStringLiteral(",远控画面回退 JPEG"));
-    session->peer->sendData(
-        kInputLabel, QByteArrayLiteral("{\"kind\":\"fallbackRequest\"}"));
-    session->fallback = true;
-    setRemoteStatus(QStringLiteral(
-        "H264 硬解出错,已回退 JPEG 画面(WebRTC 输入保留)"));
+    failRemote(session,
+               QStringLiteral("H264 硬解出错:%1").arg(error));
     return;
   }
   if (!image.isNull()) {
     if (!session->gotVideo) {
       session->gotVideo = true;
       setRemoteStatus(QStringLiteral("WebRTC 已连通 · H264 硬解画面中"));
-      emit logMessage(QStringLiteral("远控 WebRTC 首帧到达,停 JPEG 拉帧"));
+      emit logMessage(QStringLiteral("远控 WebRTC 首帧到达"));
     }
     emit remoteFrameReady(image);
   }
 #else
   Q_UNUSED(width);
   Q_UNUSED(height);
-  if (!session->fallback) {
-    session->fallback = true;
-    const bool sent = session->peer->sendData(
-        kInputLabel, QByteArrayLiteral("{\"kind\":\"fallbackRequest\"}"));
-    setRemoteStatus(QStringLiteral(
-        "对方 H264 画面本机无解码器(Linux 未接),已回退 JPEG"
-        "画面(WebRTC 输入保留)"));
-    emit logMessage(QStringLiteral(
-        "收到 H264 画面但 Linux 无解码器,已%1被控恢复 JPEG 上行")
-                        .arg(sent ? QStringLiteral("通知")
-                                  : QStringLiteral("尝试通知(通道未开)")));
-  }
+  failRemote(session,
+             QStringLiteral("对方 H264 画面本机无解码器"
+                            "(Linux 未接 H264 解码)"));
 #endif
 }
 
@@ -436,7 +419,7 @@ void WebRtcSessions::handleRemoteSignal(const QJsonObject &event) {
       pendingRemoteSignals_.push_back(event);
     return;
   }
-  if (session->fallback)
+  if (session->failed)
     return;
   LlRtcPeer *peer = session->peer;
   QString err;
@@ -445,14 +428,14 @@ void WebRtcSessions::handleRemoteSignal(const QJsonObject &event) {
       return;
     if (!peer->setRemoteDescription(
             event.value(QStringLiteral("sdp")).toString(), true, &err)) {
-      fallbackRemote(session,
+      failRemote(session,
                      QStringLiteral("setRemoteDescription(offer) 失败:%1")
                          .arg(err));
       return;
     }
     const QString answer = peer->createAnswer(&err);
     if (answer.isEmpty()) {
-      fallbackRemote(session,
+      failRemote(session,
                      QStringLiteral("createAnswer 失败:%1").arg(err));
       return;
     }
@@ -463,7 +446,7 @@ void WebRtcSessions::handleRemoteSignal(const QJsonObject &event) {
       return;
     if (!peer->setRemoteDescription(
             event.value(QStringLiteral("sdp")).toString(), false, &err))
-      fallbackRemote(session,
+      failRemote(session,
                      QStringLiteral("setRemoteDescription(answer) 失败:%1")
                          .arg(err));
   } else if (type == QStringLiteral("remoteWebRtcIce")) {
@@ -474,7 +457,7 @@ void WebRtcSessions::handleRemoteSignal(const QJsonObject &event) {
   } else if (type == QStringLiteral("remoteWebRtcBye")) {
     const QString reason =
         event.value(QStringLiteral("reason")).toString();
-    fallbackRemote(session,
+    failRemote(session,
                    QStringLiteral("对方已关闭 WebRTC%1")
                        .arg(reason.isEmpty()
                                 ? QString()
@@ -483,16 +466,21 @@ void WebRtcSessions::handleRemoteSignal(const QJsonObject &event) {
   }
 }
 
-void WebRtcSessions::fallbackRemote(RemoteSession *session,
+void WebRtcSessions::failRemote(RemoteSession *session,
                                     const QString &reason, bool sendBye) {
-  if (remote_ != session || session->fallback)
+  if (remote_ != session || session->failed)
     return;
-  session->fallback = true;
+  session->failed = true;
   session->connected = false;
   if (session->watchdog != nullptr)
     session->watchdog->stop();
   if (session->disconnectGrace != nullptr)
     session->disconnectGrace->stop();
+  if (remoteEncoder_ != nullptr) {
+    remoteEncoder_->stop();
+    delete remoteEncoder_;
+    remoteEncoder_ = nullptr;
+  }
 #ifdef _WIN32
   if (remoteDecoder_ != nullptr) {
     remoteDecoder_->stop();
@@ -500,9 +488,10 @@ void WebRtcSessions::fallbackRemote(RemoteSession *session,
     remoteDecoder_ = nullptr;
   }
 #endif
-  setRemoteStatus(QStringLiteral("WebRTC 未连通:%1 · 已回退 JPEG 帧通道")
-                      .arg(reason));
-  emit logMessage(QStringLiteral("远控 WebRTC 回退 JPEG:%1").arg(reason));
+  // 远控画面只走 WebRTC:失败即明确诊断上屏,不回退 JPEG。
+  setRemoteStatus(QStringLiteral("远控画面不可用:%1").arg(reason));
+  emit logMessage(
+      QStringLiteral("远控 WebRTC 失败(无 JPEG 回退):%1").arg(reason));
   if (sendBye) {
     QString err;
     engine_->call(QStringLiteral("remote.webrtcBye"),
@@ -529,6 +518,11 @@ void WebRtcSessions::stopRemote(const QString &reason) {
     session->peer->close();
     session->peer->deleteLater();
   }
+  if (remoteEncoder_ != nullptr) {
+    remoteEncoder_->stop();
+    delete remoteEncoder_;
+    remoteEncoder_ = nullptr;
+  }
 #ifdef _WIN32
   if (remoteDecoder_ != nullptr) {
     remoteDecoder_->stop();
@@ -542,16 +536,79 @@ void WebRtcSessions::stopRemote(const QString &reason) {
   qDebug() << "远控 WebRTC 会话停止:" << reason;
 }
 
-void WebRtcSessions::onCaptureImage(const QImage &image, int durationMs) {
+bool WebRtcSessions::onCaptureImage(const QImage &image,
+                                    int durationMs) {
   RemoteSession *session = remote_;
   if (session == nullptr || session->role != QStringLiteral("host") ||
-      session->fallback || session->jpegResumeRequested ||
+      session->failed ||
       session->peer == nullptr)
-    return;
+    return false;
   int width = 0, height = 0;
   const QByteArray i420 = imageToI420(image, &width, &height);
   if (i420.isEmpty())
-    return;
+    return false;
+#ifdef _WIN32
+  // Windows:MF H264 编码 -> sendVideo(codec=0)。不再走
+  // libvpx VP8(安装包未带 libvpx.dll,恒 UNSUPPORTED)。
+  if (remoteEncoder_ == nullptr) {
+    remoteEncoder_ = new MfH264Encoder;
+    const int fps = durationMs > 0 ? qBound(1, 1000 / durationMs, 30)
+                                   : 10;
+    const QString error =
+        remoteEncoder_->start(width, height, fps, 0);
+    if (!error.isEmpty()) {
+      failRemote(session,
+                     QStringLiteral("MF H264 编码不可用:%1").arg(error));
+      return false;
+    }
+    emit logMessage(QStringLiteral("远控 H264 编码后端:%1")
+                        .arg(remoteEncoder_->backendName()));
+  }
+  QByteArray annexB;
+  bool keyframe = false;
+  const QString encodeError = remoteEncoder_->encodeI420(
+      i420, width, height, durationMs, &annexB, &keyframe);
+  if (!encodeError.isEmpty()) {
+    if (++session->encodeFailStreak >= 3)
+      failRemote(
+          session,
+          QStringLiteral("MF H264 编码连续失败:%1").arg(encodeError));
+    return false;
+  }
+  session->encodeFailStreak = 0;
+  if (annexB.isEmpty()) {
+    // 异步硬件 MFT 缓冲中;连通后长期无输出(>约 6 秒)
+    // 判定后端假死,明确失败报错。
+    if (session->connected && !session->hostVideoSent &&
+        ++session->noOutputStreak > 60)
+      failRemote(session,
+                     QStringLiteral("MF H264 编码器连通后长期无输出"));
+    return false;
+  }
+  session->noOutputStreak = 0;
+  QString err;
+  if (session->peer->sendVideo(0, annexB, durationMs, &err)) {
+    session->sendFailStreak = 0;
+    if (!session->hostVideoSent) {
+      session->hostVideoSent = true;
+      setRemoteStatus(
+          QStringLiteral("WebRTC 已连通 · H264 画面传输中(%1)")
+              .arg(remoteEncoder_->backendName()));
+      emit logMessage(
+          QStringLiteral("远控 WebRTC 首帧已投递"));
+    }
+    return true;
+  }
+  // rc=-2:协商未完成(建连期正常)或协商结果不是
+  // H264(对端只支持 VP8 等)。连通后持续失败判定
+  // codec 不符并明确报错,不无限 0 帧。
+  if (session->connected && ++session->sendFailStreak > 50)
+    failRemote(
+        session,
+        QStringLiteral("H264 帧持续投递失败(协商 codec 可能不符):%1")
+            .arg(err));
+  return false;
+#else
   QString err;
   if (!session->peer->sendVideoI420(i420, width, height, durationMs,
                                     &err)) {
@@ -560,17 +617,25 @@ void WebRtcSessions::onCaptureImage(const QImage &image, int durationMs) {
     if (err.contains(QStringLiteral("rc=-4")) &&
         !session->i420UnsupportedLogged) {
       session->i420UnsupportedLogged = true;
-      fallbackRemote(session,
+      failRemote(session,
                      QStringLiteral("VP8 软编不可用(libvpx 缺失):%1")
                          .arg(err));
     }
+    return false;
   }
+  if (!session->hostVideoSent) {
+    session->hostVideoSent = true;
+    emit logMessage(
+        QStringLiteral("远控 WebRTC 首帧已投递"));
+  }
+  return true;
+#endif
 }
 
 bool WebRtcSessions::sendRemoteInput(const QJsonObject &event) {
   RemoteSession *session = remote_;
-  // 解码回退(session->fallback 但 PC 未关)时输入仍走 DC;
-  // 真回退 fallbackRemote 已关 PC(peer=null)自然落回信令。
+  // WebRTC 失败时 failRemote 已关 PC(peer=null),输入
+  // 落回信令通道;画面无回退,状态已明确报错。
   if (session == nullptr ||
       session->role != QStringLiteral("controller") ||
       !session->connected || session->peer == nullptr)
@@ -679,7 +744,7 @@ void WebRtcSessions::startCallPeer(qint64 generation,
 
   LlRtcPeer::Config config;
   config.iceServers = fetchIceServers(QStringLiteral("通话"));
-  config.sendVideoCodec = QStringLiteral("vp8");
+  config.sendVideoCodec = kSendVideoCodec;
   config.recvVideo = true;
   config.sendAudio = true;
   config.recvAudio = true;
@@ -759,6 +824,8 @@ void WebRtcSessions::onCallEvent(CallSession *session,
         session->mediaFallback = false;
         if (session->watchdog != nullptr)
           session->watchdog->stop();
+        if (callEncoder_ != nullptr)
+          callEncoder_->requestKeyframe();
         setCallStatus(QStringLiteral("WebRTC 已连通 · 音视频传输中"));
       }
     } else if (state == QStringLiteral("failed")) {
@@ -876,6 +943,11 @@ void WebRtcSessions::stopCall(const QString &reason) {
     session->peer->close();
     session->peer->deleteLater();
   }
+  if (callEncoder_ != nullptr) {
+    callEncoder_->stop();
+    delete callEncoder_;
+    callEncoder_ = nullptr;
+  }
 #ifdef _WIN32
   if (callDecoder_ != nullptr) {
     callDecoder_->stop();
@@ -898,6 +970,47 @@ bool WebRtcSessions::onCameraImage(const QImage &image) {
   const QByteArray i420 = imageToI420(image, &width, &height);
   if (i420.isEmpty())
     return false;
+#ifdef _WIN32
+  // Windows:MF H264(对齐 iOS 通话 H264 期望),不走 libvpx。
+  if (callEncoder_ == nullptr) {
+    callEncoder_ = new MfH264Encoder;
+    const QString error = callEncoder_->start(width, height, 10, 0);
+    if (!error.isEmpty()) {
+      fallbackCallMedia(
+          session,
+          QStringLiteral("MF H264 编码不可用:%1").arg(error));
+      return false;
+    }
+    emit logMessage(QStringLiteral("通话 H264 编码后端:%1")
+                        .arg(callEncoder_->backendName()));
+  }
+  QByteArray annexB;
+  bool keyframe = false;
+  const QString encodeError = callEncoder_->encodeI420(
+      i420, width, height, 100, &annexB, &keyframe);
+  if (!encodeError.isEmpty()) {
+    if (++session->encodeFailStreak >= 3)
+      fallbackCallMedia(
+          session,
+          QStringLiteral("MF H264 编码连续失败:%1").arg(encodeError));
+    return false;
+  }
+  session->encodeFailStreak = 0;
+  if (annexB.isEmpty())
+    return false; // 异步缓冲中,本帧走 JPEG 保底
+  QString err;
+  if (session->peer->sendVideo(0, annexB, 100, &err)) {
+    session->sendFailStreak = 0;
+    session->videoSent = true;
+    return true;
+  }
+  if (++session->sendFailStreak > 50)
+    fallbackCallMedia(
+        session,
+        QStringLiteral("H264 帧持续投递失败(协商 codec 可能不符):%1")
+            .arg(err));
+  return false;
+#else
   QString err;
   if (!session->peer->sendVideoI420(i420, width, height, 100, &err)) {
     if (err.contains(QStringLiteral("rc=-4")))
@@ -906,7 +1019,9 @@ bool WebRtcSessions::onCameraImage(const QImage &image) {
           QStringLiteral("VP8 软编不可用(libvpx 缺失):%1").arg(err));
     return false;
   }
+  session->videoSent = true;
   return true;
+#endif
 }
 
 bool WebRtcSessions::sendCallAudio(const QByteArray &pcm16Le) {

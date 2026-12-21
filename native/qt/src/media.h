@@ -1,14 +1,14 @@
 #pragma once
 // 真实媒体采集(Qt 壳):
 // - ScreenCapture:QScreen::grabWindow 截屏 -> 降采样 ->
-//   双路:WebRTC I420/VP8(WebRtcSessions)与 JPEG
-//   (Engine::remoteSendMediaFrame,主控 frameLatest
-//   取帧);WebRTC 真连通后停 JPEG。Wayland 下
+//   WebRTC I420(Windows MF H264/Linux VP8,
+//   WebRtcSessions);远控画面只走 WebRTC,JPEG 回退
+//   已删除,失败状态如实显示诊断。Wayland 下
 //   grabWindow 可能返回空图,如实报错进 status。
 // - CallMedia:Qt Multimedia 可用时 QAudioSource 采 PCM16
 //   16k 单声道、QCamera+QVideoSink 取帧;WebRTC 连通前
 //   走 call.sendMediaFrame(pcm16/jpeg),连通后走 PC
-//   (PCM/VP8)。QAudioSink 播放对端音频。构建未带
+//   (PCM/H264|VP8)。QAudioSink 播放对端音频。构建未带
 //   Multimedia 时同 API 桩,status 如实标注不可用。
 #include <QImage>
 #include <QObject>
@@ -24,15 +24,15 @@ class ScreenCapture : public QObject {
   Q_OBJECT
 public:
   explicit ScreenCapture(Engine *engine, QObject *parent = nullptr);
-  // WebRTC 会话总控:截屏帧先喂 I420/VP8,真连通后停 JPEG。
+  // WebRTC 会话总控:截屏帧喂 I420 编码上行。
   void setWebRtc(WebRtcSessions *webrtc) { webrtc_ = webrtc; }
   void setConfig(int maxWidth, int maxHeight, int fps);
   void start();
   void stop();
   bool isCapturing() const { return timer_.isActive(); }
   QString status() const { return status_; }
-  // sent=已真投递到对端帧数(delivered),failed=截屏/编码/
-  // 投递任一环节失败帧数;协助页与被控窗据此显示诊断,
+  // sent=WebRTC 真投递帧数,failed=截屏失败帧数;
+  // 协助页与被控窗据此显示诊断,
   // 不再只报「共享中」掩盖未投递。
   qint64 sentFrames() const { return sent_; }
   qint64 failedFrames() const { return failed_; }
@@ -46,7 +46,6 @@ private:
   QTimer timer_;
   int maxWidth_ = 1280;
   int maxHeight_ = 720;
-  qint64 sequence_ = 0;
   qint64 sent_ = 0;
   qint64 failed_ = 0;
   qint64 consecutiveFailures_ = 0;

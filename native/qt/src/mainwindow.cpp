@@ -495,7 +495,7 @@ void MainWindow::pollEvents() {
       continue;
     }
     if (type == QStringLiteral("remoteMediaFrame"))
-      continue; // 主控画面走 frameLatest 拉取,不重复渲染
+      continue; // 远控画面只走 WebRTC,忽略旧帧通道事件
     // 通话事件:来电非模态弹窗(此前 QMessageBox::question
     // 模态阻塞 poll 循环,后续事件/进度全被堵住);结束带
     // reason 明示失败原因。状态回放见 syncCallRemoteState。
@@ -3662,7 +3662,8 @@ QWidget *MainWindow::buildAssist() {
 // 壳真调用 remote.request/respond/end/sendInput,内核返回
 // 错误就如实进日志+提示,绝不假装已发出;事件经
 // engine.pollEvents 的 module=remote 回来(见 pollEvents)。
-// 画面媒体:被控截屏 JPEG 上行,主控 frameLatest 拉帧显示。
+// 画面媒体:被控截屏经 WebRTC 上行(Windows MF H264/
+// Linux VP8),主控 WebRTC 解码显示;无 JPEG 回退。
 void MainWindow::remoteLog(const QString &text) {
   remoteLog_.push_back(
       QStringLiteral("%1  %2")
@@ -3814,7 +3815,7 @@ void MainWindow::remoteRespond(bool accept) {
   refreshAll();
   showPage(4);
   if (accept) {
-    // 被控真实采集:截屏 JPEG 帧上行(状态见被控窗口)。
+    // 被控真实采集:截屏经 WebRTC 上行(状态见被控窗口)。
     screenCapture_->start();
     showRemoteWindow();
   }
@@ -3823,9 +3824,6 @@ void MainWindow::remoteRespond(bool accept) {
 void MainWindow::remoteEnd() {
   webrtc_->stopRemote(QStringLiteral("本机断开协助"));
   screenCapture_->stop();
-  QString frameErr;
-  engine_->call(QStringLiteral("remote.frameStop"),
-                QJsonObject{{"peerId", remotePeerId_}}, &frameErr);
   QString err;
   engine_->call(QStringLiteral("remote.end"),
                 QJsonObject{{"peerId", remotePeerId_}}, &err);

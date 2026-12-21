@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 # 正式版定版 3.1.0(四端统一;发版只改这一处,经 LL_APP_VERSION
 # 注入 main/about 与 packaging 脚本读取)。
-project(littlelaw-qt VERSION 3.1.0 LANGUAGES CXX)
+project(littlelaw-qt VERSION 3.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,7 +60,7 @@ endif()
 # -DLLWEBRTC_LIB=/path 覆盖。CI workflow 只构建 llcore,
 # 故此处缺失时在配置期 cargo build -p llwebrtc 兜底
 # (profile 与 LLCORE_LIB 路径一致);仍产不出则警告降级
-# 为不可用桩(远控/通话回退 JPEG),不挡整包构建。
+# 为不可用桩(远控明确报错/通话回退帧通道),不挡整包。
 if(WIN32)
   set(LLWEBRTC_LIB_DEFAULT "${LLCORE_LIB_DIR}/llwebrtc.dll.lib")
   set(LLWEBRTC_RUNTIME_DEFAULT "${LLCORE_LIB_DIR}/llwebrtc.dll")
@@ -107,7 +107,7 @@ if(NOT EXISTS "${LLWEBRTC_LIB}" AND LLWEBRTC_BUILD)
     if(NOT LLWEBRTC_CARGO_RESULT EQUAL 0)
       message(WARNING
         "cargo build -p llwebrtc 失败(${LLWEBRTC_CARGO_RESULT}),"
-        "WebRTC 降级为不可用桩,远控/通话回退 JPEG")
+        "WebRTC 降级为不可用桩,远控报错/通话回退帧通道")
     endif()
   else()
     message(WARNING
@@ -125,7 +125,7 @@ endif()
 # 链接库与运行时库必须都在才算可用:Windows 若只有
 # llwebrtc.dll.lib 而 llwebrtc.dll 缺失,链上 exe 也随包
 # 带不走 DLL,冒烟/用户机直接 0xC0000135 起不来——
-# 宁可降级不可用桩回退 JPEG,不打包坏 exe。
+# 宁可降级不可用桩明确报错,不打包坏 exe。
 if(EXISTS "${LLWEBRTC_LIB}" AND EXISTS "${LLWEBRTC_RUNTIME_LIB}")
   set(LL_HAVE_LLWEBRTC ON)
   message(STATUS "llwebrtc 已链接:${LLWEBRTC_LIB}")
@@ -133,8 +133,8 @@ else()
   set(LL_HAVE_LLWEBRTC OFF)
   message(WARNING
     "缺 llwebrtc(链接库 ${LLWEBRTC_LIB} / 运行时 "
-    "${LLWEBRTC_RUNTIME_LIB}):WebRTC 编为不可用桩,远控/"
-    "通话回退 JPEG 帧通道。先 cd ${LL_NATIVE_DIR} && "
+    "${LLWEBRTC_RUNTIME_LIB}):WebRTC 编为不可用桩,远控"
+    "明确报错/通话回退帧通道。先 cd ${LL_NATIVE_DIR} && "
     "cargo build -p llwebrtc,或 -DLLWEBRTC_LIB= 指定路径。")
 endif()
 
@@ -146,6 +146,8 @@ set(LL_QT_SOURCES
   src/media.cpp
   src/llrtc_peer.cpp
   src/webrtc_sessions.cpp
+  src/mf_h264.cpp
+  src/mf_h264.h
   src/input_inject.cpp
   src/media.h
   src/llrtc_peer.h
@@ -193,7 +195,7 @@ if(LL_HAVE_LLWEBRTC)
   target_link_libraries(littlelaw-qt PRIVATE "${LLWEBRTC_LIB}")
 endif()
 if(WIN32)
-  # Media Foundation H264 硬解(mf_h264.cpp)+ 输入注入
+  # Media Foundation H264 硬解/硬编(mf_h264.cpp)+ 输入注入
   # (input_inject.cpp SendInput)。库对应关系:
   # mfplat=MFStartup/MFShutdown/MFCreateMediaType/
   # MFCreateSample/MFCreateMemoryBuffer(本壳用到的 MF 函数
@@ -207,17 +209,20 @@ if(WIN32)
   # Stabilization MFT 页同述 wmcodecdsp.h 须链此库),
   # ole32=CoCreateInstance/CoInitializeEx,user32=SendInput/
   # VkKeyScanW(后两者虽在 MSVC 默认库里,显式链防配置差异)。
-  target_sources(littlelaw-qt PRIVATE src/mf_h264.cpp src/mf_h264.h)
+  # mf_h264.cpp 已在 LL_QT_SOURCES(非 Windows 编为不可用桩);
+  # Windows 真实现含 H264 硬解 + 硬编(硬件 MFT 优先、
+  # CMSH264EncoderMFT 兜底,CLSID 同在 wmcodecdspuuid)。
+  # oleaut32=VariantInit/VariantClear(ICodecAPI 参数)。
   target_link_libraries(littlelaw-qt PRIVATE
-    mfplat mfuuid strmiids wmcodecdspuuid ole32 user32)
+    mfplat mfuuid strmiids wmcodecdspuuid ole32 oleaut32 user32)
   if(MSVC)
     # mfplat.dll 延迟加载:Windows Server(未装 Media
     # Foundation 角色功能)/N 版(无 Media Feature Pack)没有
     # mfplat.dll,硬导入会让 exe 在 loader 阶段就起不来
     # (0xC0000135/缺 DLL 模态框,CI Server runner 冒烟同理),
-    # 远控/通话的 JPEG 回退根本没机会跑。延迟加载后首次
+    # 远控/通话的失败诊断根本没机会跑。延迟加载后首次
     # MFStartup 才触发加载,mf_h264.cpp 以 SEH 捕获缺失并
-    # 如实报错回退 JPEG。delayimp.lib 是延迟加载 helper。
+    # 如实报错。delayimp.lib 是延迟加载 helper。
     target_link_libraries(littlelaw-qt PRIVATE delayimp)
     target_link_options(littlelaw-qt PRIVATE "/DELAYLOAD:mfplat.dll")
   endif()

@@ -39,7 +39,8 @@ target_link_libraries(llcore_jni PRIVATE "-l:libllcore.so" ${log-lib})
 # llwebrtc(WebRTC PeerConnection,3.1.0):build.sh 用
 # cargo-ndk 产出 libllwebrtc.so 到 jniLibs/<abi>/,SONAME
 # 已打,与 llcore 同法 -l: 记文件名。缺失时不挡构建:
-# llrtc_jni.cpp 编为不可用桩,运行时如实回退 JPEG
+# llrtc_jni.cpp 编为不可用桩,运行时远控如实失败(无 JPEG
+# 回退)、通话回退帧通道
 # (先跑 ./build.sh --core-only 产出真库)。
 set(LLWEBRTC_SO "${CMAKE_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libllwebrtc.so")
 if(EXISTS "${LLWEBRTC_SO}")
@@ -48,6 +49,6 @@ if(EXISTS "${LLWEBRTC_SO}")
     message(STATUS "llwebrtc 已链接:${LLWEBRTC_SO}")
 else()
     message(WARNING
-        "缺 ${LLWEBRTC_SO}:WebRTC 桥编为不可用桩,远控/通话"
-        "回退 JPEG 帧通道。先执行 ./build.sh --core-only。")
+        "缺 ${LLWEBRTC_SO}:WebRTC 桥编为不可用桩,远控将如实"
+        "失败(无 JPEG 回退)、通话回退帧通道。先执行 ./build.sh --core-only。")
 endif()

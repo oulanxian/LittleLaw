@@ -66,17 +66,7 @@ public:
   QJsonObject call(const QString &method, const QJsonObject &fields = {},
                    QString *error = nullptr);
 
-  // ---- 媒体帧上行(内核自动投递,壳只喂已编码帧) ----
-  // 被控截屏 JPEG -> remote.sendMediaFrame{codec:"jpeg",
-  // keyframe,sequence,width,height,payloadBase64};主控经
-  // remote.frameLatest 取 jpeg。返回空串=已真投递到对端
-  // (outcome.delivered=true),否则 droppedReason/未投递原因。
-  // 只看 sent 会假成功:帧进了内核但直连/中转都送不出去时
-  // sent=true 而 delivered=false,界面曾报「共享中」却无画面。
-  // transportOut 非空时回填投递通道 direct/relay/undelivered。
-  QString remoteSendMediaFrame(const QByteArray &jpeg, int width,
-                               int height, qint64 sequence,
-                               QString *transportOut = nullptr);
+  // ---- 通话媒体帧上行(远控画面只走 WebRTC,无 JPEG 帧通道) ----
   // 通话帧 -> call.sendMediaFrame{kind,codec,payloadBase64}
   // (音频 pcm16 16k 单声道,视频 jpeg);对端收
   // callMediaFrame 事件。返回空串=已真投递,否则原因
@@ -91,7 +81,7 @@ public:
   // 在 pollEvents 里喂 PC。被控发 offer、主控 answer。
   // 返回空串=已入队投递,否则内核拒绝原因(无活动会话/
   // 角色不符等)。PC 本体在 WebRtcSessions(llwebrtc),
-  // 8 秒未连通回退 JPEG 帧通道。
+  // 8 秒未连通明确失败诊断(无 JPEG 回退)。
   QString remoteWebRtcOffer(const QString &sdp);
   QString remoteWebRtcAnswer(const QString &sdp);
   QString remoteWebRtcIce(const QString &candidate, const QString &sdpMid,

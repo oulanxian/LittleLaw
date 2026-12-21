@@ -11,8 +11,9 @@ import Foundation
 ///   generation 来自 callActions 的 createPeerConnection）。
 ///
 /// 媒体本体不在内核：本文件只搬 SDP/ICE，音视频帧走
-/// LlRtcPeer 的 RTP 轨，失败时回退既有 JPEG/PCM 信令帧
-/// （remote.sendMediaFrame / call.sendMediaFrame）。
+/// LlRtcPeer 的 RTP 轨。远控只走 WebRTC、失败如实报错
+/// 不回退静图帧；通话失败回退 JPEG/PCM 信令帧
+/// （call.sendMediaFrame）。
 extension LittleLawEngine {
     /// ICE 服务器配置。返回 (servers, note)：servers 为
     /// 可直接塞进 LlRtcConfig.iceServers 的 JSON 数组；
@@ -89,7 +90,8 @@ extension LittleLawEngine {
         try await call(method: "remote.webrtcIceComplete")
     }
 
-    /// 主动拆除 WebRTC 媒体轨（会话本身不断，回退 JPEG 通道）。
+    /// 主动拆除 WebRTC 媒体轨（远控画面就此不可用，
+    /// 不回退静图帧；会话本身不断）。
     @discardableResult
     public func remoteWebRtcBye(reason: String) async throws -> JSONValue {
         try await call(

@@ -62,8 +62,7 @@ void ScreenCapture::start() {
     return;
   if (timer_.interval() <= 0)
     timer_.setInterval(1000 / 10);
-  // 每会话计数清零(sequence 不清:内核要求单调递增,
-  // 跨会话继续涨才不会被当旧帧丢弃)。
+  // 每会话计数清零。
   sent_ = 0;
   failed_ = 0;
   consecutiveFailures_ = 0;
@@ -115,51 +114,33 @@ void ScreenCapture::grabOnce() {
   }
   if (image.format() != QImage::Format_RGB888)
     image = image.convertToFormat(QImage::Format_RGB888);
-  // WebRTC I420/VP8 先吃帧;真连通后停 JPEG 上行省带宽,
-  // 状态据 WebRtcSessions 文案显示,不报假共享。
-  if (webrtc_ != nullptr) {
-    webrtc_->onCaptureImage(image, timer_.interval());
-    if (!webrtc_->shouldSendRemoteJpeg()) {
-      ++sent_;
-      consecutiveFailures_ = 0;
-      status_ = QStringLiteral("屏幕共享中:%1×%2 · %3 · 已投递 %4 帧")
-                    .arg(image.width())
-                    .arg(image.height())
-                    .arg(webrtc_->remoteStatus())
-                    .arg(sent_);
-      if (blackStreak_ >= 30)
-        status_ += QStringLiteral(
-            " · 画面持续全黑:可能已锁屏/UAC 安全桌面/受保护内容,"
-            "对方看到的是黑屏");
-      return;
-    }
+  // 远控画面只走 WebRTC(Windows MF H264/Linux VP8),
+  // JPEG 回退已删除。状态据 WebRtcSessions 诊断文案与
+  // 真投递计数显示:未投递时如实显示建连/失败原因,
+  // 不报假共享。
+  const bool webrtcSent =
+      webrtc_ != nullptr &&
+      webrtc_->onCaptureImage(image, timer_.interval());
+  if (webrtcSent) {
+    ++sent_;
+    consecutiveFailures_ = 0;
+    status_ = QStringLiteral("屏幕共享中:%1×%2 · %3 · 已投递 %4 帧")
+                  .arg(image.width())
+                  .arg(image.height())
+                  .arg(webrtc_->remoteStatus())
+                  .arg(sent_);
+  } else {
+    const QString diag =
+        webrtc_ == nullptr
+            ? QStringLiteral("WebRTC 会话未建立")
+            : webrtc_->remoteStatus().isEmpty()
+                  ? QStringLiteral("WebRTC 建连中,等待首帧投递")
+                  : webrtc_->remoteStatus();
+    status_ = QStringLiteral("画面未送达:%1 · 已投递 %2 帧")
+                  .arg(diag)
+                  .arg(sent_);
+    lastError_ = diag;
   }
-  const QByteArray jpeg = encodeJpeg(image, 70);
-  if (jpeg.isEmpty()) {
-    noteFailure(QStringLiteral("截屏 JPEG 编码失败"));
-    return;
-  }
-  QString transport;
-  const QString error = engine_->remoteSendMediaFrame(
-      jpeg, image.width(), image.height(), ++sequence_, &transport);
-  if (!error.isEmpty()) {
-    noteFailure(error);
-    return;
-  }
-  ++sent_;
-  consecutiveFailures_ = 0;
-  const QString route = transport == QStringLiteral("direct")
-                            ? QStringLiteral("局域网直连")
-                        : transport == QStringLiteral("relay")
-                            ? QStringLiteral("中转")
-                            : transport;
-  status_ = QStringLiteral("屏幕共享中:%1×%2 · %3 · 已投递 %4 帧")
-                .arg(image.width())
-                .arg(image.height())
-                .arg(route.isEmpty() ? QStringLiteral("已投递") : route)
-                .arg(sent_);
-  if (failed_ > 0)
-    status_ += QStringLiteral(" · 失败 %1 帧").arg(failed_);
   if (blackStreak_ >= 30)
     status_ += QStringLiteral(
         " · 画面持续全黑:可能已锁屏/UAC 安全桌面/受保护内容,"
@@ -321,7 +302,7 @@ void CallMedia::sync(const QString &state, bool video, bool muted,
                   if (image.width() > 640 || image.height() > 480)
                     image = image.scaled(640, 480, Qt::KeepAspectRatio,
                                          Qt::SmoothTransformation);
-                  // WebRTC 已连通走 VP8,JPEG 停发。
+                  // WebRTC 已连通走 H264/VP8,JPEG 停发。
                   if (webrtc_ != nullptr &&
                       webrtc_->onCameraImage(image)) {
                     impl_->sendingVideo = true;

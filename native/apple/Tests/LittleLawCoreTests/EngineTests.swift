@@ -153,12 +153,6 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(call.state, "active")
         XCTAssertTrue(call.video)
 
-        XCTAssertNil(RemoteFrame(raw: .null))
-        let frame = RemoteFrame(raw: .object([
-            "width": .number(1280), "height": .number(720),
-            "format": .string("jpeg"), "dataBase64": .string("AAAA"),
-        ]))
-        XCTAssertEqual(frame?.width, 1280)
         // 归一化坐标小数不能被 intValue 截断。
         XCTAssertEqual(JSONValue.number(0.25).doubleValue, 0.25)
     }

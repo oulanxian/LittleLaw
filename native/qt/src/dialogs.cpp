@@ -1427,13 +1427,13 @@ void MainWindow::showRemoteWindow() {
       const QSize size = quality->currentIndex() == 0   ? QSize(640, 360)
                          : quality->currentIndex() == 2 ? QSize(1920, 1080)
                                                         : QSize(1280, 720);
-      // 本机若转被控,截屏编码同参数;对端经 mediaConfigure 同步。
+      // 本机若转被控,截屏编码同参数;尺寸/帧率经
+      // mediaConfigure 同步内核(不设 codec:远控画面
+      // 只走 WebRTC,无 JPEG 静图管线)。
       screenCapture_->setConfig(size.width(), size.height(), fps);
       QString err;
       engine_->call(QStringLiteral("remote.mediaConfigure"),
-                    QJsonObject{{"codec", QStringLiteral("jpeg")},
-                                {"allowRawFallback", true},
-                                {"maxFps", fps},
+                    QJsonObject{{"maxFps", fps},
                                 {"width", size.width()},
                                 {"height", size.height()}},
                     &err);
@@ -1620,7 +1620,8 @@ void MainWindow::showRemoteWindow() {
   };
   refreshStatus();
 
-  // 画面拉帧(仅主控):frameLatest jpeg 解码显示,失败原因上屏。
+  // 画面只走 WebRTC:定时把最新 WebRTC 帧上屏并显示
+  // 诊断状态(建连中/失败原因),无 JPEG 拉帧回退。
   auto *timer = new QTimer(dialog);
   connect(timer, &QTimer::timeout, dialog,
           [this, canvas, frameInfo, refreshStatus, isController] {
@@ -1628,74 +1629,19 @@ void MainWindow::showRemoteWindow() {
             if (!isController || !canvas ||
                 remoteState_ != RemoteState::Active)
               return;
-            // WebRTC 首帧到达后停 JPEG 拉帧,画面走 PC;
-            // 回退时 shouldPollRemoteJpeg 自动恢复。
-            if (!webrtc_->shouldPollRemoteJpeg()) {
-              if (!webrtcRemoteFrame_.isNull())
-                canvas->setFrame(webrtcRemoteFrame_);
-              frameInfo->setText(webrtc_->remoteStatus());
-              return;
-            }
-            QString err;
-            const QJsonObject out = engine_->call(
-                QStringLiteral("remote.frameLatest"),
-                QJsonObject{{"peerId", remotePeerId_}}, &err);
-            if (!err.isEmpty()) {
+            if (!webrtcRemoteFrame_.isNull())
+              canvas->setFrame(webrtcRemoteFrame_);
+            else if (canvas->frameSize().isEmpty())
               canvas->setNote(
-                  QStringLiteral("画面暂不可用:%1\n键鼠事件仍可发出")
-                      .arg(err));
-              return;
-            }
-            const QJsonObject frame = out.value("frame").toObject();
-            if (frame.isEmpty()) {
-              if (canvas->frameSize().isEmpty())
-                canvas->setNote(QStringLiteral("等待对方第一帧画面…"));
-              return;
-            }
-            QString data = frame.value("dataBase64").toString();
-            if (data.isEmpty())
-              data = frame.value("payloadBase64").toString();
-            const QByteArray bytes = QByteArray::fromBase64(data.toLatin1());
-            QString format = frame.value("format").toString();
-            if (format.isEmpty())
-              format = frame.value("codec").toString(
-                  QStringLiteral("jpeg"));
-            const int fw = frame.value("width").toInt();
-            const int fh = frame.value("height").toInt();
-            QPixmap pixmap;
-            if ((format == QStringLiteral("raw") ||
-                 format == QStringLiteral("bgra")) &&
-                fw > 0 && fh > 0 && bytes.size() >= fw * fh * 4) {
-              const QImage image(
-                  reinterpret_cast<const uchar *>(bytes.constData()), fw,
-                  fh, fw * 4, QImage::Format_ARGB32);
-              pixmap = QPixmap::fromImage(image.copy());
-            } else if (!pixmap.loadFromData(bytes)) {
-              canvas->setNote(
-                  QStringLiteral("收到帧但暂不可解码(format=%1,%2 字节);"
-                                 "键鼠事件仍可发出")
-                      .arg(format)
-                      .arg(bytes.size()));
-              return;
-            }
-            canvas->setFrame(pixmap);
-            frameInfo->setText(
-                QStringLiteral("画面 %1×%2 · %3%4")
-                    .arg(fw > 0 ? fw : pixmap.width())
-                    .arg(fh > 0 ? fh : pixmap.height())
-                    .arg(format,
-                         webrtc_->remoteStatus().isEmpty()
-                             ? QString()
-                             : QStringLiteral(" · ") +
-                                   webrtc_->remoteStatus()));
+                  webrtc_->remoteStatus().isEmpty()
+                      ? QStringLiteral("等待对方第一帧画面…")
+                      : webrtc_->remoteStatus());
+            frameInfo->setText(webrtc_->remoteStatus());
           });
   timer->start(100);
   connect(dialog, &QDialog::finished, this, [this, dialog] {
     if (remoteWindow_ == dialog)
       remoteWindow_ = nullptr;
-    QString err;
-    engine_->call(QStringLiteral("remote.frameStop"),
-                  QJsonObject{{"peerId", remotePeerId_}}, &err);
   });
   dialog->show();
   dialog->raise();

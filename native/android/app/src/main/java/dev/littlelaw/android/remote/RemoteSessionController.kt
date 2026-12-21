@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * 流程:信令层(内核 remote 状态机,待接)收到申请 ->
  * [onRemoteRequest] 卡已配对 -> UI 弹窗显示申请方与安全码 ->
  * 用户批准 [approve] -> 请求 MediaProjection 系统授权 ->
- * 授权结果交给 ScreenCaptureService -> 帧 JPEG 编码经 remote.sendMediaFrame 上行,
+ * 授权结果交给 ScreenCaptureService -> Bitmap 喂 WebRTC H264 硬编上行(无 JPEG 回退),
  * 对端键鼠事件经 [injectTap] 等接口过门控后注入。
  * 任一环节失败/用户断开 -> [disconnect] 全量收尾。
  */
@@ -23,67 +23,37 @@ object RemoteSessionController {
     val state: StateFlow<RemoteGate.State> = _state.asStateFlow()
 
     /**
-     * 截屏 JPEG 帧出口(EngineRepository 注册):返回 null=内核
-     * 已接受,否则丢弃原因。未注册时帧丢弃计数,不假装已发送。
-     */
-    @Volatile
-    var frameSink: ((jpeg: ByteArray, width: Int, height: Int,
-        sequence: Long) -> String?)? = null
-
-    /**
      * 截屏 Bitmap 出口(WebRTC H264 硬编,EngineRepository
-     * 注册):每帧 JPEG 编码前调用,Bitmap 所有权仍归截屏
-     * 服务(调用后即回收,实现方不得持有引用)。
+     * 注册):每帧调用,Bitmap 所有权仍归截屏服务(调用后
+     * 即回收,实现方不得持有引用)。返回 false=未送入编码
+     * (WebRTC 未建连/已失败/硬编不可用),截屏服务据此
+     * 如实报错,不再有 JPEG 上行兜底。
      */
     @Volatile
     var bitmapSink: ((bitmap: android.graphics.Bitmap,
         width: Int, height: Int) -> Boolean)? = null
 
-    /**
-     * 是否还需 JPEG 帧(WebRTC 真连通后为 false,截屏服务
-     * 跳过 JPEG 编码省电)。未注册时恒 true。
-     */
+    /** 已送入 WebRTC H264 编码的截屏帧数(诊断用)。 */
     @Volatile
-    var jpegNeeded: (() -> Boolean)? = null
+    var encodedFrames: Long = 0
+        private set
 
-    fun onBitmap(
-        bitmap: android.graphics.Bitmap, width: Int, height: Int,
-    ): Boolean = bitmapSink?.invoke(bitmap, width, height) ?: false
-
-    fun isJpegNeeded(): Boolean = jpegNeeded?.invoke() ?: true
-
-    /** 通知栏一键断开回调(EngineRepository 注册 -> remote.end)。 */
-    @Volatile
-    var onDisconnectRequest: (() -> Unit)? = null
-
+    /** 未送入编码的截屏帧数(诊断用)。 */
     @Volatile
     var droppedFrames: Long = 0
         private set
 
-    @Volatile
-    var sentFrames: Long = 0
-        private set
-
-    @Volatile
-    var lastFrameError: String? = null
-        private set
-
-    fun onFrame(jpeg: ByteArray, width: Int, height: Int, sequence: Long) {
-        val sink = frameSink
-        if (sink == null) {
-            droppedFrames++
-            lastFrameError = "帧出口未注册(引擎未启动)"
-            return
-        }
-        val error = sink(jpeg, width, height, sequence)
-        if (error == null) {
-            sentFrames++
-            lastFrameError = null
-        } else {
-            droppedFrames++
-            lastFrameError = error
-        }
+    fun onBitmap(
+        bitmap: android.graphics.Bitmap, width: Int, height: Int,
+    ): Boolean {
+        val consumed = bitmapSink?.invoke(bitmap, width, height) ?: false
+        if (consumed) encodedFrames++ else droppedFrames++
+        return consumed
     }
+
+    /** 通知栏一键断开回调(EngineRepository 注册 -> remote.end)。 */
+    @Volatile
+    var onDisconnectRequest: (() -> Unit)? = null
 
     fun onRemoteRequest(
         peerId: String,

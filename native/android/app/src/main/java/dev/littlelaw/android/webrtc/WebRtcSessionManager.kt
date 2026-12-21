@@ -21,21 +21,21 @@ import org.json.JSONObject
 
 /**
  * WebRTC 会话总控(3.1.0):远控 + 通话两条 PeerConnection
- * 的建连、信令搬运、媒体接线与 JPEG 回退。
+ * 的建连、信令搬运与媒体接线。
  *
- * 媒体策略(双发过渡、真连通才切换):
- * - 远控被控:MediaProjection Bitmap 同时喂 JPEG 帧通道与
- *   MediaCodec H264 硬编 -> sendVideo;WebRTC 真连通
- *   (connectionState=connected)后停 JPEG 省带宽。
- * - 远控主控:offer -> answer,H264 硬解渲染 TextureView
- *   Surface;对端 VP8 时 llwebrtc 内软解 I420 转 Bitmap。
- *   收到第一帧 WebRTC 画面后停 frameLatest 拉帧。
+ * 媒体策略:
+ * - 远控只走 WebRTC,无 JPEG 回退/双发/拉帧:被控
+ *   MediaProjection Bitmap 喂 MediaCodec H264 硬编 ->
+ *   sendVideo;主控 offer -> answer,H264 硬解渲染
+ *   TextureView Surface,对端 VP8 时 llwebrtc 内软解
+ *   I420 转 Bitmap。
  * - 通话:摄像头 H264 + 麦 PCM16 走 WebRTC;连通前音视频
  *   继续走 call.sendMediaFrame(JPEG/PCM),连通后切换,
  *   对端帧同理(硬解 Surface / I420 Bitmap / PCM 播放)。
- * - 8 秒未连通或连接失败:远控关 PC + webrtcBye 并回退
- *   JPEG(双端自动恢复);通话媒体回退 facade 帧通道,
- *   PC 保留待迟到连通后自动切回。回退原因如实上屏+日志。
+ * - 远控 8 秒未连通、无首帧或连接/编解码失败:关 PC +
+ *   webrtcBye,失败原因如实上屏+日志,不假装有画面;
+ *   通话媒体回退 facade 帧通道,PC 保留待迟到连通后
+ *   自动切回。
  * - 输入:主控优先 DataChannel(label=input,JSON 与
  *   remote.sendInput 的 event 同形),失败/未连通回退
  *   remote.sendInput;被控收到后过 RemoteGate 无障碍注入。
@@ -45,7 +45,8 @@ import org.json.JSONObject
  * (createPeerConnection/createOffer/...),回报
  * call.localOffer/localAnswer/localCandidate/iceState。
  * ICE 服务器取 facade webrtc.iceServers,取不到用空数组
- * 并如实日志(仅 host 候选,公网大概率连不通走回退)。
+ * 并如实日志(仅 host 候选,公网大概率连不通:远控如实
+ * 失败,通话回退帧通道)。
  */
 class WebRtcSessionManager(private val host: Host) {
 
@@ -64,7 +65,7 @@ class WebRtcSessionManager(private val host: Host) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // ---- 对外状态(UI 展示 + 帧通道开关) ----
+    // ---- 对外状态(UI 展示) ----
 
     private val _remoteStatus = MutableStateFlow("")
     val remoteStatus: StateFlow<String> = _remoteStatus.asStateFlow()
@@ -98,8 +99,8 @@ class WebRtcSessionManager(private val host: Host) {
         @Volatile var peer: LlRtcPeer? = null
         @Volatile var connected = false
         @Volatile var gotVideo = false
-        @Volatile var fallback = false
-        @Volatile var jpegResumeRequested = false
+        /** WebRTC 已失败(终态,本会话不重试、无 JPEG 回退)。 */
+        @Volatile var failed = false
         @Volatile var encoder: H264Encoder? = null
         @Volatile var encoderSize: Pair<Int, Int>? = null
         var watchdog: Job? = null
@@ -119,24 +120,9 @@ class WebRtcSessionManager(private val host: Host) {
     @Volatile
     private var pendingRemoteKeyframe: ByteArray? = null
 
-    /** 被控是否还应发 JPEG 帧(WebRTC 真连通后停)。 */
-    fun shouldSendRemoteJpeg(): Boolean {
-        val session = remote ?: return true
-        if (session.role != "host") return true
-        return !session.connected || session.fallback ||
-            session.jpegResumeRequested
-    }
-
-    /** 主控是否还应拉 frameLatest(WebRTC 首帧到后停)。 */
-    fun shouldPollRemoteJpeg(): Boolean {
-        val session = remote ?: return true
-        if (session.role != "controller") return true
-        return session.fallback || !(session.connected && session.gotVideo)
-    }
-
     fun remoteWebRtcActive(): Boolean {
         val session = remote ?: return false
-        return session.connected && !session.fallback
+        return session.connected && !session.failed
     }
 
     /** 随 remote.state 同步启停远控 PC(refreshInternal 调用)。 */
@@ -147,9 +133,15 @@ class WebRtcSessionManager(private val host: Host) {
         if (!active) {
             if (publicHostActive && remote == null) {
                 // 公网临时协助无配对会话,facade webrtc 信令
-                // 绑不了 session,如实标注走 JPEG。
+                // 绑不了 session;远控只走 WebRTC 且无 JPEG
+                // 回退,画面不可用如实标注,不假装已共享。
                 _remoteStatus.value =
-                    "公网临时协助走 JPEG 帧通道(WebRTC 信令需配对会话)"
+                    "公网临时协助画面不可用:WebRTC 信令需配对会话," +
+                        "且已取消 JPEG 回退"
+            } else if (!publicHostActive &&
+                _remoteStatus.value.startsWith("公网")
+            ) {
+                _remoteStatus.value = ""
             }
             stopRemoteLocked("会话结束")
             return
@@ -158,7 +150,7 @@ class WebRtcSessionManager(private val host: Host) {
         if (current != null && current.peerId == state.peerId &&
             current.role == state.role
         ) {
-            return // 已在尝试/已连通/已回退,本会话内不重试
+            return // 已在尝试/已连通/已失败,本会话内不重试
         }
         stopRemoteLocked("会话切换")
         val session = RemoteSession(
@@ -189,7 +181,7 @@ class WebRtcSessionManager(private val host: Host) {
         val peer = try {
             LlRtcPeer.create(config, remoteListener(session))
         } catch (e: Exception) {
-            fallbackRemote(session, "WebRTC 不可用:${e.message}")
+            failRemote(session, "WebRTC 不可用:${e.message}")
             return
         }
         synchronized(this) {
@@ -205,13 +197,13 @@ class WebRtcSessionManager(private val host: Host) {
             "WebRTC 建连中(等待对方 offer)…"
         }
         host.log("远控 WebRTC 建连中(role=${session.role})")
-        // 8 秒未真连通回退 JPEG。
+        // 8 秒未真连通:如实失败,不回退 JPEG。
         session.watchdog = scope.launch {
             delay(CONNECT_TIMEOUT_MS)
             if (remote === session && !session.connected &&
-                !session.fallback
+                !session.failed
             ) {
-                fallbackRemote(
+                failRemote(
                     session,
                     "8 秒内未连通(ICE 候选不通或对端未响应)",
                 )
@@ -221,7 +213,7 @@ class WebRtcSessionManager(private val host: Host) {
             scope.launch {
                 val offer = runCatching { peer.createOffer() }
                     .getOrElse {
-                        fallbackRemote(session, "createOffer 失败:${it.message}")
+                        failRemote(session, "createOffer 失败:${it.message}")
                         return@launch
                     }
                 sendRemoteSignalWithRetry(
@@ -294,13 +286,13 @@ class WebRtcSessionManager(private val host: Host) {
                 kind: Int, codec: Int, data: ByteArray,
                 width: Int, height: Int,
             ) {
-                if (remote !== session || session.fallback) return
+                if (remote !== session || session.failed) return
                 when (kind) {
                     LlRtcPeer.MEDIA_ENCODED -> {
                         if (codec != LlRtcPeer.CODEC_ID_H264) {
                             // VP8/VP9 样本后紧随 I420(decodeVp8);
                             // 样本本身丢弃等 I420,libvpx 缺失时
-                            // 无 I420,8 秒无画面看门狗回退。
+                            // 无 I420,8 秒无画面看门狗如实失败。
                             return
                         }
                         markRemoteVideo(session)
@@ -322,7 +314,7 @@ class WebRtcSessionManager(private val host: Host) {
         if (!session.gotVideo) {
             session.gotVideo = true
             _remoteStatus.value = "WebRTC 已连通 · 画面传输中"
-            host.log("远控 WebRTC 首帧到达,停 JPEG 拉帧")
+            host.log("远控 WebRTC 首帧到达")
         }
     }
 
@@ -342,14 +334,14 @@ class WebRtcSessionManager(private val host: Host) {
                     }
                     session.encoder?.requestKeyframe()
                     // 主控视频看门狗:连通但 8 秒无画面
-                    // (对端编码/协商问题)回退 JPEG。
+                    // (对端编码/协商问题)如实失败。
                     if (session.role == "controller") {
                         scope.launch {
                             delay(CONNECT_TIMEOUT_MS)
                             if (remote === session && session.connected &&
-                                !session.gotVideo && !session.fallback
+                                !session.gotVideo && !session.failed
                             ) {
-                                fallbackRemote(
+                                failRemote(
                                     session,
                                     "WebRTC 已连通但 8 秒无画面帧",
                                 )
@@ -359,12 +351,12 @@ class WebRtcSessionManager(private val host: Host) {
                 }
             }
             "disconnected" -> {
-                if (session.connected && !session.fallback) {
+                if (session.connected && !session.failed) {
                     session.disconnectGrace?.cancel()
                     session.disconnectGrace = scope.launch {
                         delay(DISCONNECT_GRACE_MS)
-                        if (remote === session && !session.fallback) {
-                            fallbackRemote(
+                        if (remote === session && !session.failed) {
+                            failRemote(
                                 session, "WebRTC 连接中断(disconnected)",
                             )
                         }
@@ -372,8 +364,8 @@ class WebRtcSessionManager(private val host: Host) {
                 }
             }
             "failed", "closed" -> {
-                if (!session.fallback && remote === session) {
-                    fallbackRemote(session, "WebRTC 连接$state")
+                if (!session.failed && remote === session) {
+                    failRemote(session, "WebRTC 连接$state")
                 }
             }
             else -> Unit
@@ -396,23 +388,25 @@ class WebRtcSessionManager(private val host: Host) {
                 }
                 if (session.role != "host") return
                 if (input.optString("kind") == "fallbackRequest") {
-                    // 主控解不了 H264(如 Linux Qt):恢复
-                    // JPEG 上行,WebRTC 输入通道保留。
-                    session.jpegResumeRequested = true
-                    _remoteStatus.value =
-                        "对方要求回退 JPEG 画面(WebRTC 输入通道保留)"
-                    host.log("主控要求回退 JPEG 画面,已恢复 JPEG 上行")
+                    // 旧版主控解不了 H264 并要求 JPEG:已取消
+                    // 该回退,如实失败,不再上行 JPEG。
+                    failRemote(
+                        session,
+                        "对方不支持 WebRTC 画面解码并请求 JPEG 回退," +
+                            "已取消该回退(请升级对方版本)",
+                    )
                     return
                 }
                 host.injectInput(input)
             }
-            FALLBACK_LABEL -> {
-                // 主控解不了本机编码要求恢复 JPEG:被控恢复
-                // JPEG 上行,WebRTC 保留(输入仍可走 DC)。
-                session.jpegResumeRequested = true
-                _remoteStatus.value =
-                    "对方要求回退 JPEG 画面(WebRTC 输入通道保留)"
-                host.log("主控要求回退 JPEG 画面,已恢复 JPEG 上行")
+            "fallback" -> {
+                // 旧版主控经 fallback 通道要求 JPEG:同上,
+                // 已取消该回退,如实失败,不再上行 JPEG。
+                failRemote(
+                    session,
+                    "对方不支持 WebRTC 画面解码并请求 JPEG 回退," +
+                        "已取消该回退(请升级对方版本)",
+                )
             }
             else -> Log.d(TAG, "远控 DataChannel 未知 label=$label")
         }
@@ -441,7 +435,7 @@ class WebRtcSessionManager(private val host: Host) {
             }
             return
         }
-        if (session.fallback) return
+        if (session.failed) return
         val peer = session.peer ?: return
         scope.launch {
             try {
@@ -470,8 +464,8 @@ class WebRtcSessionManager(private val host: Host) {
                     )
                     "remoteWebRtcIceComplete" -> Unit
                     "remoteWebRtcBye" -> {
-                        if (!session.fallback) {
-                            fallbackRemote(
+                        if (!session.failed) {
+                            failRemote(
                                 session,
                                 "对方已关闭 WebRTC" +
                                     event.optString("reason")
@@ -483,7 +477,7 @@ class WebRtcSessionManager(private val host: Host) {
                     }
                 }
             } catch (e: Exception) {
-                fallbackRemote(session, "WebRTC 信令处理失败:${e.message}")
+                failRemote(session, "WebRTC 信令处理失败:${e.message}")
             }
         }
     }
@@ -492,10 +486,10 @@ class WebRtcSessionManager(private val host: Host) {
         session: RemoteSession, method: String, fields: JSONObject,
     ) {
         // 会话刚建立时 facade 可能还没认活动会话,短重试;
-        // 仍失败如实日志,8 秒看门狗会触发回退。
+        // 仍失败如实日志,8 秒看门狗会触发失败诊断。
         var lastError: String? = null
         repeat(6) { attempt ->
-            if (remote !== session || session.fallback) return
+            if (remote !== session || session.failed) return
             try {
                 host.facadeCall(method, fields)
                 return
@@ -507,12 +501,13 @@ class WebRtcSessionManager(private val host: Host) {
         host.log("远控 WebRTC 信令 $method 未发出:$lastError")
     }
 
-    private fun fallbackRemote(
+    /** 远控 WebRTC 失败终态:关 PC/编码器,原因上屏+日志,无回退。 */
+    private fun failRemote(
         session: RemoteSession, reason: String, sendBye: Boolean = true,
     ) {
         synchronized(this) {
-            if (remote !== session || session.fallback) return
-            session.fallback = true
+            if (remote !== session || session.failed) return
+            session.failed = true
             session.connected = false
         }
         session.watchdog?.cancel()
@@ -521,9 +516,11 @@ class WebRtcSessionManager(private val host: Host) {
         session.encoder = null
         stopRemoteDecoder()
         _remoteBitmap.value = null
-        _remoteStatus.value = "WebRTC 未连通:$reason · 已回退 JPEG 帧通道"
-        host.log("远控 WebRTC 回退 JPEG:$reason")
-        host.notice("WebRTC 未连通,已回退 JPEG 画面:$reason")
+        _remoteStatus.value =
+            "WebRTC 远控失败:$reason · 无 JPEG 回退,请检查网络/" +
+                "ICE/TURN 与对端版本后重新发起协助"
+        host.log("远控 WebRTC 失败(无 JPEG 回退):$reason")
+        host.notice("WebRTC 远控失败,无 JPEG 回退:$reason")
         scope.launch {
             if (sendBye) {
                 runCatching {
@@ -564,15 +561,13 @@ class WebRtcSessionManager(private val host: Host) {
     }
 
     /**
-     * 被控截屏 Bitmap 出口(ScreenCaptureService 每帧调用,
-     * JPEG 编码前):WebRTC 尝试/连通期间喂 H264 硬编。
-     * 返回是否已消费(仅诊断用)。
+     * 被控截屏 Bitmap 出口(ScreenCaptureService 每帧调用):
+     * WebRTC 尝试/连通期间喂 H264 硬编(远控唯一画面路)。
+     * 返回是否已消费(未消费原因见 remoteStatus)。
      */
     fun onCaptureBitmap(bitmap: Bitmap, width: Int, height: Int): Boolean {
         val session = remote ?: return false
-        if (session.role != "host" || session.fallback ||
-            session.jpegResumeRequested
-        ) {
+        if (session.role != "host" || session.failed) {
             return false
         }
         val peer = session.peer ?: return false
@@ -592,12 +587,12 @@ class WebRtcSessionManager(private val host: Host) {
                     )
                 },
                 onError = { error ->
-                    fallbackRemote(session, error)
+                    failRemote(session, error)
                 },
             )
             val error = created.start()
             if (error != null) {
-                fallbackRemote(session, error)
+                failRemote(session, error)
                 return false
             }
             session.encoder = created
@@ -618,7 +613,7 @@ class WebRtcSessionManager(private val host: Host) {
     fun sendRemoteInput(event: JSONObject): Boolean {
         val session = remote ?: return false
         if (session.role != "controller" || !session.connected ||
-            session.fallback
+            session.failed
         ) {
             return false
         }
@@ -663,16 +658,16 @@ class WebRtcSessionManager(private val host: Host) {
             onSizeChanged = { w, h -> _remoteVideoSize.value = w to h },
             onError = { error ->
                 val session = remote
-                if (session != null && !session.fallback) {
-                    fallbackRemote(session, error)
+                if (session != null && !session.failed) {
+                    failRemote(session, error)
                 }
             },
         )
         val error = decoder.start()
         if (error != null) {
             val session = remote
-            if (session != null && !session.fallback) {
-                fallbackRemote(session, error)
+            if (session != null && !session.failed) {
+                failRemote(session, error)
             } else {
                 host.log(error)
             }
@@ -1235,7 +1230,6 @@ class WebRtcSessionManager(private val host: Host) {
         private const val DISCONNECT_GRACE_MS = 3_000L
         private const val INPUT_LABEL = "ll-input"
         private const val POINTER_LABEL = "ll-pointer"
-        private const val FALLBACK_LABEL = "fallback"
 
         /** 码率粗估:0.12 bit/像素/帧,夹在 300kbps..4Mbps。 */
         fun bitrateFor(width: Int, height: Int, fps: Int): Int =

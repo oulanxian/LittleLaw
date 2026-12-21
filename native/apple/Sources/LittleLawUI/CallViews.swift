@@ -224,8 +224,8 @@ struct CallView: View {
     }
 }
 
-/// 远控画面区（主控）：最新帧（frameLatest 轮询 +
-/// 后台解码，AppState.ingestRemoteFrame）+ 操作映射。
+/// 远控画面区（主控）：WebRTC H264 硬解最新帧
+/// （AppState.remoteFrameImage）+ 操作映射。
 /// - 无帧时如实标注等待原因，不放假画面。
 /// - 点按/拖拽按模式发 pointerDown/Move/Up 或
 ///   annotation，坐标按画面实际显示矩形（letterbox
@@ -313,7 +313,7 @@ struct RemoteFrameView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 } else {
                     Text(state.remoteFrameNote
-                        ?? "等待对方画面帧…（信令已通，画面帧到达后显示在这里）")
+                        ?? "等待 WebRTC 远控画面…（H264 首帧到达后显示在这里；远控只走 WebRTC）")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
@@ -948,7 +948,7 @@ struct RemoteSessionView: View {
                 }
             }
             if state.screenFramesSent > 0 {
-                Text("已发送 \(state.screenFramesSent) 帧")
+                Text("已发送 H264 帧 \(state.screenFramesSent)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

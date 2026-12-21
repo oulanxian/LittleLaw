@@ -1,24 +1,28 @@
 #pragma once
 // WebRTC 会话总控(Qt 壳,3.1.0):远控 + 通话两条
-// PeerConnection 的建连、信令搬运、媒体接线与 JPEG 回退。
+// PeerConnection 的建连、信令搬运与媒体接线。
 //
-// 媒体策略(双发过渡、真连通才切换):
-// - 远控被控:截屏 QImage 转 I420 -> send_video_i420
-//   (llwebrtc 内 libvpx VP8 软编);libvpx 不可用时
-//   send 返回 UNSUPPORTED,如实标注回退 JPEG。真连通
-//   后停 JPEG 上行。Windows MF H264 硬编未接(VP8 软编
-//   为主路,见报告卡点),H264 硬解已接(主控/通话)。
+// 媒体策略:
+// - 远控画面只走 WebRTC,JPEG 回退已删除(从未生效):
+//   被控截屏 QImage 转 I420,Windows MF H264 编码
+//   (硬件 MFT 优先/CMS 软件兜底,与 iOS 主控 H264
+//   期望对齐,不依赖未打包的 libvpx.dll),Linux
+//   libvpx VP8 软编(系统库)。编码/协商/解码失败
+//   明确诊断上屏并关 PC,不再回退 JPEG 假装有画面。
 // - 远控主控:offer -> answer;VP8 经 decodeVp8 转 I420
-//   显示,H264 走 MF 硬解(Windows)/无解码器时发
-//   fallbackRequest 让被控恢复 JPEG 并本地回退拉帧。
-// - 通话:摄像头 I420 VP8 + 麦 PCM16 走 WebRTC;连通前
-//   音视频走 call.sendMediaFrame(JPEG/PCM),连通后切换。
-// - 8 秒未连通:远控关 PC + webrtcBye 回退 JPEG;通话
-//   媒体回退帧通道,PC 保留待迟到连通切回。原因上屏。
+//   显示,H264 走 MF 硬解(Windows);Linux 无 H264
+//   解码器时明确失败报错。
+// - 通话:摄像头 I420(Windows MF H264/Linux VP8)+
+//   麦 PCM16 走 WebRTC;连通前音视频走
+//   call.sendMediaFrame(JPEG/PCM),连通后切换
+//   (通话 JPEG 帧通道保留,与远控无关)。
+// - 8 秒未连通:远控关 PC + webrtcBye + 失败诊断;
+//   通话媒体回退帧通道,PC 保留待迟到连通切回。
 // - 输入:主控优先 DataChannel(ll-input/ll-pointer),
-//   失败回退 remote.sendInput;被控收到经 inputReceived
-//   交 MainWindow 过权限后注入(Windows SendInput /
-//   Linux X11 XTest,Wayland 如实报错)。
+//   失败回退 remote.sendInput 信令;被控收到经
+//   inputReceived 交 MainWindow 过权限后注入
+//   (Windows SendInput / Linux X11 XTest,Wayland
+//   如实报错)。
 //
 // 信令:远控 remote.webrtcOffer/Answer/Ice/IceComplete/
 // Bye + remoteWebRtc* 事件;通话 callActions 驱动 +
@@ -34,6 +38,7 @@
 
 class Engine;
 class LlRtcPeer;
+class MfH264Encoder;
 class QTimer;
 #ifdef _WIN32
 class MfH264Decoder;
@@ -49,10 +54,6 @@ public:
   QString callStatus() const { return callStatus_; }
   bool remoteWebRtcActive() const;
   bool callWebRtcConnected() const;
-  // 被控是否还应发 JPEG(WebRTC 真连通后停)。
-  bool shouldSendRemoteJpeg() const;
-  // 主控是否还应拉 frameLatest(WebRTC 首帧到后停)。
-  bool shouldPollRemoteJpeg() const;
 
   // 随 remote.state 同步启停远控 PC(syncCallRemoteState)。
   void syncRemote(const QString &state, const QString &role,
@@ -60,8 +61,9 @@ public:
   // remoteWebRtc* 事件入口(pollEvents 分发)。
   void handleRemoteSignal(const QJsonObject &event);
   void stopRemote(const QString &reason);
-  // 被控截屏帧(ScreenCapture 每帧调用,JPEG 编码前)。
-  void onCaptureImage(const QImage &image, int durationMs);
+  // 被控截屏帧(ScreenCapture 每帧调用);
+  // true=本帧已真投递 WebRTC 轨(供状态计数,不假成功)。
+  bool onCaptureImage(const QImage &image, int durationMs);
   // 主控输入优先 DataChannel;true=已走 DC。
   bool sendRemoteInput(const QJsonObject &event);
 
@@ -94,7 +96,7 @@ private:
   void onRemoteMedia(RemoteSession *session, int kind, int codec,
                      bool keyframe, int width, int height,
                      const QByteArray &data);
-  void fallbackRemote(RemoteSession *session, const QString &reason,
+  void failRemote(RemoteSession *session, const QString &reason,
                       bool sendBye = true);
   void sendRemoteSignal(RemoteSession *session, const QString &method,
                         const QJsonObject &fields, int attempt = 0);
@@ -117,6 +119,8 @@ private:
   QString remoteStatus_;
   QString callStatus_;
   bool callCameraOff_ = false;
+  MfH264Encoder *remoteEncoder_ = nullptr;
+  MfH264Encoder *callEncoder_ = nullptr;
 #ifdef _WIN32
   MfH264Decoder *remoteDecoder_ = nullptr;
   MfH264Decoder *callDecoder_ = nullptr;

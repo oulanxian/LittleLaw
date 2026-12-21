@@ -426,7 +426,7 @@ internal fun CallScreen(
  *   剪贴板/文件/断开),触控映射 remote.sendInput。操作权限以
  *   会话授予为准,不再有本机重复开关。
  * - 被控(host/incoming):共享状态 + 已授予权限 + 开始共享屏幕
- *   (MediaProjection 系统授权,JPEG 帧上行) + 一键断开;
+ *   (MediaProjection 系统授权,WebRTC H264 上行,无 JPEG 回退) + 一键断开;
  *   不显示画面画布与主控工具栏。
  * 权限勾选只在协助页(申请/接受前)与邀请弹窗,不在此重复。
  */
@@ -484,7 +484,7 @@ internal fun RemoteScreen(
             ScreenCaptureService.start(
                 context, result.resultCode, data, peerName,
             )
-            onNotice("屏幕共享已启动,画面帧正在发送,常驻通知中可一键断开")
+            onNotice("屏幕共享已启动,画面经 WebRTC 发送(失败见状态诊断),常驻通知中可一键断开")
         } else {
             onNotice("你取消了截屏授权,对方看不到你的屏幕")
         }
@@ -543,7 +543,7 @@ internal fun RemoteScreen(
                 "active" -> if (isController) {
                     "协助中:点按/拖动画面即可操作对方设备"
                 } else {
-                    "协助中:$peerName 正在查看你的屏幕,你可随时断开"
+                    "协助中:画面经 WebRTC 发送(状态见上方诊断),你可随时断开"
                 }
                 else -> "未连接:先在协助页申请或接受协助"
             },
@@ -564,7 +564,6 @@ internal fun RemoteScreen(
                 RemoteCanvas(
                     peerId = peerId,
                     repository = repository,
-                    fps = fps,
                     inputEnabled = remote.permInput,
                     inputDeniedReason = if (!remote.permInput) {
                         "对方未授予操作权限,仅可查看"
@@ -674,7 +673,7 @@ internal fun RemoteScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            "$peerName 正在查看你的屏幕",
+                            "$peerName 已连接协助会话",
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
@@ -686,12 +685,12 @@ internal fun RemoteScreen(
                         )
                         Text(
                             when {
+                                ScreenCaptureService.lastError != null ->
+                                    ScreenCaptureService.lastError!!
                                 ScreenCaptureService.isCapturing ->
                                     "屏幕共享中:${ScreenCaptureService.captureWidth}×" +
                                         "${ScreenCaptureService.captureHeight} · " +
-                                        "已发送 ${dev.littlelaw.android.remote.RemoteSessionController.sentFrames} 帧"
-                                ScreenCaptureService.lastError != null ->
-                                    ScreenCaptureService.lastError!!
+                                        "已送入 WebRTC 编码 ${dev.littlelaw.android.remote.RemoteSessionController.encodedFrames} 帧"
                                 else -> "尚未开始共享:点下方按钮经系统授权后," +
                                     "对方才能看到你的屏幕"
                             },
@@ -768,25 +767,20 @@ internal fun RemoteScreen(
 }
 
 /**
- * 远控画面画布:按 fps 拉 remote.frameLatest 显示;触控坐标按
- * 画面实际显示矩形(letterbox)归一化后 remote.sendInput。
+ * 远控画面画布:只显示 WebRTC 画面(H264 硬解 Surface /
+ * I420 Bitmap),无 JPEG 拉帧/回退;触控坐标按画面实际
+ * 显示矩形(letterbox)归一化后 remote.sendInput。
  * 点按=左键按下/抬起,长按=右键,拖动=按下+移动+抬起。
+ * WebRTC 失败时占位与下方状态如实显示原因,不显示假画面。
  */
 @Composable
 private fun RemoteCanvas(
     peerId: String,
     repository: EngineRepository,
-    fps: Int,
     inputEnabled: Boolean,
     inputDeniedReason: String,
     modifier: Modifier = Modifier,
 ) {
-    var bitmap by remember(peerId) {
-        mutableStateOf<android.graphics.Bitmap?>(null)
-    }
-    var frameError by remember(peerId) { mutableStateOf<String?>(null) }
-    var frameAtMs by remember(peerId) { mutableStateOf(0L) }
-    var frameInfo by remember(peerId) { mutableStateOf("") }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var lastDragPos by remember(peerId) {
         mutableStateOf<Pair<Float, Float>?>(null)
@@ -795,53 +789,12 @@ private fun RemoteCanvas(
     val webrtcSize by repository.webrtc.remoteVideoSize.collectAsState()
     val webrtcStatus by repository.webrtc.remoteStatus.collectAsState()
 
-    LaunchedEffect(peerId, fps) {
-        while (true) {
-            // WebRTC 首帧到达后停 JPEG 拉帧(回退时自动恢复)。
-            if (!repository.webrtc.shouldPollRemoteJpeg()) {
-                delay(500)
-                continue
-            }
-            runCatching { repository.remoteFrameLatest(peerId) }
-                .onSuccess { frame ->
-                    if (frame != null && frame.atMs != frameAtMs) {
-                        frameAtMs = frame.atMs
-                        val bytes = android.util.Base64.decode(
-                            frame.dataBase64, android.util.Base64.DEFAULT,
-                        )
-                        // JPEG 解码放后台,主线程只上屏。
-                        bitmap = kotlinx.coroutines.withContext(
-                            kotlinx.coroutines.Dispatchers.Default,
-                        ) {
-                            decodeRemoteFrame(
-                                bytes, frame.format, frame.width, frame.height,
-                            )
-                        }
-                        frameInfo =
-                            "${frame.width}×${frame.height} · ${frame.format}"
-                        frameError = if (bitmap == null) {
-                            "画面帧暂不可解码(format=${frame.format}," +
-                                "${bytes.size} 字节);键鼠事件仍可发出"
-                        } else {
-                            null
-                        }
-                    }
-                }
-                .onFailure { frameError = "画面暂不可用:${it.message}" }
-            delay((1000 / fps.coerceIn(1, 60)).toLong())
-        }
-    }
-    DisposableEffect(peerId) {
-        onDispose { repository.remoteFrameStop(peerId) }
-    }
-
     fun normalize(offsetX: Float, offsetY: Float): Pair<Float, Float>? {
-        // 画面尺寸以当前显示路为准:WebRTC(I420/H264)
-        // 优先,JPEG 帧兜底。
+        // 画面尺寸以 WebRTC 显示路为准(I420 Bitmap / H264 尺寸)。
         val frameW = webrtcBitmap?.width ?: webrtcSize?.first
-            ?: bitmap?.width ?: return null
+            ?: return null
         val frameH = webrtcBitmap?.height ?: webrtcSize?.second
-            ?: bitmap?.height ?: return null
+            ?: return null
         if (boxSize.width <= 0 || boxSize.height <= 0) return null
         val scale = minOf(
             boxSize.width.toFloat() / frameW,
@@ -874,7 +827,7 @@ private fun RemoteCanvas(
             modifier = Modifier.fillMaxWidth().weight(1f)
                 .background(Color.Black, RoundedCornerShape(12.dp))
                 .onSizeChanged { boxSize = it }
-                .pointerInput(peerId, inputEnabled, bitmap, webrtcSize, webrtcBitmap) {
+                .pointerInput(peerId, inputEnabled, webrtcSize, webrtcBitmap) {
                     detectTapGestures(
                         onTap = { offset ->
                             normalize(offset.x, offset.y)?.let { (x, y) ->
@@ -890,7 +843,7 @@ private fun RemoteCanvas(
                         },
                     )
                 }
-                .pointerInput(peerId, inputEnabled, bitmap, webrtcSize, webrtcBitmap) {
+                .pointerInput(peerId, inputEnabled, webrtcSize, webrtcBitmap) {
                     detectDragGestures(
                         onDragStart = { offset ->
                             normalize(offset.x, offset.y)?.let { (x, y) ->
@@ -921,8 +874,8 @@ private fun RemoteCanvas(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            // H264 硬解渲染面在最底;I420 Bitmap 次之;
-            // JPEG 帧仅在回退/未连通时显示。
+            // H264 硬解渲染面在最底;I420 Bitmap 次之。
+            // 无 JPEG 帧:WebRTC 无画面时只显示状态诊断。
             WebRtcSurface(
                 videoSize = webrtcSize,
                 attach = { repository.webrtc.attachRemoteSurface(it) },
@@ -930,7 +883,6 @@ private fun RemoteCanvas(
                 modifier = Modifier.fillMaxSize(),
             )
             val current = webrtcBitmap
-                ?: bitmap.takeIf { repository.webrtc.shouldPollRemoteJpeg() }
             if (current != null) {
                 Image(
                     bitmap = current.asImageBitmap(),
@@ -940,7 +892,7 @@ private fun RemoteCanvas(
                 )
             } else if (webrtcSize == null) {
                 Text(
-                    frameError ?: "等待对方第一帧画面…",
+                    webrtcStatus.ifEmpty { "等待 WebRTC 第一帧画面…" },
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White,
                     modifier = Modifier.padding(16.dp),
@@ -948,10 +900,9 @@ private fun RemoteCanvas(
             }
         }
         Text(
-            listOf(webrtcStatus, frameInfo, frameError ?: "",
-                inputDeniedReason)
+            listOf(webrtcStatus, inputDeniedReason)
                 .filter { it.isNotEmpty() }.joinToString(" · ")
-                .ifEmpty { "画面拉取中…" },
+                .ifEmpty { "WebRTC 建连中…" },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -963,47 +914,4 @@ private fun RemoteCanvas(
             )
         }
     }
-}
-
-internal fun decodeRemoteFrame(
-    bytes: ByteArray,
-    format: String,
-    width: Int,
-    height: Int,
-): android.graphics.Bitmap? {
-    if ((format == "raw" || format == "bgra") &&
-        width > 0 && height > 0 && bytes.size >= width * height * 4
-    ) {
-        val pixels = IntArray(width * height)
-        for (i in pixels.indices) {
-            val o = i * 4
-            pixels[i] = (0xFF shl 24) or
-                ((bytes[o + 2].toInt() and 0xFF) shl 16) or
-                ((bytes[o + 1].toInt() and 0xFF) shl 8) or
-                (bytes[o].toInt() and 0xFF)
-        }
-        return android.graphics.Bitmap.createBitmap(
-            pixels, width, height,
-            android.graphics.Bitmap.Config.ARGB_8888,
-        )
-    }
-    if (format == "rgba" && width > 0 && height > 0 &&
-        bytes.size >= width * height * 4
-    ) {
-        val pixels = IntArray(width * height)
-        for (i in pixels.indices) {
-            val o = i * 4
-            pixels[i] = (0xFF shl 24) or
-                ((bytes[o].toInt() and 0xFF) shl 16) or
-                ((bytes[o + 1].toInt() and 0xFF) shl 8) or
-                (bytes[o + 2].toInt() and 0xFF)
-        }
-        return android.graphics.Bitmap.createBitmap(
-            pixels, width, height,
-            android.graphics.Bitmap.Config.ARGB_8888,
-        )
-    }
-    return android.graphics.BitmapFactory.decodeByteArray(
-        bytes, 0, bytes.size,
-    )
 }

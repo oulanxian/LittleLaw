@@ -2,7 +2,6 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
-import VideoToolbox
 #if os(iOS)
 import ReplayKit
 import UIKit
@@ -14,7 +13,7 @@ enum ScreenCapturePhase: Equatable, Sendable {
     case idle
     /// 已请求启动，等系统授权弹窗结果或首帧。
     case awaitingAuthorization
-    /// 已有真实帧编码上行。
+    /// 已有真实帧采集上行。
     case capturing
     /// 用户拒绝 / 系统禁用等需人工处理后重试。
     case blocked
@@ -22,7 +21,7 @@ enum ScreenCapturePhase: Equatable, Sendable {
     case backgroundPaused
     /// ReplayKit 本机不可用。
     case unavailable
-    /// 启动失败 / 中断 / 已授权无帧 / 编码失败。
+    /// 启动失败 / 中断 / 已授权无帧 / 帧转换失败。
     case failed
 }
 
@@ -53,9 +52,9 @@ struct ScreenCaptureStatus: Equatable, Sendable {
     static let idle = ScreenCaptureStatus(phase: .idle, message: "")
 }
 
-/// 被控画面采集：截屏 -> 缩放 -> JPEG -> 回调上行
-/// （AppState 经 remote.sendMediaFrame 注入内核，
-/// 内核投递主控、主控 frameLatest 拉 jpeg 显示）。
+/// 被控画面采集：截屏 -> 原始像素缓冲回调上行
+/// （AppState 交 WebRTC H264 硬编，远控只走 WebRTC，
+/// 没有 JPEG 编码/上行通道）。
 /// - macOS：定时 CGDisplayCreateImage 主屏。需屏幕录制
 ///   权限（CGPreflightScreenCaptureAccess），未授权时
 ///   请求并如实报错，不发黑帧冒充。
@@ -64,7 +63,7 @@ struct ScreenCaptureStatus: Equatable, Sendable {
 ///   设置里没有常开开关；用户拒绝后只能由用户点
 ///   重试重新触发弹窗，绝不自动连环重弹。切后台/
 ///   锁屏系统会停帧，回前台自动重试。
-/// 编码在采集队列上，不占主线程；sequence 本类单调递增。
+/// 采集在采集队列上，不占主线程。
 ///
 /// 状态机要点（修「用户拒绝了应用程序录制」后主控
 /// 永远等帧）：desiredRunning（会话意图）与 running
@@ -73,14 +72,9 @@ struct ScreenCaptureStatus: Equatable, Sendable {
 /// 意图幂等（轮询反复调用不重弹授权），retry() 才是
 /// 用户明确点按后的重新尝试。
 final class ScreenCaptureEngine: @unchecked Sendable {
-    /// 一帧 JPEG（数据, 宽, 高, sequence）。
-    var onFrame: (@Sendable (Data, Int, Int, Int64) -> Void)?
-    /// 一帧原始像素缓冲（WebRTC H264 硬编上行用；与 JPEG
-    /// 同源同节拍，AppState 按 WebRTC 是否接通分流）。
+    /// 一帧原始像素缓冲（WebRTC H264 硬编上行用，
+    /// 唯一画面上行路径）。
     var onVideoBuffer: (@Sendable (CVPixelBuffer) -> Void)?
-    /// 是否还要 JPEG 帧（WebRTC 接通后 AppState 返回
-    /// false，省掉 JPEG 编码与上行；采集状态照常上报）。
-    var wantsJpegFrame: (@Sendable () -> Bool)?
     /// 采集状态/诊断变化（已去重，相同状态不重复回调）。
     var onStatus: (@Sendable (ScreenCaptureStatus) -> Void)?
 
@@ -91,7 +85,6 @@ final class ScreenCaptureEngine: @unchecked Sendable {
     /// 每次 start/retry/stop/进后台递增，迟到回调按代次丢弃，
     /// 避免旧尝试的失败覆盖新尝试（或把后台误报成拒绝）。
     private var generation = 0
-    private var sequence: Int64 = 0
     private var framesThisAttempt: Int64 = 0
     private var targetWidth = 1280
     private var targetFps = 15
@@ -615,16 +608,16 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         running = true
         let width = targetWidth
         lock.unlock()
-        if let onVideoBuffer {
-            let scaled = JPEGEncoder.scale(image, maxWidth: width)
-                ?? image
-            if let buffer = PixelBufferFactory.make(
-                from: scaled, width: scaled.width,
-                height: scaled.height) {
-                onVideoBuffer(buffer)
-            }
+        let scaled = JPEGEncoder.scale(image, maxWidth: width)
+            ?? image
+        guard let buffer = PixelBufferFactory.make(
+            from: scaled, width: scaled.width,
+            height: scaled.height) else {
+            reportEncodeFailure("画面帧转换失败（CGImage 转像素缓冲返回空），对方画面暂停")
+            return
         }
-        emit(image)
+        onVideoBuffer?(buffer)
+        noteFrameCaptured()
     }
     #endif
 
@@ -641,59 +634,16 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         lock.unlock()
         guard active, due else { return }
         onVideoBuffer?(pixelBuffer)
-        if wantsJpegFrame?() == false {
-            // WebRTC 已接通：不转 CGImage、不编 JPEG，
-            // 只记帧数与 capturing 状态。
-            lock.lock()
-            sequence += 1
-            framesThisAttempt += 1
-            let wasCapturing = lastStatus?.phase == .capturing
-            lock.unlock()
-            if !wasCapturing {
-                emitCapturingStatus()
-            }
-            return
-        }
-        var cgImage: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(
-            pixelBuffer, options: nil, imageOut: &cgImage)
-        guard let cgImage else {
-            reportEncodeFailure("画面帧转换失败（VTCreateCGImageFromCVPixelBuffer 返回空）")
-            return
-        }
-        emit(cgImage)
+        noteFrameCaptured()
     }
 
-    private func emit(_ image: CGImage) {
+    /// 记一帧真采集（首帧或失败后恢复的第一帧才宣布
+    /// 正在共享，此前界面只能说等待授权/等待首帧）。
+    private func noteFrameCaptured() {
         lock.lock()
-        let width = targetWidth
-        lock.unlock()
-        // WebRTC 接通后 JPEG 上行已停（AppState 分流），
-        // 这里连编码都省掉，只记帧数与状态。
-        var encoded: (data: Data, width: Int, height: Int)?
-        if wantsJpegFrame?() != false {
-            // 画质档位越高 JPEG 质量略升；1080p 上限，
-            // 帧体积与清晰度平衡（中继带宽优先不断帧）。
-            let quality = width >= 1600 ? 0.62
-                : (width >= 1000 ? 0.58 : 0.5)
-            encoded = JPEGEncoder.encode(
-                image, maxWidth: width, quality: quality)
-            guard encoded != nil else {
-                reportEncodeFailure("画面帧 JPEG 编码失败，对方画面暂停")
-                return
-            }
-        }
-        lock.lock()
-        sequence += 1
         framesThisAttempt += 1
-        let seq = sequence
         let wasCapturing = lastStatus?.phase == .capturing
         lock.unlock()
-        if let encoded {
-            onFrame?(encoded.data, encoded.width, encoded.height, seq)
-        }
-        // 首帧（或失败后恢复的第一帧）才宣布正在共享，
-        // 此前界面只能说等待授权/等待首帧。
         if !wasCapturing {
             emitCapturingStatus()
         }
@@ -711,7 +661,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         #endif
     }
 
-    /// 编码失败此前静默丢帧、主控只看到等帧。节流
+    /// 帧转换失败此前静默丢帧、主控只看到等帧。节流
     /// 报出（10 秒一次）；下一帧成功会自动恢复
     /// capturing 状态，不用手动重试也能自愈。
     private func reportEncodeFailure(_ text: String) {
@@ -724,7 +674,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         emitStatus(ScreenCaptureStatus(
             phase: .failed,
             message: text,
-            guidance: "采集仍在运行，编码恢复后画面自动继续；持续失败可点下方按钮重试采集",
+            guidance: "采集仍在运行，帧转换恢复后画面自动继续；持续失败可点下方按钮重试采集",
             canRetry: true))
     }
 

@@ -19,15 +19,13 @@ import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import dev.littlelaw.android.LittleLawApp
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * MediaProjection 截屏服务:真实采集 -> 降采样 -> Bitmap
- * 双路:WebRTC H264 硬编(bitmapSink)与 JPEG 帧通道
- * (frameSink,remote.sendMediaFrame codec=jpeg)。WebRTC
- * 真连通后停 JPEG 编码(jpegNeeded=false)。
+ * 单路喂 WebRTC H264 硬编(bitmapSink)。远控只走
+ * WebRTC,无 JPEG 编码/上行/回退;帧未送入编码时
+ * lastError 如实说明,不假装已共享。
  *
  * 合规顺序(Android 14+ 硬要求):
  * 1. 每次会话都经系统授权弹窗,授权结果只用一次不可缓存;
@@ -35,7 +33,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 3. createVirtualDisplay 前先 registerCallback。
  *
  * 编码参数取 EngineRepository.capture*(主控工具栏画质/帧率):
- * 长边封顶、帧率封顶 15fps(JPEG 软编,更高只会发热卡顿),
+ * 长边封顶、帧率封顶 15fps(截屏管线上限),
  * 采集/编码/发送全在独立 HandlerThread,不堵主线程。
  * 常驻通知带一键断开;projection 被系统收回时自动收尾。
  */
@@ -45,7 +43,6 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
-    private val sequence = AtomicLong(0)
     @Volatile private var lastFrameAtMs = 0L
     @Volatile private var sending = false
 
@@ -123,7 +120,7 @@ class ScreenCaptureService : Service() {
             maxW.toFloat() / metrics.widthPixels.coerceAtLeast(1),
             maxH.toFloat() / metrics.heightPixels.coerceAtLeast(1),
         ).coerceAtLeast(0.1f)
-        // JPEG 编码要求偶数尺寸更稳妥。
+        // H264 硬编要求偶数尺寸。
         val width = ((metrics.widthPixels * scale).toInt() / 2 * 2).coerceAtLeast(2)
         val height = ((metrics.heightPixels * scale).toInt() / 2 * 2).coerceAtLeast(2)
         captureWidth = width
@@ -150,24 +147,17 @@ class ScreenCaptureService : Service() {
                     )
                     if (bitmap != null) {
                         try {
-                            // WebRTC H264 硬编先吃 Bitmap;
-                            // JPEG 仅在未连通/回退时编码上行。
-                            RemoteSessionController.onBitmap(
-                                bitmap, width, height,
-                            )
-                            if (RemoteSessionController.isJpegNeeded()) {
-                                val jpeg = bitmapToJpeg(bitmap)
-                                if (jpeg != null) {
-                                    RemoteSessionController.onFrame(
-                                        jpeg, width, height,
-                                        sequence.incrementAndGet(),
-                                    )
-                                    lastError = RemoteSessionController
-                                        .lastFrameError
-                                        ?.let { "画面帧未送达:$it" }
-                                }
+                            // 只喂 WebRTC H264 硬编;未消费
+                            // (未建连/已失败/硬编不可用)如实
+                            // 报错,无 JPEG 上行兜底。
+                            val consumed = RemoteSessionController
+                                .onBitmap(bitmap, width, height)
+                            lastError = if (consumed) {
+                                null
                             } else {
-                                lastError = null
+                                "截屏帧未送入 WebRTC 编码(WebRTC " +
+                                    "未建连/已失败或硬编不可用," +
+                                    "见协助状态;无 JPEG 回退)"
                             }
                         } finally {
                             bitmap.recycle()
@@ -177,7 +167,7 @@ class ScreenCaptureService : Service() {
                     sending = false
                 }
             } catch (e: Exception) {
-                lastError = "截屏编码失败:${e.message}"
+                lastError = "截屏帧处理失败:${e.message}"
             } finally {
                 image.close()
             }
@@ -211,13 +201,6 @@ class ScreenCaptureService : Service() {
             cropped
         }
         return bitmap
-    }
-
-    /** Bitmap -> JPEG 70(帧通道兜底)。 */
-    private fun bitmapToJpeg(bitmap: Bitmap): ByteArray? {
-        val out = ByteArrayOutputStream()
-        val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
-        return if (ok) out.toByteArray() else null
     }
 
     private fun stopCapturePipeline() {

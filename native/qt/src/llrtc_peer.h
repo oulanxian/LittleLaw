@@ -11,7 +11,7 @@
 //
 // 可用性:CMake 未链接到 libllwebrtc(LL_HAVE_LLWEBRTC
 // 未定义)时 available()=false,create() 返回详细原因,
-// 调用方如实回退 JPEG,不假装 WebRTC 可用。
+// 调用方如实报错诊断,不假装 WebRTC 可用。
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>

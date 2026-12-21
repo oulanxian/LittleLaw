@@ -4,26 +4,30 @@ import Foundation
 import LittleLawCore
 
 /// WebRTC 媒体轨协调器（3.1.0）：远控与通话各一个
-/// LlRtcPeer，信令经 facade 搬运，媒体走 RTP H264/PCM，
-/// 失败如实回退既有 JPEG/PCM 信令帧通道，不假装接通。
+/// LlRtcPeer，信令经 facade 搬运，媒体走 RTP H264/PCM。
 ///
-/// 远控（已配对会话；公网远控 facade 无 webrtc 信令，
-/// 继续 JPEG，见 AppState.applyPublicState 注释）：
+/// 远控只走 WebRTC H264，没有 JPEG 回退/保底/拉帧通道
+/// （公网远控 facade 无 webrtc 信令，画面不可用并如实
+/// 报错，见 AppState.applyPublicState 注释）：
 /// - 被控授权后（remote active/host）建 PC
 ///   （sendVideo h264、recvVideo false、dataChannels true），
 ///   create_offer 经 remote.webrtcOffer 发出，入站
 ///   remoteWebRtcAnswer/Ice 喂 PC，本地 ICE 经
 ///   remote.webrtcIce 发出；采集帧 VT 硬编 Annex-B 上行。
 /// - 主控收 offer 建 PC（recvVideo true）set_remote+answer，
-///   media_cb H264 硬解渲染（优先于 JPEG 帧轮询），输入
+///   media_cb H264 硬解渲染，输入
 ///   优先 DataChannel（ll-input/ll-pointer），失败回退
 ///   remote.sendInput。
-/// - 回退口径：JPEG 通道在 WebRTC 真接通前一直跑（被控
-///   继续发 JPEG 帧、主控继续轮询），接通才停；8 秒无
-///   连接（被控）/无帧（主控）关 PC 回退 JPEG 并记日志，
-///   本会话不再重试（防两条通道反复横跳）。
+/// - 失败口径：被控以「H264 真产出并发出」为准宣告
+///   live（ICE connected 不算，真机曾首帧后硬编连续
+///   失败导致画面冻结）；编/解码持续失败不关 PC，编码器
+///   自恢复（重建会话/降档/关键帧）、解码器重置等关键
+///   帧，期间界面与日志明确报错、画面可能冻结，不切
+///   JPEG。建连失败/ICE failed/8 秒未连接/断连 8 秒未
+///   恢复则关 PC 并判定本会话失败（结束会话后可重试），
+///   同样不回退 JPEG。
 ///
-/// 通话：执行内核 callActions（createPeerConnection/
+/// 通话（与远控不同，保留 JPEG/PCM 信令帧回退）：执行内核 callActions（createPeerConnection/
 /// createOffer/setRemoteDescription/createAnswer/
 /// addIceCandidate/closePeerConnection，带 generation），
 /// 本地 SDP/ICE 经 call.localOffer/localAnswer/
@@ -41,10 +45,13 @@ final class WebRtcCoordinator {
 
     var engineProvider: (@MainActor () -> LittleLawEngine?)?
     var onLog: (@MainActor (String) -> Void)?
-    /// 主控远控画面（硬解帧，替代 JPEG 轮询帧）。
+    /// 主控远控画面（WebRTC H264 硬解帧，唯一画面来源）。
     var onRemoteFrame: (@MainActor (CGImage) -> Void)?
-    /// remoteVideoLive 变化（AppState 据此停/恢复帧轮询）。
-    var onRemoteLiveChanged: (@MainActor () -> Void)?
+    /// 远控画面诊断文案（降级/失败原因；nil=已恢复）。
+    /// AppState 显示到主控画面区与被控状态区。
+    var onRemoteNote: (@MainActor (String?) -> Void)?
+    /// 被控已成功发出 H264 帧数（节流回调，界面证明真在发）。
+    var onRemoteEncodedCount: (@MainActor (Int64) -> Void)?
     /// 被控收到 DataChannel 输入事件（AppState 做权限门控后注入）。
     var onRemoteInput: (@MainActor (JSONValue) -> Void)?
     var onCallVideo: (@MainActor (CGImage) -> Void)?
@@ -66,18 +73,26 @@ final class WebRtcCoordinator {
     private var remoteConnected = false
     private var remoteConnState = ""
     private var remoteDescSet = false
-    private var remoteFallbackDone = false
+    private var remoteFailed = false
     private var remoteIceBuffer: [(String, String?, Int?)] = []
     private var remoteSeenCandidates: Set<String> = []
     private var remoteLastRemoteSdp: String?
     private var remoteWatchdog: Task<Void, Never>?
     private var remoteIceErrorLogged = false
     private var remoteSendErrorLogged = false
+    private var remoteSendFailures = 0
+    private var remoteEncodedCount: Int64 = 0
     private let remoteEncoder = H264Encoder()
     private let remoteDecoder = H264Decoder()
+    /// 硬编降级中：PC 不关、编码器继续自恢复，期间
+    /// 界面/日志报错，产出恢复后自动恢复画面。
+    private var remoteEncoderDegraded = false
+    /// 硬解降级中：解码器已重置等关键帧，界面/日志报错。
+    private var remoteDecoderDegraded = false
+    private var remoteDegradedLogAt = Date.distantPast
 
-    /// WebRTC 远控画面是否真在走（被控=已连接可停 JPEG
-    /// 上行；主控=已收到硬解帧可停 JPEG 轮询）。
+    /// WebRTC 远控画面是否真在走（被控=H264 真产出并
+    /// 发出；主控=已收到硬解帧）。
     private(set) var remoteVideoLive = false
 
     var isRemoteHostLive: Bool {
@@ -112,10 +127,37 @@ final class WebRtcCoordinator {
     private var callSendErrorLogged = false
     private let callEncoder = H264Encoder()
     private let callDecoder = H264Decoder()
+    /// 通话硬编降级中：视频走 JPEG 信令帧保底，音频
+    /// RTP 不受影响，编码器继续自恢复。
+    private var callVideoDegraded = false
+    /// callVideoDegraded 跨线程镜像（编码回调在 VT 线程读）。
+    nonisolated private let callDegradedFlag = BoolFlag()
+    private var callDegradedLogAt = Date.distantPast
 
     /// WebRTC 通话是否真接通（已连接或已收到媒体帧）：
     /// true 时 AppState 停 facade JPEG/PCM 帧分流。
     private(set) var callLive = false
+
+    /// 通话视频是否真走 H264 轨（AppState 据此决定
+    /// JPEG 信令帧是否上行；降级时 JPEG 保底恢复）。
+    var callVideoLive: Bool {
+        callLive && !callVideoDegraded
+    }
+
+    init() {
+        // 编码器诊断（首败/降档/恢复）进远控/通话日志，
+        // 带 VT status 与档位，真机反馈可直接定位。
+        remoteEncoder.onDiagnostic = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.log("远控\(text)（WebRTC 会话不关，编码器自恢复中，不回退 JPEG）")
+            }
+        }
+        callEncoder.onDiagnostic = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.log("通话\(text)（JPEG 信令帧保底，WebRTC 会话不关）")
+            }
+        }
+    }
 
     private func log(_ text: String) {
         onLog?(text)
@@ -153,15 +195,15 @@ final class WebRtcCoordinator {
             remoteSessionKey = key
             remoteRole = role
             remotePeerId = peerId
-            remoteFallbackDone = false
+            remoteFailed = false
         }
-        guard !remoteFallbackDone, remotePeer == nil,
+        guard !remoteFailed, remotePeer == nil,
               !remoteStarting else { return }
         if role == "host" {
             startRemoteHost()
         } else {
-            // 主控等被控 offer：8 秒无帧（含 offer 没来）
-            // 回退 JPEG（轮询本来就在跑，不假装在等 WebRTC）。
+            // 主控等被控 offer：8 秒无连接/无帧（含 offer
+            // 没来）判定失败并报错，不假装在等画面。
             startRemoteWatchdog()
         }
     }
@@ -177,7 +219,7 @@ final class WebRtcCoordinator {
             guard epoch == self.remoteEpoch,
                   self.remoteRole == "host",
                   self.remotePeer == nil,
-                  !self.remoteFallbackDone else { return }
+                  !self.remoteFailed else { return }
             do {
                 let peer = try self.makeRemotePeer(config: LlRtcConfig(
                     iceServers: iceServers,
@@ -195,9 +237,9 @@ final class WebRtcCoordinator {
                         code: -1, message: "内核未连接，offer 未发出")
                 }
                 _ = try await engine.remoteWebRtcOffer(sdp: offer)
-                self.log("WebRTC 远控 offer 已发出，等待对方 answer 与 ICE 连接（接通前继续 JPEG 画面）")
+                self.log("WebRTC 远控 offer 已发出，等待对方 answer 与 ICE 连接与 H264 首帧产出")
             } catch {
-                self.fallbackRemote(
+                self.failRemote(
                     reason: "建连失败：\(Self.describe(error))",
                     sendBye: false)
             }
@@ -229,17 +271,64 @@ final class WebRtcCoordinator {
         remoteEncoder.setTarget(
             maxWidth: remoteMaxWidth, fps: remoteFps)
         let fps = remoteFps
+        let epoch = remoteEpoch
         remoteEncoder.onEncoded = { [weak self, weak peer] data, _ in
             guard let peer else { return }
             do {
                 try peer.sendVideo(
                     codec: 0, data: data,
                     durationMs: UInt32(max(1, 1000 / max(1, fps))))
+                Task { @MainActor [weak self] in
+                    self?.noteRemoteEncodedOutput(epoch: epoch)
+                }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.noteRemoteSendError(error)
+                    self?.noteRemoteSendError(error, epoch: epoch)
                 }
             }
+        }
+    }
+
+    /// H264 真产出并发出一帧：被控才宣告 live（含降级
+    /// 恢复）。ICE connected 本身不算数。逐帧调用，帧数
+    /// 节流上报；已 live 且未降级时只计数。
+    private func noteRemoteEncodedOutput(epoch: Int) {
+        guard epoch == remoteEpoch, remoteRole == "host",
+              remotePeer != nil, remoteConnected,
+              !remoteFailed else { return }
+        remoteSendFailures = 0
+        remoteEncodedCount += 1
+        if remoteEncodedCount == 1 || remoteEncodedCount % 15 == 0 {
+            onRemoteEncodedCount?(remoteEncodedCount)
+        }
+        guard !remoteVideoLive else { return }
+        let recovered = remoteEncoderDegraded
+        remoteEncoderDegraded = false
+        remoteVideoLive = true
+        remoteWatchdog?.cancel()
+        remoteWatchdog = nil
+        log(recovered
+            ? "WebRTC 远控 H264 编码已恢复（降级档 \(remoteEncoder.degradationLevel)），画面继续走 WebRTC"
+            : "WebRTC 远控 H264 首帧已发出（WebRTC 媒体轨）")
+        onRemoteNote?(nil)
+    }
+
+    /// 硬编/硬解持续失败：不关 PC、不发 bye，编解码器
+    /// 自恢复；界面与日志明确报错（节流 10 秒），画面
+    /// 可能冻结，不切 JPEG。
+    private func noteRemoteDegraded(reason: String) {
+        let wasLive = remoteVideoLive
+        if wasLive {
+            remoteVideoLive = false
+        }
+        if wasLive
+            || Date().timeIntervalSince(remoteDegradedLogAt) > 10 {
+            remoteDegradedLogAt = Date()
+            let text = "远控 H264 画面中断：\(reason)。"
+                + "编解码正在自恢复（重建/降档/等关键帧），"
+                + "远控只走 WebRTC、不回退 JPEG，画面可能冻结"
+            log(text)
+            onRemoteNote?(text)
         }
     }
 
@@ -253,8 +342,8 @@ final class WebRtcCoordinator {
                 log("收到远控 WebRTC offer 但本机不是主控会话，已忽略")
                 return
             }
-            if remoteFallbackDone {
-                log("收到远控 WebRTC offer，但本会话已回退 JPEG，不再建连")
+            if remoteFailed {
+                log("收到远控 WebRTC offer，但本会话已判定失败，不再建连（结束会话后重试，不回退 JPEG）")
                 return
             }
             acceptRemoteOffer(sdp: sdp)
@@ -270,7 +359,7 @@ final class WebRtcCoordinator {
                 flushRemoteIceBuffer()
                 log("已收到对方 WebRTC answer，ICE 连接中")
             } catch {
-                fallbackRemote(
+                failRemote(
                     reason: "设置 answer 失败：\(Self.describe(error))",
                     sendBye: true)
             }
@@ -292,12 +381,12 @@ final class WebRtcCoordinator {
             log("对方 ICE 收集完成")
         case "remoteWebRtcBye":
             let reason = payload["reason"]?.stringValue ?? ""
-            fallbackRemote(
+            failRemote(
                 reason: "对方拆除 WebRTC 媒体轨\(reason.isEmpty ? "" : "（\(reason)）")",
                 sendBye: false)
         case "remoteWebRtcDropped":
             let message = payload["message"]?.stringValue ?? ""
-            log("远控 WebRTC 信令被内核丢弃：\(message)（JPEG 通道不受影响）")
+            log("远控 WebRTC 信令被内核丢弃：\(message)（画面可能受影响）")
         default:
             break
         }
@@ -321,7 +410,7 @@ final class WebRtcCoordinator {
             guard epoch == self.remoteEpoch,
                   self.remoteRole == "controller",
                   self.remotePeer == nil,
-                  !self.remoteFallbackDone else { return }
+                  !self.remoteFailed else { return }
             do {
                 let peer = try self.makeRemotePeer(config: LlRtcConfig(
                     iceServers: iceServers,
@@ -335,7 +424,7 @@ final class WebRtcCoordinator {
                 self.remotePeer = peer
                 self.answerRemoteOffer(peer: peer, sdp: sdp)
             } catch {
-                self.fallbackRemote(
+                self.failRemote(
                     reason: "建连失败：\(Self.describe(error))",
                     sendBye: false)
             }
@@ -356,15 +445,15 @@ final class WebRtcCoordinator {
             Task { @MainActor [weak self] in
                 do {
                     _ = try await engine.remoteWebRtcAnswer(sdp: answer)
-                    self?.log("WebRTC 远控 answer 已发出，等待 ICE 连接与首帧（接通前继续 JPEG 画面）")
+                    self?.log("WebRTC 远控 answer 已发出，等待 ICE 连接与 H264 首帧")
                 } catch {
-                    self?.fallbackRemote(
+                    self?.failRemote(
                         reason: "answer 发出失败：\(Self.describe(error))",
                         sendBye: false)
                 }
             }
         } catch {
-            fallbackRemote(
+            failRemote(
                 reason: "处理 offer 失败：\(Self.describe(error))",
                 sendBye: true)
         }
@@ -422,24 +511,23 @@ final class WebRtcCoordinator {
                 remoteConnected = true
                 if remoteRole == "host" {
                     remoteEncoder.requestKeyframe()
+                    // 不在此宣告 live：等 H264 真产出并发出
+                    // （noteRemoteEncodedOutput）才算画面真在
+                    // 走，否则硬编首帧后失效会误报已接通。
                     if !remoteVideoLive {
-                        remoteVideoLive = true
-                        log("WebRTC 远控已连接（H264 媒体轨），停止 JPEG 画面上行")
-                        onRemoteLiveChanged?()
+                        log("WebRTC 远控已连接，等待 H264 首帧产出")
                     }
                 } else {
                     log("WebRTC 远控已连接，等待首帧画面")
                 }
             case "failed":
-                fallbackRemote(reason: "ICE 连接失败", sendBye: true)
+                failRemote(reason: "ICE 连接失败", sendBye: true)
             case "disconnected":
-                if remoteVideoLive {
-                    log("WebRTC 远控连接中断（disconnected），8 秒未恢复将回退 JPEG")
-                    scheduleRemoteDisconnectCheck(epoch: epoch)
-                }
+                log("WebRTC 远控连接中断（disconnected），8 秒未恢复将判定失败（不回退 JPEG）")
+                scheduleRemoteDisconnectCheck(epoch: epoch)
             case "closed":
-                if !remoteFallbackDone {
-                    fallbackRemote(
+                if !remoteFailed {
+                    failRemote(
                         reason: "PeerConnection 已关闭", sendBye: false)
                 }
             default:
@@ -479,34 +567,52 @@ final class WebRtcCoordinator {
         }
         if let image {
             if !remoteVideoLive {
+                let recovered = remoteDecoderDegraded
+                remoteDecoderDegraded = false
                 remoteVideoLive = true
                 remoteWatchdog?.cancel()
                 remoteWatchdog = nil
-                log("WebRTC 远控首帧已到（H264 硬解），停止 JPEG 帧轮询")
-                onRemoteLiveChanged?()
+                log(recovered
+                    ? "WebRTC 远控 H264 解码已恢复，画面继续走 WebRTC"
+                    : "WebRTC 远控首帧已到（H264 硬解）")
+                onRemoteNote?(nil)
             }
             onRemoteFrame?(image)
         } else if frame.kind == 0,
                   remoteDecoder.consecutiveFailures >= 30,
-                  !remoteFallbackDone {
-            fallbackRemote(
-                reason: "H264 解码连续失败 \(remoteDecoder.consecutiveFailures) 帧",
-                sendBye: true)
+                  !remoteFailed {
+            // 不关 PC：重置解码器等下一个周期关键帧
+            // （约 2 秒）自恢复，期间界面/日志报错。
+            let failures = remoteDecoder.consecutiveFailures
+            remoteDecoder.reset()
+            remoteDecoderDegraded = true
+            noteRemoteDegraded(
+                reason: "H264 解码连续失败 \(failures) 帧，已重置解码器等关键帧")
         }
     }
 
-    /// 被控采集帧上行（WebRTC 已连接才编码发送；未连接时
-    /// JPEG 通道在跑，不浪费硬编）。
+    /// 被控采集帧上行（WebRTC 已连接才编码发送；未连接
+    /// 时不浪费硬编，画面等连接与首帧产出）。
     func sendScreenBuffer(_ pixelBuffer: CVPixelBuffer) {
         guard remoteRole == "host", remotePeer != nil,
-              remoteConnected, !remoteFallbackDone else { return }
+              remoteConnected, !remoteFailed else { return }
         remoteEncoder.setTarget(
             maxWidth: remoteMaxWidth, fps: remoteFps)
-        if !remoteEncoder.encode(pixelBuffer),
-           remoteEncoder.consecutiveFailures >= 30 {
-            fallbackRemote(
-                reason: "H264 硬编连续失败 \(remoteEncoder.consecutiveFailures) 帧",
-                sendBye: true)
+        _ = remoteEncoder.encode(pixelBuffer)
+        // 失败不关会话：编码器内部已失效重建/降档/强制
+        // 关键帧；连续失败或长时间无产出时界面/日志明确
+        // 报错，产出恢复后 noteRemoteEncodedOutput 清除。
+        let failures = remoteEncoder.consecutiveFailures
+        let staleOutput = remoteVideoLive
+            && (remoteEncoder.lastOutputAt.map {
+                Date().timeIntervalSince($0) > 3
+            } ?? false)
+        if failures >= 5 || staleOutput {
+            remoteEncoderDegraded = true
+            noteRemoteDegraded(
+                reason: "H264 硬编连续失败 \(failures) 帧"
+                    + "（降级档 \(remoteEncoder.degradationLevel)"
+                    + "，\(remoteEncoder.lastFailureReason ?? "无产出")）")
         }
     }
 
@@ -514,7 +620,7 @@ final class WebRtcCoordinator {
     /// 回退 remote.sendInput（权限门控在 AppState 先判）。
     func sendRemoteInput(event: [String: JSONValue]) -> Bool {
         guard remoteRole == "controller", let peer = remotePeer,
-              !remoteFallbackDone,
+              !remoteFailed,
               let data = try? JSONEncoder().encode(
                 JSONValue.object(event)) else {
             return false
@@ -526,10 +632,21 @@ final class WebRtcCoordinator {
         return peer.trySendData(label: label, data: data)
     }
 
-    private func noteRemoteSendError(_ error: Error) {
-        guard !remoteSendErrorLogged else { return }
-        remoteSendErrorLogged = true
-        log("WebRTC 远控帧发送失败：\(Self.describe(error))（持续失败将由看门狗/断连回退 JPEG）")
+    private func noteRemoteSendError(_ error: Error, epoch: Int) {
+        guard epoch == remoteEpoch, !remoteFailed else { return }
+        remoteSendFailures += 1
+        if !remoteSendErrorLogged {
+            remoteSendErrorLogged = true
+            log("WebRTC 远控帧发送失败：\(Self.describe(error))（持续失败将判定本会话失败）")
+        }
+        // 约 3 秒（15fps）帧帧发不出去：画面已实际中断，
+        // 判定失败如实报错，不无限假装在发、不回退 JPEG。
+        if remoteSendFailures >= 45 {
+            failRemote(
+                reason: "H264 帧发送持续失败 \(remoteSendFailures) 次："
+                    + Self.describe(error),
+                sendBye: true)
+        }
     }
 
     private func startRemoteWatchdog() {
@@ -540,9 +657,17 @@ final class WebRtcCoordinator {
             guard let self, !Task.isCancelled,
                   epoch == self.remoteEpoch,
                   !self.remoteVideoLive,
-                  !self.remoteFallbackDone,
+                  !self.remoteFailed,
                   self.remoteSessionKey != nil else { return }
-            self.fallbackRemote(
+            if self.remoteConnected {
+                // ICE 已通但 H264 未产出/未到帧：关 PC 只会
+                // 连 DataChannel 输入一起丢。保留会话等编解
+                // 码自恢复，界面/日志明确报错。
+                self.noteRemoteDegraded(
+                    reason: "已连接 8 秒 H264 仍未产出/未到帧")
+                return
+            }
+            self.failRemote(
                 reason: self.remoteRole == "host"
                     ? "8 秒无连接" : "8 秒无连接/无画面帧",
                 sendBye: self.remotePeer != nil)
@@ -554,28 +679,29 @@ final class WebRtcCoordinator {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard let self, epoch == self.remoteEpoch,
                   self.remoteConnState == "disconnected",
-                  !self.remoteFallbackDone else { return }
-            self.fallbackRemote(
+                  !self.remoteFailed else { return }
+            self.failRemote(
                 reason: "连接中断 8 秒未恢复", sendBye: true)
         }
     }
 
-    /// 回退 JPEG：关 PC、恢复 JPEG 通道、本会话不重试。
-    private func fallbackRemote(reason: String, sendBye: Bool) {
-        guard remoteSessionKey != nil, !remoteFallbackDone else {
+    /// 判定本会话 WebRTC 失败：关 PC、界面与日志明确
+    /// 报错、本会话不重试（结束会话后可重新尝试）。
+    /// 远控没有 JPEG 回退，画面就此不可用，不假装有画面。
+    private func failRemote(reason: String, sendBye: Bool) {
+        guard remoteSessionKey != nil, !remoteFailed else {
             return
         }
-        remoteFallbackDone = true
-        let wasLive = remoteVideoLive
+        remoteFailed = true
         closeRemotePeer()
-        log("WebRTC 远控未接通（\(reason)），已回退 JPEG 画面通道")
+        let text = "WebRTC 远控失败（\(reason)），画面不可用"
+            + "（远控只走 WebRTC，不回退 JPEG）；结束本次会话后可重试"
+        log(text)
+        onRemoteNote?(text)
         if sendBye, let engine {
             Task {
                 _ = try? await engine.remoteWebRtcBye(reason: reason)
             }
-        }
-        if wasLive {
-            onRemoteLiveChanged?()
         }
     }
 
@@ -595,6 +721,10 @@ final class WebRtcCoordinator {
         remoteLastRemoteSdp = nil
         remoteIceErrorLogged = false
         remoteSendErrorLogged = false
+        remoteSendFailures = 0
+        remoteEncodedCount = 0
+        remoteEncoderDegraded = false
+        remoteDecoderDegraded = false
         remoteEncoder.onEncoded = nil
         remoteEncoder.reset()
         remoteDecoder.reset()
@@ -608,11 +738,13 @@ final class WebRtcCoordinator {
                     reason: "session ended")
             }
         }
+        let hadSession = remoteSessionKey != nil
         closeRemotePeer()
+        if hadSession { onRemoteNote?(nil) }
         remoteSessionKey = nil
         remoteRole = nil
         remotePeerId = nil
-        remoteFallbackDone = false
+        remoteFailed = false
     }
 
     // MARK: - 通话会话同步
@@ -802,11 +934,22 @@ final class WebRtcCoordinator {
                 })
             callPeer = peer
             callEncoder.setTarget(maxWidth: 640, fps: 15)
+            let epoch = callEpoch
             callEncoder.onEncoded = { [weak self, weak peer] data, _ in
                 guard let peer else { return }
                 do {
                     try peer.sendVideo(
                         codec: 0, data: data, durationMs: 66)
+                    guard self?.callDegradedFlag.value == true else {
+                        return
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self, epoch == self.callEpoch,
+                              self.callVideoDegraded else { return }
+                        self.callVideoDegraded = false
+                        self.callDegradedFlag.value = false
+                        self.log("通话 H264 编码已恢复（降级档 \(self.callEncoder.degradationLevel)），停止 JPEG 信令帧保底")
+                    }
                 } catch {
                     Task { @MainActor [weak self] in
                         self?.noteCallSendError(error)
@@ -945,8 +1088,11 @@ final class WebRtcCoordinator {
             } else if frame.kind == 0,
                       callDecoder.consecutiveFailures >= 30,
                       !callFallbackDone {
-                fallbackCall(
-                    reason: "H264 解码连续失败 \(callDecoder.consecutiveFailures) 帧")
+                // 不关 PC：重置解码器等周期关键帧自恢复，
+                // 音频 RTP 不受影响。
+                let failures = callDecoder.consecutiveFailures
+                callDecoder.reset()
+                log("通话 H264 解码连续失败 \(failures) 帧，已重置解码器等关键帧（会话不关）")
             }
         default:
             break
@@ -978,15 +1124,28 @@ final class WebRtcCoordinator {
     /// 摄像头帧上行（硬编 Annex-B）。返回 false 时
     /// AppState 的 JPEG 信令帧继续走。
     func sendCallVideoBuffer(_ pixelBuffer: CVPixelBuffer) -> Bool {
-        guard callLive, callVideo, callPeer != nil,
-              !callFallbackDone else { return false }
-        if !callEncoder.encode(pixelBuffer),
-           callEncoder.consecutiveFailures >= 30 {
-            fallbackCall(
-                reason: "H264 硬编连续失败 \(callEncoder.consecutiveFailures) 帧")
+        // 降级期间也要继续喂编码器自恢复，故门控看
+        // 连接而非 callVideoLive。
+        guard callLive || callConnected, callVideo,
+              callPeer != nil, !callFallbackDone else {
             return false
         }
-        return true
+        _ = callEncoder.encode(pixelBuffer)
+        let failures = callEncoder.consecutiveFailures
+        if failures >= 5 {
+            if !callVideoDegraded
+                || Date().timeIntervalSince(callDegradedLogAt) > 10 {
+                callDegradedLogAt = Date()
+                log("通话 H264 硬编连续失败 \(failures) 帧"
+                    + "（降级档 \(callEncoder.degradationLevel)"
+                    + "，\(callEncoder.lastFailureReason ?? "无产出")）"
+                    + "，视频切 JPEG 信令帧保底，会话不关")
+            }
+            callVideoDegraded = true
+            callDegradedFlag.value = true
+            return false
+        }
+        return !callVideoDegraded
     }
 
     private func noteCallSendError(_ error: Error) {
@@ -1047,6 +1206,8 @@ final class WebRtcCoordinator {
         callLastRemoteSdp = nil
         callIceErrorLogged = false
         callSendErrorLogged = false
+        callVideoDegraded = false
+        callDegradedFlag.value = false
         callEncoder.onEncoded = nil
         callEncoder.reset()
         callDecoder.reset()

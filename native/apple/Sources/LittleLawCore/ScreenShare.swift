@@ -43,8 +43,8 @@ public enum AssistCapability: Equatable, Sendable {
 /// 主控方在对方画面上画的标注（看屏指导用，坐标归一化 0...1）。
 /// 发送走 facade remote.sendInput 的 annotation 事件
 /// （内核已支持，见 Models.remoteSendInput），不再有
-/// 独立的接收端协议桩：画面帧走约定 remote.frameLatest
-/// 轮询（见 Models 约定段），iOS 被控侧帧源是 Broadcast
+/// 独立的接收端协议桩：画面只走 WebRTC H264 媒体轨
+/// （见 WebRtcSignaling.swift），iOS 被控侧帧源是 Broadcast
 /// Upload Extension（见 LittleLawBroadcast/SampleHandler.swift），
 /// 扩展进程内存上限很紧（约 50MB 量级），编码与推流策略
 /// 需真机实测。
