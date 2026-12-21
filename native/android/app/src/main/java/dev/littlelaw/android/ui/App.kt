@@ -93,6 +93,7 @@ fun LittleLawApp(repository: EngineRepository) {
         var openChat by remember { mutableStateOf<ConversationItem?>(null) }
         var openPeer by remember { mutableStateOf<PeerInfo?>(null) }
         var assistTarget by remember { mutableStateOf<PeerInfo?>(null) }
+        var assistOrigin by rememberSaveable { mutableStateOf(Destination.WORKBENCH) }
         var showScanPair by remember { mutableStateOf(false) }
         var scanPairMyCode by remember { mutableStateOf(false) }
         val callAlert by repository.callAlert.collectAsState()
@@ -144,6 +145,20 @@ fun LittleLawApp(repository: EngineRepository) {
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
             snackbarHost = { if (!showRemoteScreen) SnackbarHost(snackbar) },
             bottomBar = {
+                Column {
+                    if (!showRemoteScreen && ready != null && remoteState != null &&
+                        remoteState.state in listOf("active", "requesting")) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { showRemoteScreen = true }, modifier = Modifier.weight(1f)) {
+                                Text("返回协助 · " + ready.peerName(remoteState.peerId), maxLines = 1)
+                            }
+                            TextButton(onClick = { repository.remoteEnd() }) {
+                                Text(if (remoteState.state == "active") "断开" else "取消申请",
+                                    color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
                 Box(
                     modifier = Modifier.fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 10.dp)
@@ -203,6 +218,7 @@ fun LittleLawApp(repository: EngineRepository) {
                             }
                     }
                 }
+                }
             },
         ) { padding ->
             Box(
@@ -235,6 +251,7 @@ fun LittleLawApp(repository: EngineRepository) {
                         },
                         onOpenAssist = { target ->
                             openPeer = null
+                            assistOrigin = destination
                             assistTarget = target
                             destination = Destination.ASSIST
                         },
@@ -245,6 +262,7 @@ fun LittleLawApp(repository: EngineRepository) {
                             transportSettings = transportSettings,
                             repository = repository,
                             onOpenAssist = {
+                                assistOrigin = destination
                                 assistTarget = null
                                 destination = Destination.ASSIST
                             },
@@ -261,10 +279,6 @@ fun LittleLawApp(repository: EngineRepository) {
                             state = state,
                             repository = repository,
                             onOpenDevice = { openPeer = it },
-                            onOpenAssist = {
-                                assistTarget = null
-                                destination = Destination.ASSIST
-                            },
                             onScanPair = { myCode ->
                                 scanPairMyCode = myCode
                                 showScanPair = true
@@ -285,9 +299,11 @@ fun LittleLawApp(repository: EngineRepository) {
                             state = state,
                             repository = repository,
                             targetPeer = assistTarget,
-                            onBack = { destination = Destination.WORKBENCH },
-                            onOpenRemote = { showRemoteScreen = true },
-                            onNotice = showNotice,
+                            onBack = {
+                                openPeer = ready?.peers?.firstOrNull { it.deviceId == assistTarget?.deviceId }
+                                destination = assistOrigin
+                            },
+                            onPair = { scanPairMyCode = false; showScanPair = true },
                         )
                         Destination.SETTINGS -> SettingsScreen(
                             state = state,
