@@ -16,6 +16,8 @@
 #include <QPainter>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSet>
+#include <QScreen>
 #include <QStandardPaths>
 #include <QSlider>
 #include <QWheelEvent>
@@ -770,13 +772,26 @@ QString callReasonText(const QString &reason) {
 class RemoteCanvas : public QWidget {
 public:
   explicit RemoteCanvas(QWidget *parent = nullptr) : QWidget(parent) {
-    setMinimumSize(640, 400);
+    setMinimumSize(320, 180);
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
     setStyleSheet(QStringLiteral("background:#101613;border-radius:16px;"));
   }
   std::function<void(const QJsonObject &)> onInput;
-  bool inputEnabled = true;
+  bool inputEnabled = false;
+  void releaseInput() {
+    if (!onInput) return;
+    for (int button : pressed_)
+      onInput({{"kind", "pointerUp"}, {"button", button}, {"x", last_.x()}, {"y", last_.y()}});
+    pressed_.clear();
+    for (int key : keys_)
+      onInput({{"kind", "keyUp"}, {"key", key}, {"modifiers", 0}});
+    keys_.clear();
+  }
+  void focusOutEvent(QFocusEvent *event) override {
+    releaseInput();
+    QWidget::focusOutEvent(event);
+  }
   void setFrame(const QPixmap &pix) {
     frame_ = pix;
     update();
@@ -799,7 +814,7 @@ protected:
   }
   bool normalize(const QPointF &pos, double *x, double *y) const {
     const QRectF r = imageRect();
-    if (r.width() <= 0 || r.height() <= 0 || !r.contains(pos))
+    if (frame_.isNull() || r.isEmpty() || !r.contains(pos))
       return false;
     *x = (pos.x() - r.left()) / r.width();
     *y = (pos.y() - r.top()) / r.height();
@@ -820,8 +835,20 @@ protected:
   }
   void sendPointer(const QString &kind, QMouseEvent *e) {
     double x = 0, y = 0;
-    if (!inputEnabled || !onInput || !normalize(e->position(), &x, &y))
+    if (!inputEnabled || !onInput) return;
+    const int button = int(e->button());
+    const bool up = e->type() == QEvent::MouseButtonRelease;
+    if (up && !pressed_.remove(button)) return;
+    if (e->type() == QEvent::MouseMove && pressed_.isEmpty()) return;
+    if (normalize(e->position(), &x, &y)) {
+      last_ = {x, y};
+    } else if (up) {
+      x = last_.x();
+      y = last_.y();
+    } else {
       return;
+    }
+    if (kind == QStringLiteral("pointerDown")) pressed_.insert(button);
     onInput(QJsonObject{{"kind", kind},
                         {"x", x},
                         {"y", y},
@@ -841,8 +868,7 @@ protected:
   }
   void wheelEvent(QWheelEvent *e) override {
     double x = 0.5, y = 0.5;
-    normalize(e->position(), &x, &y);
-    if (inputEnabled && onInput)
+    if (inputEnabled && onInput && normalize(e->position(), &x, &y))
       onInput(QJsonObject{{"kind", QStringLiteral("wheel")},
                           {"x", x},
                           {"y", y},
@@ -852,8 +878,10 @@ protected:
   void keyPressEvent(QKeyEvent *e) override { sendKey(e, true); }
   void keyReleaseEvent(QKeyEvent *e) override { sendKey(e, false); }
   void sendKey(QKeyEvent *e, bool down) {
-    if (inputEnabled && onInput)
-      onInput(QJsonObject{
+    if (!inputEnabled || !onInput || frame_.isNull()) return;
+    if (down) keys_.insert(e->key());
+    else if (!keys_.remove(e->key())) return;
+    onInput(QJsonObject{
           {"kind", down ? QStringLiteral("keyDown")
                         : QStringLiteral("keyUp")},
           {"key", e->key()},
@@ -862,6 +890,8 @@ protected:
   }
 
 private:
+  QSet<int> pressed_, keys_;
+  QPointF last_;
   QPixmap frame_;
   QString note_;
 };
@@ -1115,15 +1145,32 @@ void MainWindow::showIncomingCall(const QString &peerId, bool video) {
   dialog->activateWindow();
 }
 
+// --demo --screenshot also exercises the actual non-modal invitation layout.
+void MainWindow::saveDemoInvite(const QString &path) {
+  if (!demoMode_ || remoteInviteDialog_ || remoteState_ != RemoteState::Idle) return;
+  showRemoteInvite({{"peerId", "demo"}, {"peerName", "MacBook Air"},
+                    {"requestKey", "demo"}, {"safetyCode", "428 615"},
+                    {"deadlineMs", QDateTime::currentMSecsSinceEpoch() + 60000},
+                    {"requestedPermissions", QJsonObject{{"input", true}, {"clipboard", true},
+                                                         {"file", true}}}});
+  auto *preview = remoteInviteDialog_;
+  remoteInviteDialog_ = nullptr;
+  remoteState_ = RemoteState::Idle;
+  preview->grab().save(path);
+  preview->close();
+}
+
 void MainWindow::showRemoteInvite(const QJsonObject &event) {
   const QString peerId = event.value("peerId").toString();
-  if (remoteInviteDialog_ && remoteInvitePeerId_ == peerId) {
-    remoteInviteDialog_->raise();
-    remoteInviteDialog_->activateWindow();
+  const auto key = event.value("requestKey").toString();
+  if (remoteInviteDialog_ && remoteInvitePeerId_ == peerId && remoteRequestKey_ == key)
     return;
+  if (remoteInviteDialog_) {
+    auto *old = remoteInviteDialog_;
+    remoteInviteDialog_ = nullptr;
+    old->close();
   }
-  if (remoteInviteDialog_)
-    remoteInviteDialog_->close();
+  remoteRequestKey_ = key;
   remoteInvitePeerId_ = peerId;
   remotePeerId_ = peerId;
   remotePeerName_ = event.value("peerName").toString();
@@ -1151,31 +1198,43 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
   remoteInviteDialog_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowTitle(QStringLiteral("远程协助邀请"));
-  dialog->resize(440, 420);
+  dialog->resize(432, 420);
   auto *lay = new QVBoxLayout(dialog);
   lay->setContentsMargins(26, 24, 26, 22);
   lay->setSpacing(10);
-  QString routeText;
+  QString routeText = QStringLiteral("已配对设备");
   for (const auto &d : devices_)
-    if (d.deviceId == peerId)
+    if (d.deviceId == peerId && !d.routeText().isEmpty())
       routeText = d.routeText();
-  auto *title = label(
-      QStringLiteral("「%1」请求查看你的屏幕%2")
-          .arg(remotePeerName_,
-               reqInput ? QStringLiteral("并进行操作") : QString()),
-      15, QFont::DemiBold);
+  auto *title = label(QStringLiteral("共享你的屏幕？"), 20, QFont::DemiBold);
+  title->setStyleSheet(QStringLiteral("font-size:20px;font-weight:600;background:transparent;"));
+  title->setTextFormat(Qt::PlainText);
   title->setWordWrap(true);
   lay->addWidget(title);
-  if (!routeText.isEmpty())
-    lay->addWidget(muted(QStringLiteral("连接模式:%1").arg(routeText), 12));
+  auto *who = label(QStringLiteral("%1  %2").arg(remotePeerName_.left(64),
+        reqInput ? QStringLiteral("申请查看并操作") : QStringLiteral("申请查看")), 15);
+  who->setTextFormat(Qt::PlainText);
+  who->setWordWrap(true);
+  lay->addWidget(who);
+  auto *deadline = muted(routeText, 12);
+  lay->addWidget(deadline);
   const QString safety = event.value("safetyCode").toString();
-  if (!safety.isEmpty())
-    lay->addWidget(muted(
-        QStringLiteral("安全码 %1,请与对方核对一致后再允许").arg(safety),
-        12));
+  if (!safety.isEmpty()) {
+    auto *code = label(QStringLiteral("核对安全码    %1").arg(safety), 16, QFont::DemiBold);
+    code->setTextFormat(Qt::PlainText);
+    code->setStyleSheet(QStringLiteral("background:rgba(40,147,118,0.10);border-radius:10px;"
+                                      "font-weight:600;font-size:16px;padding:12px;"));
+    lay->addWidget(code);
+  }
   const QString reason = event.value("reason").toString();
-  if (!reason.isEmpty())
-    lay->addWidget(muted(QStringLiteral("对方说明:%1").arg(reason), 12));
+  if (!reason.isEmpty() && !reason.startsWith(QStringLiteral("请求控制")) &&
+      reason != QStringLiteral("申请操作你的设备") &&
+      reason != QStringLiteral("申请仅查看你的屏幕")) {
+    auto *why = muted(reason.left(120), 12);
+    why->setTextFormat(Qt::PlainText);
+    why->setWordWrap(true);
+    lay->addWidget(why);
+  }
   if (!requestedKnown)
     lay->addWidget(muted(
         QStringLiteral("对方申请权限明细未随邀请到达,以下按本机默认"
@@ -1183,22 +1242,22 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
         12));
   auto *permCard = glassCard();
   auto *permLay = vbox(permCard, 16, 6);
-  permLay->addWidget(sectionTitle(QStringLiteral("允许的权限(可收紧)")));
+  permLay->addWidget(sectionTitle(QStringLiteral("本次允许对方")));
   auto *viewBox = new QCheckBox(QStringLiteral("查看屏幕"));
   viewBox->setChecked(true);
   viewBox->setEnabled(false);
-  auto *inputBox = new QCheckBox(QStringLiteral("操作(鼠标/键盘)"));
-  inputBox->setChecked(reqInput);
+  auto *inputBox = new QCheckBox(QStringLiteral("操作鼠标和键盘"));
+  inputBox->setChecked(reqInput && permInput_);
   inputBox->setEnabled(!requestedKnown || reqInput);
   if (requestedKnown && !reqInput)
     inputBox->setText(QStringLiteral("操作(对方未申请)"));
   auto *clipBox = new QCheckBox(QStringLiteral("同步剪贴板"));
-  clipBox->setChecked(reqClipboard);
+  clipBox->setChecked(reqClipboard && permClipboard_);
   clipBox->setEnabled(!requestedKnown || reqClipboard);
   if (requestedKnown && !reqClipboard)
     clipBox->setText(QStringLiteral("同步剪贴板(对方未申请)"));
   auto *fileBox = new QCheckBox(QStringLiteral("传输文件"));
-  fileBox->setChecked(reqFile);
+  fileBox->setChecked(reqFile && permFile_);
   fileBox->setEnabled(!requestedKnown || reqFile);
   if (requestedKnown && !reqFile)
     fileBox->setText(QStringLiteral("传输文件(对方未申请)"));
@@ -1207,43 +1266,64 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
   permLay->addWidget(clipBox);
   permLay->addWidget(fileBox);
   lay->addWidget(permCard);
-  lay->addWidget(muted(QStringLiteral("允许后你可随时在被控界面一键断开"), 12));
+  lay->addWidget(muted(QStringLiteral("仅本次生效。共享期间可随时断开。"), 12));
   lay->addStretch();
   auto *ops = new QHBoxLayout;
   ops->setSpacing(12);
   auto *accept = dlgBtn(QStringLiteral("允许"), true);
   auto *reject = dlgBtn(QStringLiteral("拒绝"));
+  reject->setMinimumHeight(40);
+  accept->setMinimumHeight(40);
   ops->addWidget(reject, 1);
   ops->addWidget(accept, 1);
   lay->addLayout(ops);
+  accept->setAutoDefault(false);
+  reject->setDefault(true);
+  auto *clock = new QTimer(dialog);
+  const auto expires = event.value("deadlineMs").toInteger();
+  auto tick = [=] {
+    const auto left = expires - QDateTime::currentMSecsSinceEpoch();
+    if (expires > 0) {
+      deadline->setText(routeText + QStringLiteral("   ·   %1 秒后过期").arg(qMax<qint64>(0, (left + 999) / 1000)));
+      accept->setEnabled(left > 0);
+    }
+    accept->setText(inputBox->isChecked() ? QStringLiteral("允许操作") : QStringLiteral("共享屏幕"));
+  };
+  connect(clock, &QTimer::timeout, dialog, tick);
+  connect(inputBox, &QCheckBox::toggled, dialog, tick);
+  tick();
+  clock->start(500);
   auto responded = std::make_shared<bool>(false);
   connect(accept, &QPushButton::clicked, this,
-          [this, dialog, inputBox, clipBox, fileBox, responded] {
+          [this, dialog, inputBox, clipBox, fileBox, responded, key] {
             *responded = true;
-            permInput_ = inputBox->isChecked();
-            permClipboard_ = clipBox->isChecked();
-            permFile_ = fileBox->isChecked();
+            const bool input = inputBox->isChecked();
+            const bool clipboard = clipBox->isChecked();
+            const bool file = fileBox->isChecked();
             dialog->close();
-            remoteRespond(true);
+            remoteRespond(true, key, input, clipboard, file);
           });
-  connect(reject, &QPushButton::clicked, this,
-          [this, dialog, responded] {
-            *responded = true;
-            dialog->close();
-            remoteRespond(false);
-          });
-  connect(dialog, &QDialog::finished, this,
-          [this, dialog, responded] {
-            if (remoteInviteDialog_ == dialog) {
-              remoteInviteDialog_ = nullptr;
-              remoteInvitePeerId_.clear();
-            }
-            if (!*responded && remoteState_ == RemoteState::Incoming)
-              remoteRespond(false);
-          });
+  connect(reject, &QPushButton::clicked, dialog, &QDialog::reject);
+  connect(dialog, &QDialog::finished, this, [this, dialog, responded, key] {
+    if (remoteInviteDialog_ != dialog) return;
+    remoteInviteDialog_ = nullptr;
+    remoteInvitePeerId_.clear();
+    if (!*responded && remoteState_ == RemoteState::Incoming)
+      remoteRespond(false, key);
+  });
+  dialog->setAttribute(Qt::WA_ShowWithoutActivating);
+  if (!demoMode_) {
+    if (inviteAwaitingPeerId_ == peerId) {
+      inviteAwaitingPeerId_.clear();
+      inviteAwaitingPeerName_.clear();
+    }
+    remoteLog(QStringLiteral("收到 %1 的协助申请").arg(remotePeerName_));
+    notifyDesktop(QStringLiteral("LittleLaw 协助请求"),
+                  QStringLiteral("%1 请求查看你的屏幕").arg(remotePeerName_),
+                  QStringLiteral("remote"));
+  }
   dialog->show();
-  dialog->raise();
-  dialog->activateWindow();
+  if (!demoMode_) QApplication::alert(dialog);
 }
 
 void MainWindow::syncCallRemoteState() {
@@ -1303,52 +1383,54 @@ void MainWindow::syncCallRemoteState() {
           ? remote.value("hostSession").toObject()
           : remote.value("controllerSession").toObject();
   const QJsonObject perms = session.value("permissions").toObject();
-  if (!perms.isEmpty()) {
-    grantedInput_ = perms.value("input").toBool();
-    grantedClipboard_ = perms.value("clipboard").toBool();
-    grantedFile_ = perms.value("file").toBool();
+  grantedInput_ = perms.value("input").toBool();
+  grantedClipboard_ = perms.value("clipboardToHost").toBool();
+  grantedFile_ = perms.value("file").toBool();
+  if (state != QStringLiteral("incoming") && remoteInviteDialog_) {
+    auto *old = remoteInviteDialog_;
+    remoteInviteDialog_ = nullptr;
+    old->close();
+  }
+  if (state != QStringLiteral("active")) {
+    webrtcRemoteFrame_ = {};
+    webrtcRemoteFrameAtMs_ = 0;
   }
   if (state == QStringLiteral("incoming") && !peerId.isEmpty()) {
     remoteState_ = RemoteState::Incoming;
-    const QJsonObject pending =
-        remote.value("pendingRequest").toObject();
-    QJsonObject event{{"peerId", peerId},
-                      {"peerName", pending.value("peerName").toString()},
-                      {"safetyCode",
-                       pending.value("safetyCode").toString()},
-                      {"requestedKnown", false}};
-    showRemoteInvite(event);
+    showRemoteInvite(remote.value("pendingRequest").toObject());
   } else if (state == QStringLiteral("active")) {
     remoteState_ = RemoteState::Active;
     if (!peerId.isEmpty()) {
-      remotePeerId_ = peerId;
-      if (remotePeerName_.isEmpty())
+      if (remotePeerId_ != peerId || remotePeerName_.isEmpty())
         remotePeerName_ = peerName(peerId);
+      remotePeerId_ = peerId;
+      if (inviteAwaitingPeerId_ == peerId) {
+        inviteAwaitingPeerId_.clear();
+        inviteAwaitingPeerName_.clear();
+      }
     }
-    if (!remoteWindow_ &&
-        property("remoteAutoOpenedFor").toString() != peerId) {
+    if (property("remoteAutoOpenedFor").toString() != peerId) {
       setProperty("remoteAutoOpenedFor", peerId);
-      showRemoteWindow();
+      if (!remoteWindow_) showRemoteWindow();
     }
   } else if (state == QStringLiteral("requesting")) {
     remoteState_ = RemoteState::Requesting;
     if (!peerId.isEmpty())
       remotePeerId_ = peerId;
   } else if (state == QStringLiteral("idle")) {
-    if (remoteState_ != RemoteState::Incoming)
-      remoteState_ = RemoteState::Idle;
+    remoteState_ = RemoteState::Idle;
+    if (remoteWindow_) remoteWindow_->close();
+    remotePeerId_.clear();
+    remotePeerName_.clear();
     setProperty("remoteAutoOpenedFor", QString());
   }
   webrtc_->syncRemote(
       state, remoteRole_, peerId,
       publicRemote_.value("hostState").toString() ==
           QStringLiteral("active"));
-  // 被控真实采集随会话启停(公网临时协助 host 同理)。
-  const bool hostActive =
-      (state == QStringLiteral("active") &&
-       remoteRole_ == QStringLiteral("host")) ||
-      publicRemote_.value("hostState").toString() ==
-          QStringLiteral("active");
+  // Only a paired host has a WebRTC media channel.
+  const bool hostActive = state == QStringLiteral("active") &&
+                          remoteRole_ == QStringLiteral("host");
   if (hostActive) {
     if (!screenCapture_->isCapturing())
       screenCapture_->start();
@@ -1358,296 +1440,176 @@ void MainWindow::syncCallRemoteState() {
 }
 
 void MainWindow::showRemoteWindow() {
+  if (remoteState_ == RemoteState::Incoming) {
+    if (!remoteInviteDialog_) syncCallRemoteState();
+    if (remoteInviteDialog_) {
+      remoteInviteDialog_->raise();
+      remoteInviteDialog_->activateWindow();
+    }
+    return;
+  }
+  if (remoteState_ == RemoteState::Idle) return;
   if (remoteWindow_) {
+    remoteWindow_->show();
     remoteWindow_->raise();
     remoteWindow_->activateWindow();
     return;
   }
+  const bool controller = remoteRole_ == QStringLiteral("controller");
   auto *dialog = new QDialog(this);
   remoteWindow_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
-  const bool isController = remoteRole_ != QStringLiteral("host");
-  dialog->setWindowTitle(
-      QStringLiteral("%1 · %2")
-          .arg(isController ? QStringLiteral("远控")
-                            : QStringLiteral("被控"),
-               remotePeerName_.isEmpty() ? peerName(remotePeerId_)
-                                         : remotePeerName_));
-  // 主控横屏大画面;被控小窗状态卡。
-  dialog->resize(isController ? 1100 : 520, isController ? 700 : 420);
-  auto *lay = new QVBoxLayout(dialog);
-  lay->setContentsMargins(18, 16, 18, 16);
-  lay->setSpacing(12);
-
-  QString routeText;
-  for (const auto &d : devices_)
-    if (d.deviceId == remotePeerId_)
-      routeText = d.routeText();
+  dialog->setWindowFlag(Qt::WindowMaximizeButtonHint, controller);
+  dialog->setWindowTitle(QStringLiteral("远程协助 · %1").arg(remotePeerName_));
+  dialog->resize((controller ? QSize(1100, 720) : QSize(460, 310))
+                     .boundedTo(dialog->screen()->availableGeometry().size() * .92));
+  auto *layout = new QVBoxLayout(dialog);
+  layout->setContentsMargins(18, 14, 18, 14);
+  layout->setSpacing(12);
   auto *head = new QHBoxLayout;
-  auto *status = label(QString(), 14, QFont::DemiBold);
-  head->addWidget(status, 1);
-  if (!routeText.isEmpty())
-    head->addWidget(chip(routeText, pal::kMuted, QColor("#edf1ef")));
-  lay->addLayout(head);
+  auto *name = label(remotePeerName_, 18, QFont::DemiBold);
+  name->setTextFormat(Qt::PlainText);
+  name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  head->addWidget(name, 1);
+  auto *mode = label(QString(), 13, QFont::DemiBold, QColor("#14745d"));
+  head->addWidget(mode);
+  auto *end = dlgBtn(QStringLiteral("断开"));
+  end->setStyleSheet(QStringLiteral(
+      "QPushButton { color:white;background:#ba3c3c;border:0;border-radius:12px;padding:9px 18px; }"
+      "QPushButton:hover { background:#a53131; }"));
+  head->addWidget(end);
+  layout->addLayout(head);
+  connect(end, &QPushButton::clicked, dialog, [this, dialog] {
+    remoteEnd();
+    dialog->close();
+  });
 
-  auto *frameInfo = muted(QString(), 12);
-  RemoteCanvas *canvas = nullptr;
-
-  if (isController) {
-    // ---- 主控:画面 + 工具栏(权限以会话授予为准,无重复开关) ----
-    canvas = new RemoteCanvas(dialog);
-    canvas->inputEnabled = grantedInput_;
-    canvas->onInput = [this](const QJsonObject &event) {
-      if (!grantedInput_) {
-        hint(QStringLiteral("对方未授予操作权限,仅可查看"));
-        return;
-      }
-      remoteSendInput(event);
-    };
-    lay->addWidget(canvas, 1);
-    lay->addWidget(frameInfo);
-
-    // 玻璃工具栏:画质/帧率/剪贴板/文件/断开同处一栏。
-    auto *toolBar = glassCard();
-    auto *tools = hbox(toolBar, 0, 10);
-    tools->setContentsMargins(14, 9, 14, 9);
-    auto *quality = new QComboBox;
-    quality->addItems({QStringLiteral("流畅 640×360"),
-                       QStringLiteral("均衡 1280×720"),
-                       QStringLiteral("高清 1920×1080")});
-    quality->setCurrentIndex(1);
-    auto *fpsBox = new QComboBox;
-    fpsBox->addItems({QStringLiteral("5fps"), QStringLiteral("10fps"),
-                      QStringLiteral("15fps")});
-    fpsBox->setCurrentIndex(1);
-    auto applyMedia = [this, quality, fpsBox] {
-      const int fps = fpsBox->currentIndex() == 0   ? 5
-                      : fpsBox->currentIndex() == 2 ? 15
-                                                    : 10;
-      const QSize size = quality->currentIndex() == 0   ? QSize(640, 360)
-                         : quality->currentIndex() == 2 ? QSize(1920, 1080)
-                                                        : QSize(1280, 720);
-      // 本机若转被控,截屏编码同参数;尺寸/帧率经
-      // mediaConfigure 同步内核(不设 codec:远控画面
-      // 只走 WebRTC,无 JPEG 静图管线)。
-      screenCapture_->setConfig(size.width(), size.height(), fps);
-      QString err;
-      engine_->call(QStringLiteral("remote.mediaConfigure"),
-                    QJsonObject{{"maxFps", fps},
-                                {"width", size.width()},
-                                {"height", size.height()}},
-                    &err);
-      hint(err.isEmpty()
-               ? QStringLiteral("画质/帧率已更新:%1×%2 · %3fps")
-                     .arg(size.width())
-                     .arg(size.height())
-                     .arg(fps)
-               : QStringLiteral("画质设置未生效:%1").arg(err));
-    };
-    connect(quality, &QComboBox::currentIndexChanged, dialog,
-            [applyMedia](int) { applyMedia(); });
-    connect(fpsBox, &QComboBox::currentIndexChanged, dialog,
-            [applyMedia](int) { applyMedia(); });
-    tools->addWidget(quality);
-    tools->addWidget(fpsBox);
-    auto *clipBtn = dlgBtn(QStringLiteral("同步剪贴板"));
-    clipBtn->setEnabled(grantedClipboard_);
-    connect(clipBtn, &QPushButton::clicked, this, [this] {
-      const QString text = QApplication::clipboard()->text();
-      if (text.isEmpty()) {
-        hint(QStringLiteral("本机剪贴板没有文本,未同步"));
-        return;
-      }
-      remoteSendInput(QJsonObject{
-          {"kind", QStringLiteral("clipboard")},
-          {"text", text},
-          {"dataBase64",
-           QString::fromLatin1(text.toUtf8().toBase64())}});
-      hint(QStringLiteral("剪贴板已发送到对方"));
-    });
-    tools->addWidget(clipBtn);
-    auto *fileBtn = dlgBtn(QStringLiteral("发送文件"));
-    fileBtn->setEnabled(grantedFile_);
-    connect(fileBtn, &QPushButton::clicked, this, [this, dialog] {
-      const QStringList paths = QFileDialog::getOpenFileNames(
-          dialog, QStringLiteral("发送文件到对方"));
-      for (const QString &path : paths) {
-        QString err;
-        engine_->call(QStringLiteral("transfer.sendFile"),
-                      QJsonObject{{"peerId", remotePeerId_},
-                                  {"path", path}},
-                      &err);
-        hint(err.isEmpty()
-                 ? QStringLiteral("已发送 %1").arg(QFileInfo(path).fileName())
-                 : QStringLiteral("发送失败:%1").arg(err));
-      }
-      if (!paths.isEmpty())
-        refreshAll();
-    });
-    tools->addWidget(fileBtn);
-    tools->addWidget(muted(
-        grantedInput_
-            ? QStringLiteral("操作:点击/拖动画面 · 滚轮 · 键盘(先点画面聚焦)")
-            : QStringLiteral("对方未授予操作权限,仅可查看"),
-        11));
-    tools->addStretch();
-    auto *endBtn = dlgBtn(QStringLiteral("断开"), true);
-    connect(endBtn, &QPushButton::clicked, this, [this, dialog] {
-      remoteEnd();
-      dialog->close();
-    });
-    tools->addWidget(endBtn);
-    lay->addWidget(toolBar);
-    dialog->setProperty("fpsBox", QVariant::fromValue<QObject *>(fpsBox));
-  } else {
-    // ---- 被控:共享状态 + 已授予权限 + 断开(无画面/工具栏) ----
-    auto *cardBox = glassCard();
-    auto *cl = vbox(cardBox, 18, 8);
-    auto *shareState = label(QString(), 13, QFont::Medium);
-    shareState->setWordWrap(true);
-    cl->addWidget(shareState);
-    auto *permText = muted(QString(), 12);
-    permText->setWordWrap(true);
-    cl->addWidget(permText);
-    cl->addWidget(muted(
-        QStringLiteral("对方只能在已授予权限内查看/操作,你可随时断开;"
-                       "权限勾选在协助页与邀请弹窗,不在此重复。"),
-        11));
-    lay->addWidget(cardBox);
-    lay->addWidget(frameInfo);
-    lay->addStretch();
-    auto *ops = new QHBoxLayout;
-    auto *acceptBtn = dlgBtn(QStringLiteral("接受"), true);
-    auto *rejectBtn = dlgBtn(QStringLiteral("拒绝"));
-    auto *endBtn = dlgBtn(QStringLiteral("一键断开"), true);
-    connect(acceptBtn, &QPushButton::clicked, this, [this] {
-      remoteRespond(true);
-    });
-    connect(rejectBtn, &QPushButton::clicked, this, [this, dialog] {
-      remoteRespond(false);
-      dialog->close();
-    });
-    connect(endBtn, &QPushButton::clicked, this, [this, dialog] {
-      remoteEnd();
-      dialog->close();
-    });
-    ops->addWidget(acceptBtn);
-    ops->addWidget(rejectBtn);
-    ops->addStretch();
-    ops->addWidget(endBtn);
-    lay->addLayout(ops);
-    dialog->setProperty("shareState",
-                        QVariant::fromValue<QObject *>(shareState));
-    dialog->setProperty("permText",
-                        QVariant::fromValue<QObject *>(permText));
-    dialog->setProperty("acceptBtn",
-                        QVariant::fromValue<QObject *>(acceptBtn));
-    dialog->setProperty("rejectBtn",
-                        QVariant::fromValue<QObject *>(rejectBtn));
-    dialog->setProperty("endBtn",
-                        QVariant::fromValue<QObject *>(endBtn));
-  }
-
-  auto refreshStatus = [this, dialog, status, canvas, frameInfo,
-                        isController] {
-    const QString name = remotePeerName_.isEmpty()
-                             ? peerName(remotePeerId_)
-                             : remotePeerName_;
-    status->setText(
-        remoteState_ == RemoteState::Requesting
-            ? QStringLiteral("等待 %1 授权…(对方会收到邀请弹窗)").arg(name)
-        : remoteState_ == RemoteState::Incoming
-            ? QStringLiteral("%1 请求协助,待你授权").arg(name)
-        : remoteState_ == RemoteState::Active
-            ? (isController
-                   ? QStringLiteral("协助中 · %1").arg(name)
-                   : QStringLiteral("被控中 · %1 正在查看你的屏幕")
-                         .arg(name))
-            : QStringLiteral("未连接"));
-    if (isController) {
-      if (canvas && remoteState_ == RemoteState::Requesting)
-        canvas->setNote(QStringLiteral("等待对方授权…"));
-      else if (canvas && remoteState_ == RemoteState::Idle)
-        canvas->setNote(QStringLiteral("会话已结束"));
-      if (canvas && !canvas->frameSize().isEmpty())
-        frameInfo->setText(QStringLiteral("画面 %1×%2")
-                               .arg(canvas->frameSize().width())
-                               .arg(canvas->frameSize().height()));
-    } else {
-      auto *shareState = qobject_cast<QLabel *>(
-          dialog->property("shareState").value<QObject *>());
-      auto *permText = qobject_cast<QLabel *>(
-          dialog->property("permText").value<QObject *>());
-      auto *acceptBtn = qobject_cast<QPushButton *>(
-          dialog->property("acceptBtn").value<QObject *>());
-      auto *rejectBtn = qobject_cast<QPushButton *>(
-          dialog->property("rejectBtn").value<QObject *>());
-      auto *endBtn = qobject_cast<QPushButton *>(
-          dialog->property("endBtn").value<QObject *>());
-      const bool incoming = remoteState_ == RemoteState::Incoming;
-      if (acceptBtn)
-        acceptBtn->setVisible(incoming);
-      if (rejectBtn)
-        rejectBtn->setVisible(incoming);
-      if (endBtn)
-        endBtn->setVisible(!incoming &&
-                           remoteState_ != RemoteState::Idle);
-      if (shareState) {
-        QString text =
-            incoming
-                ? QStringLiteral("接受后开始共享你的屏幕")
-            : remoteState_ == RemoteState::Active
-                ? (screenCapture_->status().isEmpty()
-                       ? QStringLiteral("屏幕共享启动中…")
-                       : screenCapture_->status())
-                : QStringLiteral("会话已结束");
-        if (remoteState_ == RemoteState::Active &&
-            !webrtc_->remoteStatus().isEmpty() &&
-            !text.contains(webrtc_->remoteStatus()))
-          text += QStringLiteral(" · ") + webrtc_->remoteStatus();
-        shareState->setText(text);
-      }
-      if (permText) {
-        permText->setText(
-            QStringLiteral("已授予权限:查看%1%2%3")
-                .arg(grantedInput_ ? QStringLiteral(" · 操作")
-                                   : QStringLiteral(" · 仅查看"),
-                     grantedClipboard_ ? QStringLiteral(" · 剪贴板")
-                                       : QString(),
-                     grantedFile_ ? QStringLiteral(" · 文件") : QString()));
-      }
-    }
-  };
-  refreshStatus();
-
-  // 画面只走 WebRTC:定时把最新 WebRTC 帧上屏并显示
-  // 诊断状态(建连中/失败原因),无 JPEG 拉帧回退。
+  auto *notice = muted(QString(), 13);
+  notice->setObjectName(QStringLiteral("remoteNotice"));
+  notice->setTextFormat(Qt::PlainText);
+  notice->setWordWrap(true);
+  notice->hide();
+  layout->addWidget(notice);
+  auto *info = muted(QString(), 12);
+  info->setTextFormat(Qt::PlainText);
+  info->setWordWrap(true);
   auto *timer = new QTimer(dialog);
-  connect(timer, &QTimer::timeout, dialog,
-          [this, canvas, frameInfo, refreshStatus, isController] {
-            refreshStatus();
-            if (!isController || !canvas ||
-                remoteState_ != RemoteState::Active)
-              return;
-            if (!webrtcRemoteFrame_.isNull())
-              canvas->setFrame(webrtcRemoteFrame_);
-            else if (canvas->frameSize().isEmpty())
-              canvas->setNote(
-                  webrtc_->remoteStatus().isEmpty()
-                      ? QStringLiteral("等待对方第一帧画面…")
-                      : webrtc_->remoteStatus());
-            frameInfo->setText(webrtc_->remoteStatus());
-          });
-  timer->start(100);
-  connect(dialog, &QDialog::finished, this, [this, dialog] {
-    if (remoteWindow_ == dialog)
-      remoteWindow_ = nullptr;
+  if (controller) {
+    auto *canvas = new RemoteCanvas(dialog);
+    canvas->onInput = [this](const QJsonObject &event) {
+      if (grantedInput_ && remoteRole_ == QStringLiteral("controller"))
+        remoteSendInput(event);
+    };
+    layout->addWidget(canvas, 1);
+    auto *toolbar = glassCard();
+    auto *tools = hbox(toolbar, 10, 8);
+    auto *pause = dlgBtn(QStringLiteral("暂停操作"));
+    pause->setCheckable(true);
+    auto *clip = dlgBtn(QStringLiteral("发送剪贴板"));
+    auto *file = dlgBtn(QStringLiteral("发送文件"));
+    auto *full = dlgBtn(QStringLiteral("全屏"));
+    full->setToolTip(QStringLiteral("切换全屏 (F11)"));
+    for (auto *button : {pause, clip, file, full}) {
+      button->setAutoDefault(false);
+      tools->addWidget(button);
+    }
+    tools->insertStretch(1);
+    layout->addWidget(toolbar);
+    connect(full, &QPushButton::clicked, dialog, [=] {
+      if (dialog->isFullScreen()) dialog->showNormal();
+      else dialog->showFullScreen();
+      full->setText(dialog->isFullScreen() ? QStringLiteral("退出全屏") : QStringLiteral("全屏"));
+      canvas->setFocus();
+    });
+    auto *shortcut = new QShortcut(QKeySequence(Qt::Key_F11), dialog);
+    connect(shortcut, &QShortcut::activated, full, &QPushButton::click);
+    connect(pause, &QPushButton::toggled, dialog, [this, canvas, pause](bool paused) {
+      canvas->releaseInput();
+      canvas->inputEnabled = !paused && grantedInput_;
+      pause->setText(paused ? QStringLiteral("恢复操作") : QStringLiteral("暂停操作"));
+      canvas->setFocus();
+    });
+    connect(clip, &QPushButton::clicked, dialog, [this] {
+      const auto text = QApplication::clipboard()->text();
+      if (!grantedClipboard_ || text.isEmpty()) {
+        hint(QStringLiteral("剪贴板没有可发送的文本"));
+        return;
+      }
+      remoteSendInput({{"kind", "clipboard"}, {"text", text},
+                       {"dataBase64", QString::fromLatin1(text.toUtf8().toBase64())}});
+    });
+    connect(file, &QPushButton::clicked, dialog, [this, dialog] {
+      const QString target = remotePeerId_;
+      const auto paths = QFileDialog::getOpenFileNames(dialog, QStringLiteral("发送文件到对方"));
+      if (!grantedFile_ || target != remotePeerId_ || remoteState_ != RemoteState::Active) return;
+      for (const auto &path : paths) {
+        QString err;
+        engine_->call(QStringLiteral("transfer.sendFile"), {{"peerId", target}, {"path", path}}, &err);
+        if (!err.isEmpty()) hint(QStringLiteral("发送失败 · %1").arg(err));
+      }
+      if (!paths.isEmpty()) refreshAll();
+    });
+    auto update = [=] {
+      const bool active = remoteState_ == RemoteState::Active;
+      const bool control = active && grantedInput_;
+      end->setText(active ? QStringLiteral("断开") : QStringLiteral("取消申请"));
+      pause->setEnabled(control);
+      clip->setEnabled(active && grantedClipboard_);
+      file->setEnabled(active && grantedFile_);
+      canvas->inputEnabled = control && !pause->isChecked();
+      mode->setText(!active ? QStringLiteral("等待授权")
+                    : !control ? QStringLiteral("仅查看")
+                    : pause->isChecked() ? QStringLiteral("操作已暂停") : QStringLiteral("可操作"));
+      if (!active) {
+        canvas->setNote(QStringLiteral("等待对方确认共享屏幕"));
+        info->setText(QStringLiteral("对方确认前无法查看画面或操作设备"));
+        return;
+      }
+      if (!webrtcRemoteFrame_.isNull()) {
+        canvas->setFrame(webrtcRemoteFrame_);
+        const auto size = canvas->frameSize();
+        info->setText(QStringLiteral("%1 × %2    ·    %3").arg(size.width()).arg(size.height())
+            .arg(canvas->inputEnabled ? QStringLiteral("单击画面操作，滚轮滚动，F11 全屏")
+                                      : QStringLiteral("当前不会发送键盘和鼠标操作")));
+      } else {
+        canvas->setNote(QStringLiteral("已连接，等待共享画面"));
+        info->setText(webrtc_->remoteStatus());
+      }
+    };
+    update();
+    connect(timer, &QTimer::timeout, dialog, update);
+    timer->start(50);
+    canvas->setFocus();
+  } else {
+    auto *card = glassCard();
+    auto *details = vbox(card, 18, 10);
+    details->addWidget(label(QStringLiteral("你正在共享屏幕"), 18, QFont::DemiBold));
+    auto *permissions = label(QString(), 14);
+    permissions->setWordWrap(true);
+    details->addWidget(permissions);
+    auto *tip = muted(QStringLiteral("关闭此窗口会保留连接。点击右上角的「断开」即可停止共享。"));
+    tip->setWordWrap(true);
+    details->addWidget(tip);
+    layout->addWidget(card, 1);
+    auto update = [=] {
+      mode->setText(grantedInput_ ? QStringLiteral("对方可操作") : QStringLiteral("对方仅可查看"));
+      permissions->setText(QStringList{grantedInput_ ? QStringLiteral("允许键鼠") : QStringLiteral("禁止键鼠"),
+                                      grantedClipboard_ ? QStringLiteral("允许剪贴板") : QStringLiteral("禁止剪贴板"),
+                                      grantedFile_ ? QStringLiteral("允许文件") : QStringLiteral("禁止文件")}
+                                   .join(QStringLiteral("  ·  ")));
+      info->setText(screenCapture_->status() + QStringLiteral("  ") + webrtc_->remoteStatus());
+    };
+    update();
+    connect(timer, &QTimer::timeout, dialog, update);
+    timer->start(500);
+  }
+  layout->addWidget(info);
+  for (auto *button : dialog->findChildren<QPushButton *>()) button->setAutoDefault(false);
+  connect(dialog, &QDialog::finished, this, [this, dialog, timer] {
+    timer->stop();
+    if (remoteWindow_ == dialog) remoteWindow_ = nullptr;
   });
   dialog->show();
-  dialog->raise();
-  dialog->activateWindow();
-  if (canvas)
-    canvas->setFocus();
 }
 
 void MainWindow::showMediaPreview(const QVector<MediaItem> &items,

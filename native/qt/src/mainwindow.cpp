@@ -12,6 +12,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDialog>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -331,6 +332,8 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
           [this](const QString &text) { remoteLog(text); });
   connect(webrtc_, &WebRtcSessions::remoteFrameReady, this,
           [this](const QImage &image) {
+            if (remoteState_ != RemoteState::Active || remoteRole_ != QStringLiteral("controller"))
+              return;
             webrtcRemoteFrame_ = QPixmap::fromImage(image);
             webrtcRemoteFrameAtMs_ =
                 QDateTime::currentMSecsSinceEpoch();
@@ -432,6 +435,7 @@ void MainWindow::pollEvents() {
   if (!err.isEmpty())
     return;
   bool relevant = false;
+  bool remoteChanged = false;
   QString note;
   for (const QJsonValue &v : out.value("events").toArray()) {
     const QJsonObject e = v.toObject();
@@ -491,7 +495,8 @@ void MainWindow::pollEvents() {
       continue;
     }
     if (type == QStringLiteral("remoteInput")) {
-      injectRemoteInput(e.value("event").toObject());
+      if (e.value("peerId").toString() == remotePeerId_)
+        injectRemoteInput(e.value("event").toObject());
       continue;
     }
     if (type == QStringLiteral("remoteMediaFrame"))
@@ -541,28 +546,11 @@ void MainWindow::pollEvents() {
         type.startsWith(QStringLiteral("remote")) ||
         type == QStringLiteral("publicRequested")) {
       const QString peerId = e.value("peerId").toString();
+      remoteChanged = true;
       if (type == QStringLiteral("remoteRequested") ||
           type == QStringLiteral("requested")) {
-        remoteState_ = RemoteState::Incoming;
-        remotePeerId_ = peerId;
-        remotePeerName_ = e.value("peerName").toString();
-        if (remotePeerName_.isEmpty())
-          remotePeerName_ = peerName(peerId);
-        remoteLog(inviteAwaitingPeerId_ == peerId
-                      ? QStringLiteral("%1 已响应你的邀请,请求控制"
-                                       "你的屏幕,等待你授权")
-                            .arg(remotePeerName_)
-                      : QStringLiteral("收到 %1 的协助请求,等待你授权")
-                            .arg(remotePeerName_));
-        if (inviteAwaitingPeerId_ == peerId) {
-          inviteAwaitingPeerId_.clear();
-          inviteAwaitingPeerName_.clear();
-        }
-        notifyDesktop(QStringLiteral("LittleLaw 协助请求"),
-                      QStringLiteral("%1 请求查看你的屏幕")
-                          .arg(remotePeerName_),
-                      QStringLiteral("remote"));
-        showRemoteInvite(e);
+        // A cancel can follow the request in this batch. Present only the final snapshot.
+        relevant = true;
       } else if (type == QStringLiteral("publicRequested")) {
         remoteLog(QStringLiteral("收到临时协助申请,等待你确认"));
         note = QStringLiteral("有临时协助申请,请到协助页确认");
@@ -575,7 +563,10 @@ void MainWindow::pollEvents() {
         }
         remoteLog(QStringLiteral("对方已接受协助,会话进行中"));
         note = QStringLiteral("协助会话已建立");
-        showRemoteWindow();
+        // 本轮末从 remote.state 同步权限后再打开，避免抢焦点。
+      } else if (type == QStringLiteral("remoteRequestRejected")) {
+        // 新申请被内核拒绝（例如忙线），当前会话仍在进行。
+        continue;
       } else if (type == QStringLiteral("remoteRejected") ||
                  type == QStringLiteral("rejected")) {
         remoteState_ = RemoteState::Idle;
@@ -587,11 +578,14 @@ void MainWindow::pollEvents() {
                       .arg(reason.isEmpty()
                                ? QString()
                                : QStringLiteral(":%1").arg(reason)));
-        note = QStringLiteral("对方拒绝了协助请求");
+        note = e.value("reason").toString() == QStringLiteral("timeout")
+                   ? QStringLiteral("对方未及时确认，申请已过期")
+               : e.value("reason").toString() == QStringLiteral("busy")
+                   ? QStringLiteral("对方正在协助中，请稍后再试")
+                   : QStringLiteral("对方拒绝了协助请求");
       } else if (type == QStringLiteral("remoteEnded") ||
                  type == QStringLiteral("ended") ||
-                 type == QStringLiteral("remoteRequestExpired") ||
-                 type == QStringLiteral("remoteRequestRejected")) {
+                 type == QStringLiteral("remoteRequestExpired")) {
         remoteState_ = RemoteState::Idle;
         screenCapture_->stop();
         remoteLog(QStringLiteral("协助会话已结束:%1")
@@ -635,7 +629,7 @@ void MainWindow::pollEvents() {
     if (type != QStringLiteral("deviceDiscovered"))
       relevant = true;
   }
-  if (!slowRound) {
+  if (!slowRound && !remoteChanged) {
     if (!note.isEmpty())
       hint(note);
     return;
@@ -704,8 +698,30 @@ void MainWindow::pollEvents() {
 }
 
 void MainWindow::hint(const QString &text) {
-  if (statusHint_)
-    statusHint_->setText(text);
+  if (!statusHint_ || text.isEmpty() || statusHint_->text() == text)
+    return;
+  if (!hintTimer_) {
+    hintTimer_ = new QTimer(this);
+    hintTimer_->setSingleShot(true);
+    connect(hintTimer_, &QTimer::timeout, this, [this] {
+      statusHint_->clear();
+      statusHint_->setToolTip(QString());
+      if (remoteWindow_) {
+        if (auto *notice = remoteWindow_->findChild<QLabel *>("remoteNotice"))
+          notice->hide();
+      }
+    });
+  }
+  statusHint_->setTextFormat(Qt::PlainText);
+  statusHint_->setText(text);
+  statusHint_->setToolTip(text.toHtmlEscaped());
+  if (remoteWindow_ && remoteWindow_->isVisible()) {
+    if (auto *notice = remoteWindow_->findChild<QLabel *>("remoteNotice")) {
+      notice->setText(text);
+      notice->show();
+    }
+  }
+  hintTimer_->start(4500);
 }
 
 void MainWindow::showPage(int index) {
@@ -834,6 +850,17 @@ void MainWindow::notifyDesktop(const QString &title, const QString &text,
                                const QString &prefKey) {
   if (!notifEnabled(prefKey, true))
     return;
+  const QString key = prefKey + text;
+  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+  if (key == lastNotification_ && now - lastNotificationMs_ < 3500)
+    return;
+  lastNotification_ = key;
+  lastNotificationMs_ = now;
+  if (QApplication::applicationState() == Qt::ApplicationActive) {
+    if (prefKey == QStringLiteral("message"))
+      hint(text);
+    return; // 前台已有会话提示或授权窗，避免再弹系统通知。
+  }
   if (!QSystemTrayIcon::isSystemTrayAvailable())
     return; // 无托盘环境如实不弹,设置页有说明
   if (!tray_) {
@@ -1795,8 +1822,8 @@ void MainWindow::refreshDeviceDetail() {
       {Icon::Clipboard, QStringLiteral("剪贴板"), QStringLiteral("同步到这台设备"), 6},
       {Icon::Assist, QStringLiteral("邀请控制"),
        QStringLiteral("分享我的屏幕 · 对方操作"), 7},
-      {Icon::Assist, QStringLiteral("请求控制"),
-       QStringLiteral("操作对方屏幕 · 对方确认"), 8},
+      {Icon::Assist, d.viewOnly() ? QStringLiteral("仅查看屏幕") : QStringLiteral("操作对方设备"),
+       d.viewOnly() ? QStringLiteral("应用内画面 · 对方确认") : QStringLiteral("操作对方屏幕 · 对方确认"), 8},
       {Icon::Phone, QStringLiteral("通话"), QStringLiteral("语音 · 视频"), -1},
   };
   for (int i = 0; i < 6; ++i) {
@@ -3110,62 +3137,39 @@ QWidget *MainWindow::buildAssist() {
   auto *page = new QWidget;
   auto *lay = hbox(page, 0, 0);
   QVBoxLayout *list = nullptr;
-  lay->addWidget(middlePanel(QStringLiteral("协助"), QString(), &list));
-  struct Rec { QString name, sub, time; int badge; };
-  QVector<Rec> recs;
-  if (demoMode_) {
-    recs = {
-        {QStringLiteral("林澈 请求协助"), QStringLiteral("待授权 · 查看屏幕"), QStringLiteral("刚刚"), 1},
-        {QStringLiteral("书房台式机"), QStringLiteral("我控制对方 · 14 分钟"), QStringLiteral("昨天"), 0},
-        {QStringLiteral("我的 iPhone"), QStringLiteral("看屏指导 · 6 分钟"), QStringLiteral("周日"), 0},
-        {QStringLiteral("MacBook Air"), QStringLiteral("无人值守 · 已授权"), QStringLiteral("常驻"), 0},
-    };
-  } else {
-    for (const auto &pp : pendingPairings_)
-      recs.push_back({QStringLiteral("%1 请求配对").arg(pp.requesterName),
-                      QStringLiteral("待确认 · 安全码 %1").arg(formatPin(pp.pin)),
-                      QStringLiteral("刚刚"), 1});
-    for (const auto &d : devices_)
-      recs.push_back({d.name,
-                      d.mine ? QStringLiteral("我的设备")
-                             : QStringLiteral("已配对好友"),
-                      d.online ? QStringLiteral("在线") : d.lastSeen, 0});
-  }
-  if (recs.isEmpty()) {
-    list->insertWidget(list->count() - 1,
-                       emptyState(QStringLiteral("暂无协助记录"),
-                                  QStringLiteral("配对设备后,可在这里申请或接受协助")));
-  }
+  lay->addWidget(middlePanel(QStringLiteral("协助设备"), QString(), &list));
   QVector<ClickableFrame *> rows;
-  for (int i = 0; i < recs.size(); ++i) {
-    auto *row = listRow(new Avatar(recs[i].name, 40), recs[i].name,
-                        recs[i].sub, recs[i].time, recs[i].badge);
+  int selected = -1;
+  bool matched = false;
+  for (int i = 0; i < devices_.size(); ++i) {
+    const Device &d = devices_[i];
+    const QString id = d.deviceId.isEmpty() ? d.name : d.deviceId;
+    if (id == assistTargetId_) {
+      selected = i;
+      matched = true;
+    } else if (!matched && (selected < 0 || (!devices_[selected].online && d.online))) {
+      selected = i;
+    } else if (!matched && d.online && !d.viewOnly() && devices_[selected].viewOnly()) {
+      selected = i;
+    }
+    const QString subtitle = d.online ? d.routeText() : d.lastSeen;
+    auto *row = listRow(new Avatar(d.name, 42), d.name, subtitle,
+                        d.online ? QStringLiteral("在线") : QStringLiteral("离线"), 0);
     list->insertWidget(list->count() - 1, row);
     rows.push_back(row);
-    // 行点击真定位:待确认请求行滚到顶部卡;设备行预选为协助目标。
-    const int deviceIndex =
-        demoMode_ ? -1 : i - int(pendingPairings_.size());
-    connect(row, &ClickableFrame::clicked, this,
-            [this, rows, i, deviceIndex]() mutable {
-              setSelectedRows(rows, i);
-              if (deviceIndex >= 0 && deviceIndex < devices_.size()) {
-                assistTargetId_ = devices_[deviceIndex].deviceId;
-                hint(QStringLiteral("已选 %1 为协助目标,在右侧点申请")
-                         .arg(devices_[deviceIndex].name));
-                refreshAll();
-                showPage(4);
-              } else {
-                hint(QStringLiteral("待确认请求在右侧顶部处理"));
-              }
-            });
+    connect(row, &ClickableFrame::clicked, this, [this, id] {
+      assistTargetId_ = id;
+      refreshAll();
+      showPage(4);
+    });
   }
-  if (!rows.isEmpty())
-    setSelectedRows(rows, 0);
+  if (selected >= 0)
+    setSelectedRows(rows, selected);
+  else
+    list->insertWidget(list->count() - 1, muted(QStringLiteral("还没有配对设备"), 13));
 
   auto *detailHost = new QWidget;
-  // 间距收紧:默认窗口高度内待确认/申请/会话/日志/授权记录
-  // 全部完整可见,日志卡不再被窗口下缘半截(内容更多时仍可滚动)。
-  auto *dl = vbox(detailHost, 26, 10);
+  auto *dl = vbox(detailHost, 26, 14);
   dl->setContentsMargins(28, 16, 28, 16);
 
   // 待确认配对请求(真数据:pairing.pendingRequests)
@@ -3235,77 +3239,84 @@ QWidget *MainWindow::buildAssist() {
     ol->addStretch();
     rql->addWidget(ops);
     dl->addWidget(req);
-  } else if (!demoMode_) {
-    auto *req = card();
-    auto *rql = vbox(req, 20, 4);
-    rql->setContentsMargins(20, 10, 20, 10);
-    rql->addWidget(emptyState(QStringLiteral("暂无待确认的请求"),
-                              QStringLiteral("有人请求配对或协助时,会出现在这里")));
-    dl->addWidget(req);
   }
 
-  // 远程协助双模式:邀请控制(我被控)/请求控制(我主控),
-  // 每台设备双入口,文案把方向说清,不再只有一个含糊的申请。
-  auto *apply = card();
-  auto *al = vbox(apply, 20, 9);
-  al->setContentsMargins(20, 14, 20, 14);
-  al->addWidget(sectionTitle(QStringLiteral("远程协助")));
-  auto *modeHint = muted(
-      QStringLiteral("邀请控制:分享我的屏幕,邀请对方操作"
-                     "(对方发起后由你确认授权)。\n"
-                     "请求控制:请求操作对方屏幕(对方确认后你操作)。"),
-      12);
-  modeHint->setWordWrap(true);
-  al->addWidget(modeHint);
-  int targetCount = 0;
-  for (const Device &d : devices_) {
-    if (demoMode_ && !d.online)
-      continue;
-    auto *row = new QWidget;
-    auto *rowL = hbox(row, 0, 9);
-    auto *name = label(d.name, 13,
-                       d.deviceId == assistTargetId_ ? QFont::DemiBold
-                                                     : QFont::Medium);
-    name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    rowL->addWidget(name, 1);
-    rowL->addWidget(muted(d.online ? QStringLiteral("在线")
-                                   : QStringLiteral("离线"),
-                          11));
-    auto *invite = ghostBtn(QStringLiteral("邀请控制"));
-    invite->setToolTip(QStringLiteral("分享我的屏幕,邀请 %1 操作")
-                           .arg(d.name));
-    invite->setEnabled(demoMode_ || remoteState_ == RemoteState::Idle);
+  auto *target = card();
+  auto *tl = vbox(target, 22, 16);
+  if (selected >= 0) {
+    const Device d = devices_[selected];
+    auto *top = new QHBoxLayout;
+    top->setSpacing(14);
+    top->addWidget(new Avatar(d.name, 52));
+    auto *caption = new QVBoxLayout;
+    auto *title = label(d.name, 21, QFont::DemiBold);
+    title->setTextFormat(Qt::PlainText);
+    title->setStyleSheet(QStringLiteral("font-size:20px;font-weight:600;background:transparent;"));
+    title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    title->setToolTip(d.name);
+    caption->addWidget(title);
+    QStringList detail;
+    if (!d.platform.isEmpty()) detail << d.platform;
+    if (d.online && !d.routeText().isEmpty()) detail << d.routeText();
+    detail << (d.mine ? QStringLiteral("我的设备") : QStringLiteral("已配对"));
+    caption->addWidget(muted(detail.join(QStringLiteral("   ·   ")), 12));
+    top->addLayout(caption, 1);
+    auto *presence = d.online
+        ? chip(QStringLiteral("在线"), QColor("#176344"), QColor("#e2f2e7"))
+        : chip(QStringLiteral("离线"), pal::kMuted, QColor("#edf1ef"));
+    top->addWidget(presence, 0, Qt::AlignVCenter);
+    tl->addLayout(top);
+    auto *ops = new QHBoxLayout;
+    ops->setSpacing(10);
+    auto *request = primaryBtn(QStringLiteral("操作对方设备"));
+    auto *view = d.viewOnly() ? primaryBtn(QStringLiteral("仅查看屏幕"))
+                              : ghostBtn(QStringLiteral("仅查看屏幕"));
+    request->setVisible(!d.viewOnly());
+    auto *invite = ghostBtn(QStringLiteral("邀请对方帮我"));
+    for (auto *action : {request, view, invite}) {
+      action->setMinimumHeight(42);
+      action->setEnabled(remoteState_ == RemoteState::Idle);
+      ops->addWidget(action, 1);
+    }
+    const auto ask = [this, d](bool viewOnly) {
+      if (demoMode_) {
+        hint(QStringLiteral("已向 %1 申请%2（演示）").arg(d.name,
+             viewOnly ? QStringLiteral("查看屏幕") : QStringLiteral("操作设备")));
+        return;
+      }
+      remoteRequest(d, viewOnly);
+    };
+    connect(request, &QPushButton::clicked, this, [ask] { ask(false); });
+    connect(view, &QPushButton::clicked, this, [ask] { ask(true); });
     connect(invite, &QPushButton::clicked, this, [this, d] {
-      if (demoMode_) {
-        hint(QStringLiteral("已邀请 %1 控制我的屏幕(演示)").arg(d.name));
-        return;
-      }
-      remoteInviteControl(d);
+      if (demoMode_) hint(QStringLiteral("已邀请 %1 帮忙（演示）").arg(d.name));
+      else remoteInviteControl(d);
     });
-    rowL->addWidget(invite);
-    auto *request = primaryBtn(QStringLiteral("请求控制"));
-    request->setToolTip(QStringLiteral("请求操作 %1 的屏幕").arg(d.name));
-    request->setEnabled(demoMode_ || remoteState_ == RemoteState::Idle);
-    connect(request, &QPushButton::clicked, this, [this, d] {
-      if (demoMode_) {
-        hint(QStringLiteral("已向 %1 发出请求控制,等待对方确认(演示)")
-                 .arg(d.name));
-        return;
-      }
-      remoteRequest(d);
-    });
-    rowL->addWidget(request);
-    al->addWidget(row);
-    ++targetCount;
+    tl->addLayout(ops);
+    auto *help = muted(d.viewOnly()
+        ? QStringLiteral("此设备仅支持共享应用内画面。邀请对方帮忙时，你仍可在本机确认操作权限。")
+        : d.online
+        ? QStringLiteral("对方确认后才能连接。选择“邀请对方帮我”会发送消息，稍后由你确认共享权限。")
+        : QStringLiteral("设备离线，邀请消息会排队发送。建议等对方上线后再申请协助。"), 12);
+    help->setWordWrap(true);
+    tl->addWidget(help);
+  } else {
+    tl->addWidget(label(QStringLiteral("先和对方配对"), 18, QFont::DemiBold));
+    tl->addWidget(muted(QStringLiteral("配对后即可申请协助，或使用下方的一次性验证码临时连接。"), 13));
+    auto *pair = primaryBtn(QStringLiteral("配对设备"));
+    connect(pair, &QPushButton::clicked, this, [this] { showScanPair(false); });
+    tl->addWidget(pair, 0, Qt::AlignLeft);
   }
-  if (targetCount == 0)
-    al->addWidget(muted(QStringLiteral("配对设备后,可邀请或请求远程控制"),
-                        12));
+  dl->addWidget(target);
+
+  auto *apply = card();
+  auto *al = vbox(apply, 22, 14);
+  al->addWidget(sectionTitle(QStringLiteral("共享我的屏幕时默认允许")));
   struct Perm { QString name, sub; bool *slot; };
   const Perm perms[] = {
       {QStringLiteral("允许对方操作"), QStringLiteral("鼠标与键盘"), &permInput_},
-      {QStringLiteral("同步剪贴板"), QStringLiteral("协助期间双向同步"), &permClipboard_},
-      {QStringLiteral("传输文件"), QStringLiteral("拖拽文件到对方设备"), &permFile_},
+      {QStringLiteral("同步剪贴板"), QStringLiteral("允许对方发送剪贴板内容"), &permClipboard_},
+      {QStringLiteral("传输文件"), QStringLiteral("允许对方发送文件"), &permFile_},
   };
   for (const auto &p : perms) {
     auto *row = new QWidget;
@@ -3319,8 +3330,8 @@ QWidget *MainWindow::buildAssist() {
     toggles_.push_back(sw);
     bool *slot = p.slot;
     connect(sw, &ToggleSwitch::toggled, this, [this, slot](bool on) {
-      *slot = on; // 随 remote.request/respond 的 permissions 发出
-      hint(QStringLiteral("权限已更新,下次协助申请/授权时生效"));
+      *slot = on;
+      hint(QStringLiteral("已更新默认选项，下次共享时仍需确认"));
     });
     rowL->addWidget(sw);
     al->addWidget(row);
@@ -3358,8 +3369,8 @@ QWidget *MainWindow::buildAssist() {
         : remoteState_ == RemoteState::Requesting
             ? QStringLiteral("查看申请状态")
         : remoteRole_ == QStringLiteral("host")
-            ? QStringLiteral("进入被控界面(共享状态/权限/断开)")
-            : QStringLiteral("进入远控界面(画面/操作/工具栏)"));
+            ? QStringLiteral("查看共享状态")
+            : QStringLiteral("返回远控画面"));
     connect(open, &QPushButton::clicked, this,
             [this] { showRemoteWindow(); });
     shl->addWidget(open);
@@ -3372,16 +3383,14 @@ QWidget *MainWindow::buildAssist() {
                                   "一键断开在被控窗口。")
                  : QStringLiteral("协助中:对方画面与操作工具栏在远控窗口"
                                   "(横屏)。"))
-          : QStringLiteral("会话建立后自动打开独立界面:主控看画面操作,"
-                           "被控看共享状态与权限;不显示假画面。"),
+          : QStringLiteral("连接后将自动打开远控窗口，可随时断开。"),
       12));
   if (!inviteAwaitingPeerId_.isEmpty() &&
       remoteState_ == RemoteState::Idle) {
     auto *waitRow = new QWidget;
     auto *waitL = hbox(waitRow, 0, 9);
     auto *waitText = muted(
-        QStringLiteral("已邀请 %1 控制我的屏幕,等待对方点「请求控制」"
-                       "发起;对方发起后这里弹窗由你确认授权。")
+        QStringLiteral("已邀请 %1 帮忙。对方发起申请后，请核对设备并确认本次权限。")
             .arg(inviteAwaitingPeerName_),
         12);
     waitText->setWordWrap(true);
@@ -3415,7 +3424,9 @@ QWidget *MainWindow::buildAssist() {
     cap->setWordWrap(true);
     ssl->addWidget(cap);
   }
-  dl->addWidget(session);
+  session->setVisible(remoteState_ != RemoteState::Idle ||
+                      !inviteAwaitingPeerId_.isEmpty() || screenCapture_->isCapturing());
+  dl->insertWidget(0, session);
 
   // 公网临时协助(remote.public* 真 facade):ID + 一次性验证码,
   // 对方无需配对即可申请;默认关,开启需中转已配置。
@@ -3424,8 +3435,7 @@ QWidget *MainWindow::buildAssist() {
   pbl->setContentsMargins(20, 14, 20, 14);
   pbl->addWidget(sectionTitle(QStringLiteral("公网临时协助")));
   pbl->addWidget(muted(
-      QStringLiteral("把协助 ID 和一次性验证码告诉对方,对方即可申请查看/"
-                     "操作本机(每次都要你确认)。验证码用后即失效。"),
+      QStringLiteral("临时连接支持验证和授权，暂不传输实时画面。需要看屏时请先配对设备。"),
       12));
   const QString publicId = publicRemote_.value("publicId").toString();
   const QString hostState =
@@ -3606,50 +3616,15 @@ QWidget *MainWindow::buildAssist() {
   auto *lgl = vbox(logCard, 20, 6);
   lgl->setContentsMargins(20, 12, 20, 12);
   lgl->addWidget(sectionTitle(QStringLiteral("协助状态日志")));
-  if (remoteLog_.isEmpty()) {
-    lgl->addWidget(emptyState(QStringLiteral("暂无日志"),
-                              QStringLiteral("发起或接受协助后,这里记录信令结果")));
-  } else {
-    for (const QString &line : remoteLog_) {
-      auto *l = muted(line, 12);
-      l->setWordWrap(true);
-      // 长日志行在卡内换行,不能撑宽滚动内容导致右缘被裁。
-      l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-      lgl->addWidget(l);
-    }
+  for (const QString &line : remoteLog_) {
+    auto *l = muted(line, 12);
+    l->setTextFormat(Qt::PlainText);
+    l->setWordWrap(true);
+    l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    lgl->addWidget(l);
   }
+  logCard->setVisible(!remoteLog_.isEmpty());
   dl->addWidget(logCard);
-
-  // 授权管理 + 记录(真数据暂无来源,如实空状态;演示保留示例)
-  auto *cols = new QWidget;
-  auto *colL = hbox(cols, 0, 12);
-  colL->setAlignment(Qt::AlignTop);
-  auto *auth = card();
-  auto *aul = vbox(auth, 18, 8);
-  aul->setContentsMargins(18, 12, 18, 12);
-  aul->addWidget(sectionTitle(QStringLiteral("无人值守授权")));
-  if (demoMode_) {
-    aul->addWidget(kvRow(QStringLiteral("MacBook Air"), QStringLiteral("已授权 · 仅我")));
-    aul->addWidget(kvRow(QStringLiteral("书房台式机"), QStringLiteral("未开启")));
-  } else {
-    aul->addWidget(emptyState(QStringLiteral("未开启无人值守"),
-                              QStringLiteral("远控接入后可在此授权自己的设备")));
-  }
-  aul->addWidget(muted(QStringLiteral("无人值守只对你的设备开放,每次连接留记录"), 11));
-  colL->addWidget(auth, 1);
-  auto *hist = card();
-  auto *hl2 = vbox(hist, 18, 8);
-  hl2->setContentsMargins(18, 12, 18, 12);
-  hl2->addWidget(sectionTitle(QStringLiteral("协助记录")));
-  if (demoMode_) {
-    hl2->addWidget(kvRow(QStringLiteral("昨天 · 书房台式机"), QStringLiteral("14 分钟")));
-    hl2->addWidget(kvRow(QStringLiteral("周日 · 我的 iPhone"), QStringLiteral("看屏 6 分钟")));
-    hl2->addWidget(kvRow(QStringLiteral("上周 · 林澈"), QStringLiteral("已拒绝")));
-  } else {
-    hl2->addWidget(emptyState(QStringLiteral("暂无协助记录")));
-  }
-  colL->addWidget(hist, 1);
-  dl->addWidget(cols);
   dl->addStretch();
 
   lay->addWidget(scrollWrap(detailHost), 1);
@@ -3684,7 +3659,7 @@ const char *kRemoteFacadeMissing =
     "remote 信令调用失败,信令未发出";
 } // namespace
 
-void MainWindow::remoteRequest(const Device &d) {
+void MainWindow::remoteRequest(const Device &d, bool viewOnly) {
   if (!realMode()) {
     hint(QStringLiteral("内核未连接,无法请求控制"));
     return;
@@ -3693,25 +3668,19 @@ void MainWindow::remoteRequest(const Device &d) {
     hint(QStringLiteral("已有协助会话进行中,先断开再请求控制"));
     return;
   }
+  viewOnly = viewOnly || d.viewOnly();
+  assistTargetId_ = d.deviceId;
   remotePeerId_ = d.deviceId;
   remotePeerName_ = d.name;
   remoteInputErrorLogged_ = false;
-  remoteLog(QStringLiteral("请求控制:向 %1 请求操作对方屏幕"
-                               "(%2,权限:查看%3%4%5)")
-                .arg(d.name,
-                     d.online ? QStringLiteral("在线") : QStringLiteral("离线"),
-                     QStringLiteral("+操作"), QStringLiteral("+剪贴板"),
-                     QStringLiteral("+文件")));
+  const QString action = viewOnly ? QStringLiteral("查看屏幕") : QStringLiteral("操作设备");
+  remoteLog(QStringLiteral("向 %1 申请%2").arg(d.name, action));
   QString err;
-  engine_->call(QStringLiteral("remote.request"),
+  const auto outcome = engine_->call(QStringLiteral("remote.request"),
                 QJsonObject{{"peerId", d.deviceId},
-                            {"reason", QStringLiteral(
-                                           "请求控制:请求操作你的屏幕")},
-                            // 主控申请全权限,由被控授权窗收紧;
-                            // 此前用被协助上限 permInput_(默认关)
-                            // 申请,对方只能给查看、无法操作。
-                            {"permissions",
-                             remotePermissions(true, true, true)}},
+                            {"reason", viewOnly ? QStringLiteral("申请仅查看你的屏幕")
+                                               : QStringLiteral("申请操作你的设备")},
+                            {"permissions", remotePermissions(!viewOnly, !viewOnly, !viewOnly)}},
                 &err);
   if (!err.isEmpty()) {
     remoteState_ = RemoteState::Idle;
@@ -3723,13 +3692,18 @@ void MainWindow::remoteRequest(const Device &d) {
              .arg(err, QString::fromUtf8(kRemoteFacadeMissing)));
     return;
   }
+  grantedInput_ = grantedClipboard_ = grantedFile_ = false;
+  webrtcRemoteFrame_ = {};
   remoteState_ = RemoteState::Requesting;
   remoteRole_ = QStringLiteral("controller");
-  remoteLog(QStringLiteral("请求控制已发出,等待对方确认授权"));
+  const bool routed = outcome.value("transportRouted").toBool(true);
+  remoteLog(routed ? QStringLiteral("申请已发出，等待对方确认")
+                   : QStringLiteral("中转未连接，申请暂时排队"));
   refreshAll();
   showPage(4);
-  hint(QStringLiteral("已向 %1 发出请求控制,等待对方确认").arg(d.name));
   showRemoteWindow();
+  hint(routed ? QStringLiteral("已向 %1 申请%2，等待对方确认").arg(d.name, action)
+              : QStringLiteral("中转未连接，申请暂时排队"));
 }
 
 void MainWindow::remoteInviteControl(const Device &d) {
@@ -3741,16 +3715,9 @@ void MainWindow::remoteInviteControl(const Device &d) {
     hint(QStringLiteral("已有协助会话进行中,先断开再邀请控制"));
     return;
   }
-  // 邀请对方操作:默认授予操作权限(邀请弹窗仍可收紧)。
-  permInput_ = true;
-  const QString text =
-      QStringLiteral(
-          "【LittleLaw 远程协助邀请】我邀请你控制我的屏幕:"
-          "请在协助页或设备详情点「请求控制」向我发起,"
-          "我确认授权后你即可查看并操作我的屏幕"
-          "(权限:查看+操作%1%2)。")
-          .arg(permClipboard_ ? QStringLiteral("+剪贴板") : QString(),
-               permFile_ ? QStringLiteral("+文件") : QString());
+  const QString text = QStringLiteral(
+      "【LittleLaw 远程协助邀请】请在协助页选择我的设备，申请查看或操作我的屏幕。"
+      "等我确认本次权限后即可连接。");
   QString err;
   const QJsonObject outcome = engine_->call(
       QStringLiteral("sync.sendText"),
@@ -3785,14 +3752,15 @@ void MainWindow::remoteInviteControl(const Device &d) {
            : QStringLiteral("已邀请 %1 控制我的屏幕").arg(d.name));
 }
 
-void MainWindow::remoteRespond(bool accept) {
+void MainWindow::remoteRespond(bool accept, const QString &requestKey,
+                               bool input, bool clipboard, bool file) {
+  const QString name = remotePeerName_;
   QString err;
-  engine_->call(QStringLiteral("remote.respond"),
+  const auto result = engine_->call(QStringLiteral("remote.respond"),
                 QJsonObject{{"peerId", remotePeerId_},
+                            {"requestKey", requestKey},
                             {"accept", accept},
-                            {"permissions", remotePermissions(
-                                                permInput_, permClipboard_,
-                                                permFile_)}},
+                            {"permissions", remotePermissions(input, clipboard, file)}},
                 &err);
   if (!err.isEmpty()) {
     remoteLog(QStringLiteral("%1失败:%2;%3")
@@ -3804,22 +3772,18 @@ void MainWindow::remoteRespond(bool accept) {
     hint(QStringLiteral("授权回应未发出:%1").arg(err));
     return;
   }
-  remoteState_ = accept ? RemoteState::Active : RemoteState::Idle;
-  if (accept) {
-    remoteRole_ = QStringLiteral("host");
-    grantedInput_ = permInput_;
-    grantedClipboard_ = permClipboard_;
-    grantedFile_ = permFile_;
+  if (accept && !result.value("accepted").toBool()) {
+    remoteState_ = RemoteState::Idle;
+    syncCallRemoteState();
+    hint(QStringLiteral("申请已失效，未开始共享"));
+    return;
   }
-  remoteLog(accept ? QStringLiteral("已接受 %1 的协助请求").arg(remotePeerName_)
-                   : QStringLiteral("已拒绝 %1 的协助请求").arg(remotePeerName_));
+  remoteState_ = accept ? RemoteState::Active : RemoteState::Idle;
+  syncCallRemoteState();
+  remoteLog(accept ? QStringLiteral("已接受 %1 的协助请求").arg(name)
+                   : QStringLiteral("已拒绝 %1 的协助请求").arg(name));
   refreshAll();
   showPage(4);
-  if (accept) {
-    // 被控真实采集:截屏经 WebRTC 上行(状态见被控窗口)。
-    screenCapture_->start();
-    showRemoteWindow();
-  }
 }
 
 void MainWindow::remoteEnd() {
@@ -3848,6 +3812,9 @@ void MainWindow::remoteSendInput(const QJsonObject &event) {
     hint(QStringLiteral("协助会话未建立,键鼠事件未发出"));
     return;
   }
+  const bool clipboard = event.value("kind").toString() == QStringLiteral("clipboard");
+  if (remoteRole_ != QStringLiteral("controller") ||
+      !(clipboard ? grantedClipboard_ : grantedInput_)) return;
   // 输入优先 DataChannel,未连通/失败回退 sendInput。
   if (webrtc_->sendRemoteInput(event))
     return;

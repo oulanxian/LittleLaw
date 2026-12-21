@@ -11,6 +11,35 @@
 
 namespace {
 
+// llcore emits HID keyboard usages and zero-based mouse buttons on the
+// signal path. Normalize them to the same Qt events as the data channel.
+int qtKeyFromHid(int code) {
+  if ((code >> 16) != 7) return 0;
+  const int usage = code & 0xffff;
+  if (usage >= 4 && usage <= 29) return 'A' + usage - 4;
+  if (usage >= 30 && usage <= 38) return '1' + usage - 30;
+  if (usage >= 58 && usage <= 69) return Qt::Key_F1 + usage - 58;
+  switch (usage) {
+  case 39: return '0';
+  case 40: return Qt::Key_Return;
+  case 41: return Qt::Key_Escape;
+  case 42: return Qt::Key_Backspace;
+  case 43: return Qt::Key_Tab;
+  case 44: return Qt::Key_Space;
+  case 73: return Qt::Key_Insert;
+  case 74: return Qt::Key_Home;
+  case 75: return Qt::Key_PageUp;
+  case 76: return Qt::Key_Delete;
+  case 77: return Qt::Key_End;
+  case 78: return Qt::Key_PageDown;
+  case 79: return Qt::Key_Right;
+  case 80: return Qt::Key_Left;
+  case 81: return Qt::Key_Down;
+  case 82: return Qt::Key_Up;
+  default: return 0;
+  }
+}
+
 struct PointerState {
   double x = 0.5;
   double y = 0.5;
@@ -77,7 +106,7 @@ void sendMouse(DWORD flags, double x, double y, DWORD data = 0) {
 
 } // namespace
 
-QString injectRemoteInputEvent(const QJsonObject &event) {
+static QString injectPlatformEvent(const QJsonObject &event) {
   static PointerState state;
   const QString kind = event.value(QStringLiteral("kind")).toString();
   const double x = event.value(QStringLiteral("x")).toDouble(state.x);
@@ -116,7 +145,7 @@ QString injectRemoteInputEvent(const QJsonObject &event) {
                                     .toDouble();
     sendMouse(MOUSEEVENTF_MOVE, x, y);
     sendMouse(MOUSEEVENTF_WHEEL, x, y,
-              static_cast<DWORD>(static_cast<int>(deltaY * WHEEL_DELTA)));
+              static_cast<DWORD>(static_cast<int>(qBound(-100.0, deltaY, 100.0) * WHEEL_DELTA)));
     return {};
   }
   if (kind == QStringLiteral("keyDown") ||
@@ -160,13 +189,6 @@ QString injectRemoteInputEvent(const QJsonObject &event) {
       inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
       SendInput(2, inputs, sizeof(INPUT));
     }
-    return {};
-  }
-  if (kind == QStringLiteral("mouse_button")) {
-    const bool pressed =
-        event.value(QStringLiteral("pressed")).toBool();
-    sendMouse(MOUSEEVENTF_MOVE, x, y);
-    sendMouse(pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP, x, y);
     return {};
   }
   if (kind == QStringLiteral("clipboard"))
@@ -337,7 +359,7 @@ unsigned long qtKeyToKeysym(X11 &x11, int key, const QString &text) {
 
 } // namespace
 
-QString injectRemoteInputEvent(const QJsonObject &event) {
+static QString injectPlatformEvent(const QJsonObject &event) {
   static X11 x11;
   static PointerState state;
   if (!x11.load())
@@ -368,7 +390,8 @@ QString injectRemoteInputEvent(const QJsonObject &event) {
                               : event.value(QStringLiteral("deltaY"))
                                     .toDouble();
     x11.move(x, y);
-    const int clicks = qMax(1, qRound(qAbs(deltaY)));
+    if (deltaY == 0) return {};
+    const int clicks = qMax(1, qRound(qMin(100.0, qAbs(deltaY))));
     for (int i = 0; i < clicks; ++i) {
       x11.button(deltaY >= 0 ? 4 : 5, true);
       x11.button(deltaY >= 0 ? 4 : 5, false);
@@ -397,11 +420,6 @@ QString injectRemoteInputEvent(const QJsonObject &event) {
     }
     return {};
   }
-  if (kind == QStringLiteral("mouse_button")) {
-    x11.move(x, y);
-    x11.button(1, event.value(QStringLiteral("pressed")).toBool());
-    return {};
-  }
   if (kind == QStringLiteral("clipboard"))
     return QStringLiteral("剪贴板事件由调用方处理");
   return QStringLiteral("未知输入事件 kind=%1,未注入").arg(kind);
@@ -409,8 +427,36 @@ QString injectRemoteInputEvent(const QJsonObject &event) {
 
 #else
 
-QString injectRemoteInputEvent(const QJsonObject &) {
+static QString injectPlatformEvent(const QJsonObject &) {
   return QStringLiteral("本平台输入注入未实现");
 }
 
 #endif
+
+QString injectRemoteInputEvent(const QJsonObject &event) {
+  const QString kind = event.value("kind").toString();
+  if (kind == QStringLiteral("mouse_move")) {
+    auto normalized = event;
+    normalized["kind"] = QStringLiteral("pointerMove");
+    return injectPlatformEvent(normalized);
+  }
+  if (kind == QStringLiteral("mouse_button")) {
+    const int button = event.value("button").toInt(-1);
+    if (button < 0 || button > 2) return QStringLiteral("暂不支持该鼠标按键");
+    auto normalized = event;
+    normalized["button"] = 1 << button;
+    normalized["kind"] = event.value("pressed").toBool()
+                             ? QStringLiteral("pointerDown") : QStringLiteral("pointerUp");
+    return injectPlatformEvent(normalized);
+  }
+  if (kind == QStringLiteral("key")) {
+    const int key = qtKeyFromHid(event.value("code").toInt());
+    if (!key) return QStringLiteral("暂不支持该键盘按键");
+    auto normalized = event;
+    normalized["key"] = key;
+    normalized["kind"] = event.value("pressed").toBool()
+                             ? QStringLiteral("keyDown") : QStringLiteral("keyUp");
+    return injectPlatformEvent(normalized);
+  }
+  return injectPlatformEvent(event);
+}

@@ -45,14 +45,24 @@ endif()
 # 缺失则自动解码,保证干净 checkout 也能编出带图标的包。
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png"
    OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico")
-  find_program(BASH_EXECUTABLE bash)
-  if(BASH_EXECUTABLE)
+  if(WIN32)
+    # Avoid resolving bash to the Windows Subsystem for Linux launcher.
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources")
     execute_process(
-      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/decode_icons.sh"
+      COMMAND powershell.exe -NoProfile -NonInteractive -Command
+        "$ErrorActionPreference='Stop'; $src='../../app/tool/icon_assets/'; [IO.File]::WriteAllBytes('resources/icon.png',[Convert]::FromBase64String([IO.File]::ReadAllText($src+'linux/icon.png.b64'))); [IO.File]::WriteAllBytes('resources/app_icon.ico',[Convert]::FromBase64String([IO.File]::ReadAllText($src+'windows/runner/resources/app_icon.ico.b64')))"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
       RESULT_VARIABLE LL_ICON_RESULT)
-    if(NOT LL_ICON_RESULT EQUAL 0)
-      message(WARNING "图标解码失败,窗口图标将缺失")
+  else()
+    find_program(BASH_EXECUTABLE bash)
+    if(BASH_EXECUTABLE)
+      execute_process(
+        COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/decode_icons.sh"
+        RESULT_VARIABLE LL_ICON_RESULT)
     endif()
+  endif()
+  if(NOT LL_ICON_RESULT EQUAL 0)
+    message(WARNING "图标解码失败,窗口图标将缺失")
   endif()
 endif()
 # Rust WebRTC llwebrtc(C ABI,见 llwebrtc/include/llrtc.h)。

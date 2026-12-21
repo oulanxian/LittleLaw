@@ -20,6 +20,10 @@ struct Device {
   // routeLabel 为内核文案(优先原样展示);旧内核缺失时由
   // linkKind 兜底推导,见 loadRealData。
   QString route, routeLabel;
+  bool viewOnly() const {
+    return platform.compare(QStringLiteral("ios"), Qt::CaseInsensitive) == 0 ||
+           platform.compare(QStringLiteral("ipados"), Qt::CaseInsensitive) == 0;
+  }
   QString routeText() const {
     if (!routeLabel.isEmpty())
       return routeLabel;

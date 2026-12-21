@@ -43,6 +43,7 @@ public:
   bool selftestRendezvous(const QString &url);
   // 开发自测:等价于协助页点某设备「申请协助」。
   bool selftestRemoteRequest(const QString &deviceName);
+  void saveDemoInvite(const QString &path);
   // 开发自测:自动同意配对请求 / 发现到指定名字设备即发起配对。
   void setAutoAcceptPair(bool on) { autoAcceptPair_ = on; }
   void setSelftestPairName(const QString &name) { selftestPairName_ = name; }
@@ -78,9 +79,10 @@ private:
   // 邀请控制=分享我的屏幕邀请对方操作(消息信令通知对方发起
   // 请求控制,我在邀请弹窗确认后被控;内核无 host 主动邀请
   // 方法,不假装有)。
-  void remoteRequest(const Device &d);
+  void remoteRequest(const Device &d, bool viewOnly = false);
   void remoteInviteControl(const Device &d);
-  void remoteRespond(bool accept);
+  void remoteRespond(bool accept, const QString &requestKey, bool input = false,
+                     bool clipboard = false, bool file = false);
   void remoteEnd();
   void remoteLog(const QString &text);
   void remoteSendInput(const QJsonObject &event);
@@ -179,7 +181,7 @@ private:
   QString assistTargetId_; // 协助页预选目标(设备详情/聊天跳转)
   QScrollArea *settingsScroll_ = nullptr;
   QVector<QWidget *> settingsCards_;
-  bool permInput_ = false, permClipboard_ = true, permFile_ = true;
+  bool permInput_ = false, permClipboard_ = false, permFile_ = false;
   bool remoteInputErrorLogged_ = false;
   // 传输进度 fileId -> (doneBytes,totalBytes);progress/
   // serveFinished/receiveFinished 事件维护,终态置 100%。
@@ -206,4 +208,8 @@ private:
   QDialog *remoteWindow_ = nullptr;
   QString incomingCallPeerId_;
   QString remoteInvitePeerId_;
+  QString remoteRequestKey_;
+  QString lastNotification_;
+  qint64 lastNotificationMs_ = 0;
+  QTimer *hintTimer_ = nullptr;
 };
