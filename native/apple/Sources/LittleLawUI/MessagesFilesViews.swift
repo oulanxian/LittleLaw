@@ -688,13 +688,13 @@ struct ChatView: View {
                     Button {
                         Task { await state.remoteRequest(peer: peer) }
                     } label: {
-                        Label("请求控制（操作对方屏幕）",
+                        Label("请求控制（我控制对方）",
                               systemImage: "cursorarrow.click")
                     }
                     Button {
                         Task { await state.remoteInvite(peer: peer) }
                     } label: {
-                        Label("邀请控制（分享我的屏幕）",
+                        Label("邀请控制（请对方控制我）",
                               systemImage: "display")
                     }
                 } label: {

@@ -705,7 +705,7 @@ struct DeviceDetailView: View {
                     Task { await state.remoteInvite(peer: peer) }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        IconLabel(title: "邀请控制", systemImage: "display")
+                        IconLabel(title: "邀请控制（请对方控制我）", systemImage: "display")
                         Text(inviteSubtitle)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -717,7 +717,7 @@ struct DeviceDetailView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         IconLabel(
-                            title: "请求控制",
+                            title: "请求控制（我控制对方）",
                             systemImage: "cursorarrow.click")
                         Text("请求操作对方屏幕：向对方发申请，对方授权后我来操作")
                             .font(.footnote)

@@ -224,7 +224,7 @@ struct AssistView: View {
                 Task { await state.remoteInvite(peer: peer) }
             } label: {
                 modeLabel(
-                    title: "邀请控制",
+                    title: "邀请控制（请对方控制我）",
                     subtitle: inviteSubtitle,
                     systemImage: "display")
             }
@@ -238,7 +238,7 @@ struct AssistView: View {
                 }
             } label: {
                 modeLabel(
-                    title: "请求控制",
+                    title: "请求控制（我控制对方）",
                     subtitle: "请求操作对方屏幕：向对方发申请，对方授权后我来操作",
                     systemImage: "cursorarrow.click")
             }
