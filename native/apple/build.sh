@@ -66,7 +66,7 @@ build_core() {
        "$LIBS_DIR/$target/libllwebrtc.a"
     echo "    -> Libs/$target/libllwebrtc.a"
     # 单库链接前提:libllwebrtc.a 须含 Swift 调用的 llcore
-    # 入口(Apple 重导出,见 llwebrtc/src/ffi.rs)。缺失时
+    # 入口(llwebrtc 符号锚点保留,见 llwebrtc/src/ffi.rs)。缺失时
     # 明示,不让链接期只剩 exit 1。
     for symbol in _llcore_abi_version _llcore_engine_create \
         _llcore_engine_close _llcore_engine_call \
