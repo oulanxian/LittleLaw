@@ -782,15 +782,11 @@ struct RemoteSessionView: View {
     @State private var keyboardShown = false
 
     private var isControlling: Bool {
-        (state.remoteState.state == "active"
-            && state.remoteState.role == "controller")
-            || state.publicRemote.controllerState == "active"
+        state.remoteState.state == "active" && state.remoteState.role == "controller"
     }
 
     private var isHost: Bool {
-        (state.remoteState.state == "active"
-            && state.remoteState.role != "controller")
-            || state.publicRemote.hostState == "active"
+        state.remoteState.state == "active" && state.remoteState.role != "controller"
     }
 
     private var isWaiting: Bool {
@@ -837,6 +833,8 @@ struct RemoteSessionView: View {
                             controllingBody
                         } else if isHost {
                             hostBody
+                        } else if state.showingTemporarySession {
+                            temporaryStatus
                         } else if isWaiting {
                             waitingStatus
                         } else {
@@ -1134,6 +1132,25 @@ struct RemoteSessionView: View {
     // MARK: - 等待 / 头部
 
     @ViewBuilder
+    private var temporaryStatus: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Image(systemName: "link.circle.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.teal)
+                Text("临时连接已建立").font(.title3.bold())
+                Text("此连接不传输屏幕画面。需要看屏或操作时，请断开后在「设备」中配对，再发起远程协助。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+            .frame(maxWidth: 480)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
     private var waitingStatus: some View {
         VStack(spacing: 12) {
             ProgressView()
@@ -1189,11 +1206,12 @@ struct RemoteSessionView: View {
             Spacer()
             Button("收起") { dismiss() }
                 .buttonStyle(.bordered)
-            if isControlling || isHost { disconnectButton }
+            if isControlling || isHost || state.showingTemporarySession { disconnectButton }
         }
     }
 
     private var statusText: String {
+        if state.showingTemporarySession { return "未共享画面" }
         if isControlling { return state.remoteState.grantedInput == true ? "可操作" : "仅查看" }
         if isHost {
             return state.screenCaptureStatus?.phase == .capturing
@@ -1210,16 +1228,12 @@ struct RemoteSessionView: View {
     }
 
     private func disconnect() async {
-        if state.publicRemote.controllerState == "active"
-            || ["dialing", "requesting"]
-                .contains(state.publicRemote.controllerState)
-            || state.publicRemote.hostState == "active" {
-            await state.publicEnd()
-        }
         if state.remoteState.state != "idle" {
             await state.remoteEnd()
+        } else {
+            await state.publicEnd()
         }
-        dismiss()
+        if !state.remoteSessionLive { dismiss() }
     }
 
     private func handlePickedFile(_ result: Result<[URL], Error>) {

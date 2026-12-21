@@ -1086,12 +1086,12 @@ public final class AppState: ObservableObject {
             publicRequestSince = nil
             if remoteSessionSince == nil { remoteSessionSince = Date() }
             remoteSessionPresented = true
-            showNotice("公网远控会话已建立")
+            showNotice("临时连接已建立，不传输画面")
         }
         if new.hostState == "active", prev.hostState != "active" {
             if remoteSessionSince == nil { remoteSessionSince = Date() }
             remoteSessionPresented = true
-            showNotice("公网远控会话已建立，对方正在查看你的屏幕")
+            showNotice("临时连接已建立，未共享屏幕")
         }
         let controllerEnded = wasDialing
             && ["idle", "done"].contains(new.controllerState)
@@ -1139,25 +1139,21 @@ public final class AppState: ObservableObject {
     private func notePublicRemoteUnsupported() {
         let active = publicRemote.controllerState == "active"
             || publicRemote.hostState == "active"
-        let text = "公网远控画面不可用：公网会话没有 WebRTC "
-            + "信令通道，远控只走 WebRTC、不回退 JPEG"
-            + "（输入/剪贴板仍可用）"
+        let text = "临时连接不传输画面。实时协助请先配对设备。"
         if active {
-            if remoteFrameNote != text { remoteFrameNote = text }
-            if screenFrameSendNote != text {
-                screenFrameSendNote = text
-            }
             if !publicUnsupportedLogged {
                 publicUnsupportedLogged = true
                 appendRemoteLog(text)
             }
         } else if publicUnsupportedLogged {
             publicUnsupportedLogged = false
-            if remoteFrameNote == text { remoteFrameNote = nil }
-            if screenFrameSendNote == text {
-                screenFrameSendNote = nil
-            }
         }
+    }
+
+    /// 已配对会话优先。即使临时连接也在进行，也不能混用画面和断开操作。
+    var showingTemporarySession: Bool {
+        remoteState.state == "idle" &&
+            (publicRemote.controllerState == "active" || publicRemote.hostState == "active")
     }
 
     /// 远控会话是否进行中/申请中（独立界面与悬浮条口径）。
@@ -2379,11 +2375,15 @@ public final class AppState: ObservableObject {
             _ = try await engine.remotePublicEnd()
             appendRemoteLog("公网远控会话已断开")
         } catch {
-            appendRemoteLog(failureText("断开公网远控", error))
+            publicLocalEnd = false
+            appendRemoteLog(failureText("断开临时连接", error))
+            await refresh()
+            showNotice(failureText("断开临时连接失败", error))
+            return
         }
-        remoteSessionPresented = false
         await refresh()
-        showNotice("公网远控会话已结束")
+        if !remoteSessionLive { remoteSessionPresented = false }
+        showNotice("临时连接已结束")
     }
 
     /// 拉公网远控审计记录（协助记录区展示）。

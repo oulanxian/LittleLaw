@@ -75,7 +75,7 @@ public struct RootView: View {
             .overlay(alignment: .top) {
                 if activeSheet == nil && !remoteCoverVisible { noticeBanner }
             }
-            .overlay(alignment: .bottom) { sessionPill }
+            .safeAreaInset(edge: .bottom, spacing: 0) { sessionPill }
             .zIndex(1)
             .sheet(item: Binding<RootSheet?>(
                 // 远控 cover 还在屏时先不弹 sheet：cover 因
@@ -229,7 +229,7 @@ public struct RootView: View {
                     Color.primary.opacity(0.12), lineWidth: 1)
             }
             .shadow(color: Color.black.opacity(0.12), radius: 8, y: 2)
-            .padding(.bottom, 64)
+            .padding(.vertical, 6)
             .padding(.horizontal, 16)
         }
     }
@@ -240,11 +240,11 @@ public struct RootView: View {
                 .contains(state.publicRemote.controllerState) {
             return "协助申请中，等待对方授权"
         }
-        if state.remoteState.role == "controller"
-            || state.publicRemote.controllerState == "active" {
+        if state.showingTemporarySession { return "临时连接中 · 未共享画面" }
+        if state.remoteState.role == "controller" {
             return "远控会话进行中（主控）"
         }
-        return "远控会话进行中（对方查看中）"
+        return state.screenCaptureStatus?.phase == .capturing ? "正在共享屏幕" : "协助中 · 未共享画面"
     }
 
     /// 顶部 toast：系统材质背景 + 描边（不用 glassEffect，

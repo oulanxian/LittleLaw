@@ -95,7 +95,7 @@ struct AssistView: View {
                     }
                 }
             }
-            publicSection
+            if !state.remoteSessionLive { publicSection }
             if !state.remoteLog.isEmpty || !state.publicAudit.isEmpty {
                 Section {
                     DisclosureGroup("协助记录") {
@@ -327,7 +327,7 @@ struct AssistView: View {
             return state.publicRemote.aliasConnected
                 ? "等待拨入（中继已连接）" : "等待拨入（中继连接中）"
         case "incoming": return "有拨入请求，待你确认"
-        case "active": return "协助中"
+        case "active": return "已连接，未共享画面"
         default: return "未开启"
         }
     }
