@@ -10,6 +10,12 @@ import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import dev.littlelaw.android.remote.RemoteBounds
+import dev.littlelaw.android.remote.WheelSteps
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -451,7 +457,15 @@ internal fun RemoteScreen(
         ?: ready?.peerName(peerId) ?: ""
     val isController = remote?.role == "controller" ||
         remote?.state == "requesting"
-    var paused by remember(peerId) { mutableStateOf(false) }
+    val sessionKey = remote?.sessionId
+    var paused by remember(sessionKey) { mutableStateOf(false) }
+    var mode by remember(sessionKey) { mutableStateOf(TouchMode.Direct) }
+    var tools by remember(sessionKey) { mutableStateOf(false) }
+    var typing by remember(sessionKey) { mutableStateOf(false) }
+    val androidHost = peer?.platform.equals("android", ignoreCase = true)
+    val videoSize by repository.webrtc.remoteVideoSize.collectAsState()
+    val videoBitmap by repository.webrtc.remoteBitmap.collectAsState()
+    val hasFrame = videoBitmap != null || videoSize?.let { it.first > 0 && it.second > 0 } == true
     val active = remote?.state == "active"
     // 被控截屏状态(服务静态状态,1s 刷新上屏)。
     var captureTick by remember { mutableStateOf(0) }
@@ -542,56 +556,60 @@ internal fun RemoteScreen(
                 RemoteCanvas(
                     peerId = peerId,
                     repository = repository,
-                    inputEnabled = remote.permInput && !paused,
-                    inputDeniedReason = if (paused) "已暂停操作" else if (!remote.permInput) {
-                        "对方未授予操作权限,仅可查看"
-                    } else {
-                        ""
-                    },
+                    inputEnabled = remote.permInput && !paused && hasFrame,
+                    mode = mode,
+                    androidHost = androidHost,
                     modifier = Modifier.weight(1f),
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (remote.permInput) {
-                        OutlinedButton(onClick = { paused = !paused }) {
-                            Text(if (paused) "恢复操作" else "暂停操作")
+                if (remote.permInput || remote.permClipboard || remote.permFile) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (remote.permInput) {
+                            Box {
+                                var selecting by remember { mutableStateOf(false) }
+                                OutlinedButton(onClick = { selecting = true }, enabled = !paused && hasFrame) {
+                                    Text(mode.title + " ▾")
+                                }
+                                DropdownMenu(expanded = selecting, onDismissRequest = { selecting = false }) {
+                                    TouchMode.entries.filter { !androidHost || it == TouchMode.Direct }.forEach { item ->
+                                        DropdownMenuItem(text = { Text(item.title) },
+                                            onClick = { mode = item; selecting = false })
+                                    }
+                                }
+                            }
+                            TextButton(onClick = { typing = true }, enabled = !paused && hasFrame) { Text("键盘") }
+                            TextButton(onClick = { paused = !paused }, enabled = hasFrame || paused) {
+                                Text(if (paused) "恢复" else "暂停")
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (remote.permClipboard || remote.permFile) {
+                            Box {
+                                TextButton(onClick = { tools = true }) { Text("发送 ▾") }
+                                DropdownMenu(expanded = tools, onDismissRequest = { tools = false }) {
+                                    if (remote.permClipboard) DropdownMenuItem(text = { Text("发送剪贴板文本") }, onClick = {
+                                        tools = false
+                                        val text = clipboard.getText()?.text.orEmpty()
+                                        if (text.isEmpty()) onNotice("剪贴板没有文本")
+                                        else repository.remoteSendInput(peerId, JSONObject()
+                                            .put("kind", "clipboard").put("text", text)
+                                            .put("dataBase64", android.util.Base64.encodeToString(
+                                                text.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)))
+                                    })
+                                    if (remote.permFile) DropdownMenuItem(text = { Text("选择文件") }, onClick = {
+                                        tools = false
+                                        pendingFiles = peerId to remote.sessionId
+                                        filePicker.launch(arrayOf("*/*"))
+                                    })
+                                }
+                            }
                         }
                     }
-                    OutlinedButton(
-                        enabled = remote.permClipboard,
-                        onClick = {
-                            val text = clipboard.getText()?.text ?: ""
-                            if (text.isEmpty()) {
-                                onNotice("本机剪贴板没有文本,未同步")
-                            } else {
-                                repository.remoteSendInput(
-                                    peerId,
-                                    JSONObject()
-                                        .put("kind", "clipboard")
-                                        .put("text", text)
-                                        .put(
-                                            "dataBase64",
-                                            android.util.Base64.encodeToString(
-                                                text.toByteArray(Charsets.UTF_8),
-                                                android.util.Base64.NO_WRAP,
-                                            ),
-                                        ),
-                                )
-                                onNotice("剪贴板已发送到对方")
-                            }
-                        },
-                    ) { Text("剪贴板") }
-                    OutlinedButton(
-                        enabled = remote.permFile,
-                        onClick = {
-                            pendingFiles = peerId to remote.sessionId
-                            filePicker.launch(arrayOf("*/*"))
-                        },
-                    ) { Text("文件") }
-
+                }
+                if (typing && remote.permInput && !paused && hasFrame) {
+                    RemoteKeyboard(androidHost, { typing = false }) { event ->
+                        repository.remoteSendInput(peerId, event)
+                    }
                 }
             }
             // ---- 被控:状态 + 权限 + 共享/断开 ----
@@ -601,27 +619,16 @@ internal fun RemoteScreen(
                         Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            "$peerName 已连接协助会话",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            "已授予权限:查看" +
-                                (if (remote.permInput) " · 操作" else " · 仅查看") +
-                                (if (remote.permClipboard) " · 剪贴板" else "") +
-                                (if (remote.permFile) " · 文件" else ""),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                        Text("共享此设备", style = MaterialTheme.typography.titleMedium)
+                        val extras = listOfNotNull(
+                            "剪贴板".takeIf { remote.permClipboard }, "文件".takeIf { remote.permFile })
+                        if (extras.isNotEmpty()) Text("已允许传入" + extras.joinToString("、"))
+                        val captureError = ScreenCaptureService.lastError
                         Text(
                             when {
-                                ScreenCaptureService.lastError != null ->
-                                    ScreenCaptureService.lastError!!
-                                ScreenCaptureService.isCapturing ->
-                                    "屏幕共享中:${ScreenCaptureService.captureWidth}×" +
-                                        "${ScreenCaptureService.captureHeight} · " +
-                                        "已送入 WebRTC 编码 ${dev.littlelaw.android.remote.RemoteSessionController.encodedFrames} 帧"
-                                else -> "尚未开始共享:点下方按钮经系统授权后," +
-                                    "对方才能看到你的屏幕"
+                                ScreenCaptureService.isCapturing -> "正在共享屏幕，可随时断开"
+                                captureError != null -> captureError
+                                else -> "点击开始共享，在系统弹窗中确认后对方才能看到你的屏幕。"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (ScreenCaptureService.isCapturing) {
@@ -630,13 +637,6 @@ internal fun RemoteScreen(
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
-                        if (!remote.permInput) {
-                            Text(
-                                "对方只能查看,不能操作你的设备",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (!ScreenCaptureService.isCapturing) {
                                 Button(onClick = {
@@ -685,7 +685,8 @@ private fun RemoteCanvas(
     peerId: String,
     repository: EngineRepository,
     inputEnabled: Boolean,
-    inputDeniedReason: String,
+    mode: TouchMode,
+    androidHost: Boolean,
     modifier: Modifier = Modifier,
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -695,25 +696,10 @@ private fun RemoteCanvas(
 
     val width = webrtcBitmap?.width ?: webrtcSize?.first ?: 0
     val height = webrtcBitmap?.height ?: webrtcSize?.second ?: 0
-    fun normalize(offsetX: Float, offsetY: Float): Pair<Float, Float>? {
-        // 画面尺寸以 WebRTC 显示路为准(I420 Bitmap / H264 尺寸)。
-        if (width <= 0 || height <= 0) return null
-        val frameW = width
-        val frameH = height
-        if (boxSize.width <= 0 || boxSize.height <= 0) return null
-        val scale = minOf(
-            boxSize.width.toFloat() / frameW,
-            boxSize.height.toFloat() / frameH,
-        )
-        val dispW = frameW * scale
-        val dispH = frameH * scale
-        val left = (boxSize.width - dispW) / 2
-        val top = (boxSize.height - dispH) / 2
-        val x = (offsetX - left) / dispW
-        val y = (offsetY - top) / dispH
-        if (x < 0f || x > 1f || y < 0f || y > 1f) return null
-        return x to y
+    val bounds = remember(boxSize, width, height) {
+        RemoteBounds.fit(boxSize.width, boxSize.height, width, height)
     }
+    var cursor by remember(peerId) { mutableStateOf(0.5f to 0.5f) }
     fun send(kind: String, x: Float, y: Float, button: Int = 1) {
         if (!inputEnabled) return
         repository.remoteSendInput(
@@ -733,13 +719,49 @@ private fun RemoteCanvas(
                 .background(Color.Black, RoundedCornerShape(12.dp))
                 .onSizeChanged { boxSize = it }
                 // 每帧 bitmap 都会替换。只在尺寸或授权改变时重建手势监听。
-                .pointerInput(peerId, inputEnabled, width, height, boxSize) {
+                .pointerInput(peerId, inputEnabled, mode, bounds) {
+                    val video = bounds ?: return@pointerInput
                     if (!inputEnabled) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        val start = normalize(down.position.x, down.position.y)
+                        val start = video.point(down.position.x, down.position.y)
                             ?: return@awaitEachGesture
                         down.consume()
+                        if (mode != TouchMode.Direct) {
+                            val wheel = WheelSteps(24.dp.toPx())
+                            var moved = false
+                            var previous = down.position
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                change.consume()
+                                if (!moved && (change.position - down.position).getDistance() >
+                                    viewConfiguration.touchSlop) moved = true
+                                if (moved) {
+                                    val delta = change.position - previous
+                                    previous = change.position
+                                    if (mode == TouchMode.Pad) {
+                                        cursor = video.move(cursor, delta.x, delta.y)
+                                        send("pointerMove", cursor.first, cursor.second)
+                                    } else {
+                                        val steps = wheel.consume(delta.y)
+                                        if (steps != 0) repository.remoteSendInput(peerId, JSONObject()
+                                            .put("kind", "wheel").put("deltaY", steps)
+                                            .put("x", start.first.toDouble()).put("y", start.second.toDouble()))
+                                    }
+                                }
+                                if (!change.pressed) {
+                                    if (!moved && mode == TouchMode.Pad) {
+                                        val button = if (change.uptimeMillis - down.uptimeMillis >=
+                                            viewConfiguration.longPressTimeoutMillis) 2 else 1
+                                        send("pointerDown", cursor.first, cursor.second, button)
+                                        send("pointerUp", cursor.first, cursor.second, button)
+                                    }
+                                    break
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
                         var last = start
                         var dragging = false
                         try {
@@ -747,11 +769,12 @@ private fun RemoteCanvas(
                                 val change = awaitPointerEvent().changes
                                     .firstOrNull { it.id == down.id } ?: break
                                 if (change.isConsumed) break
-                                val point = normalize(change.position.x, change.position.y)
+                                val point = video.point(change.position.x, change.position.y)
                                 change.consume()
                                 if (!change.pressed) {
                                     if (!dragging && point != null) {
-                                        val button = if (change.uptimeMillis - down.uptimeMillis >=
+                                        cursor = start
+                                        val button = if (!androidHost && change.uptimeMillis - down.uptimeMillis >=
                                             viewConfiguration.longPressTimeoutMillis) 2 else 1
                                         send("pointerDown", start.first, start.second, button)
                                         send("pointerUp", start.first, start.second, button)
@@ -767,6 +790,7 @@ private fun RemoteCanvas(
                                 }
                                 if (dragging) {
                                     last = point
+                                    cursor = point
                                     send("pointerMove", last.first, last.second)
                                 }
                             }
@@ -801,12 +825,58 @@ private fun RemoteCanvas(
                     modifier = Modifier.padding(16.dp),
                 )
             }
+            if (mode == TouchMode.Pad && inputEnabled && bounds != null) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val center = Offset(bounds.left + cursor.first * bounds.width,
+                        bounds.top + cursor.second * bounds.height)
+                    drawCircle(Color.Black, 8.dp.toPx(), center)
+                    drawCircle(Color.White, 6.dp.toPx(), center)
+                    drawCircle(Color(0xff107363), 4.dp.toPx(), center)
+                }
+            }
         }
-        Text(
-            inputDeniedReason.ifEmpty { "点按左键 · 长按右键 · 拖动移动" },
-            maxLines = 1,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (inputEnabled && bounds != null) Text(
+            if (androidHost) "点按或滑动屏幕" else mode.hint,
+            maxLines = 1, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+}
+
+private enum class TouchMode(val title: String, val hint: String) {
+    Direct("触控", "点按左键 · 长按右键 · 拖动对象"),
+    Pad("触控板", "滑动移动指针 · 轻点左键 · 长按右键"),
+    Scroll("滚动", "上下滑动滚屏，轻点不会点击对方屏幕"),
+}
+
+@Composable
+private fun RemoteKeyboard(androidHost: Boolean, close: () -> Unit, send: (JSONObject) -> Unit) {
+    var draft by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("远程键盘") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(value = draft, onValueChange = { draft = it },
+                    label = { Text("发送到对方输入框") }, maxLines = 3)
+                val keys = if (androidHost) listOf("返回" to 0) else listOf(
+                    "回车" to 4, "退格" to 3, "Tab" to 1, "Esc" to 0,
+                    "←" to 18, "↑" to 19, "↓" to 21, "→" to 20)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    keys.forEach { (label, key) ->
+                        TextButton(onClick = {
+                            for (kind in listOf("keyDown", "keyUp"))
+                                send(JSONObject().put("kind", kind).put("key", 0x01000000 + key))
+                        }) { Text(label) }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(enabled = draft.isNotEmpty(), onClick = {
+                send(JSONObject().put("kind", "textInput").put("text", draft))
+                close()
+            }) { Text("发送") }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("关闭") } },
+    )
 }

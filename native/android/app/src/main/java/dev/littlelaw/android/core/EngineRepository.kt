@@ -2912,9 +2912,9 @@ class EngineRepository(context: Context) {
                 null
             }
             "key" -> {
-                // code 为 Qt::Key 语义;只映射全局键,其余如实标注。
-                when (event.optInt("code")) {
-                    0x01000000 -> RemoteSessionController.injectGlobalAction(
+                // Rust 信令回退使用 HID 键盘页的 Escape；只处理按下。
+                if (!event.optBoolean("pressed")) null else when (event.optInt("code")) {
+                    0x00070029, 0x01000000 -> RemoteSessionController.injectGlobalAction(
                         sessionId,
                         dev.littlelaw.android.remote.RemoteAccessibilityService
                             .GlobalAction.BACK,
