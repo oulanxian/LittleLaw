@@ -1553,9 +1553,9 @@ void MainWindow::showRemoteWindow() {
       const bool active = remoteState_ == RemoteState::Active;
       const bool control = active && grantedInput_;
       end->setText(active ? QStringLiteral("断开") : QStringLiteral("取消申请"));
-      pause->setEnabled(control);
-      clip->setEnabled(active && grantedClipboard_);
-      file->setEnabled(active && grantedFile_);
+      pause->setVisible(control);
+      clip->setVisible(active && grantedClipboard_);
+      file->setVisible(active && grantedFile_);
       canvas->inputEnabled = control && !pause->isChecked();
       mode->setText(!active ? QStringLiteral("等待授权")
                     : !control ? QStringLiteral("仅查看")

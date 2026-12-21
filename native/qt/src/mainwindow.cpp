@@ -754,13 +754,13 @@ void MainWindow::setSelectedRows(QVector<ClickableFrame *> &rows, int index) {
 }
 
 void MainWindow::updateNavBadges() {
-  // 工作台=待处理(配对请求+未读会话),消息=未读条数,协助=配对请求
+  // 工作台=待处理(配对请求+未读会话),消息=未读条数,设备=配对请求
   int unreadConvs = 0;
   for (const auto &c : conversations_)
     if (c.unread > 0)
       ++unreadConvs;
-  const int badges[6] = {int(pendingPairings_.size()) + unreadConvs, 0,
-                         totalUnread_, 0, int(pendingPairings_.size()), 0};
+  const int badges[6] = {int(pendingPairings_.size()) + unreadConvs, int(pendingPairings_.size()),
+                         totalUnread_, 0, 0, 0};
   for (int i = 0; i < navButtons_.size() && i < 6; ++i) {
     navButtons_[i]->setText(
         badges[i] > 0
@@ -1400,8 +1400,6 @@ QWidget *MainWindow::buildWorkbench() {
     pendings = {
         {Icon::Scan, QStringLiteral("配对请求 · 书房台式机"),
          QStringLiteral("安全码 483 920,请核对后确认"), QStringLiteral("查看"), 1},
-        {Icon::Assist, QStringLiteral("协助申请 · 林澈"),
-         QStringLiteral("请求查看你的屏幕,未授权"), QStringLiteral("处理"), 4},
         {Icon::Upload, QStringLiteral("传输中 · 新版界面设计稿.zip"),
          QStringLiteral("发往林澈的手机 · 68%"), QStringLiteral("详情"), 3},
         {Icon::Archive, QStringLiteral("离线邮箱"),
@@ -1412,7 +1410,7 @@ QWidget *MainWindow::buildWorkbench() {
       pendings.push_back(
           {Icon::Scan, QStringLiteral("配对请求 · %1").arg(pp.requesterName),
            QStringLiteral("安全码 %1,请核对后确认").arg(formatPin(pp.pin)),
-           QStringLiteral("查看"), 4});
+           QStringLiteral("查看"), 1});
     for (const auto &c : conversations_)
       if (c.unread > 0)
         pendings.push_back({Icon::Message,
@@ -1761,6 +1759,72 @@ void MainWindow::refreshDeviceDetail() {
   if (!deviceDetail_)
     return;
   clearLayout(deviceDetail_);
+  // 待确认配对请求(真数据:pairing.pendingRequests)
+  for (const auto &pp : pendingPairings_) {
+    auto *req = card();
+    auto *rql = vbox(req, 20, 10);
+    auto *rt = new QWidget;
+    auto *rtl = hbox(rt, 0, 12);
+    rtl->addWidget(new Avatar(pp.requesterName, 44));
+    auto *rtt = new QVBoxLayout;
+    rtt->setSpacing(2);
+    rtt->addWidget(label(
+        QStringLiteral("%1 请求与你配对").arg(pp.requesterName),
+        15, QFont::DemiBold));
+    rtt->addWidget(muted(
+        QStringLiteral("安全码 %1 · 请与对方核对一致后再确认")
+                        .arg(formatPin(pp.pin)),
+        12));
+    rtl->addLayout(rtt, 1);
+    rtl->addWidget(chip(QStringLiteral("待确认"), pal::kWarn,
+                        QColor("#f7ecd9")));
+    rql->addWidget(rt);
+    auto *ops = new QWidget;
+    auto *ol = hbox(ops, 0, 9);
+    auto *allow = primaryBtn(QStringLiteral("确认配对"));
+    auto *deny = ghostBtn(QStringLiteral("拒绝"));
+    connect(allow, &QPushButton::clicked, this, [this, pp] {
+      if (demoMode_) {
+        hint(QStringLiteral("已接受配对（演示）"));
+        return;
+      }
+      QString err;
+      engine_->call(QStringLiteral("pairing.respond"),
+                    QJsonObject{{"requestId", pp.requestId},
+                                {"accept", true}},
+                    &err);
+      if (!err.isEmpty()) {
+        hint(QStringLiteral("确认配对失败:%1").arg(err));
+        return;
+      }
+      refreshAll();
+      hint(QStringLiteral("已确认配对,正在建立加密连接"));
+    });
+    connect(deny, &QPushButton::clicked, this, [this, pp] {
+      if (demoMode_) {
+        hint(QStringLiteral("已拒绝配对（演示）"));
+        return;
+      }
+      QString err;
+      engine_->call(QStringLiteral("pairing.respond"),
+                    QJsonObject{{"requestId", pp.requestId},
+                                {"accept", false}},
+                    &err);
+      if (!err.isEmpty()) {
+        hint(QStringLiteral("拒绝失败:%1").arg(err));
+        return;
+      }
+      refreshAll();
+      hint(QStringLiteral("已拒绝本次配对请求"));
+    });
+    ol->addWidget(allow);
+    ol->addWidget(deny);
+    ol->addStretch();
+    rql->addWidget(ops);
+    deviceDetail_->addWidget(req);
+  }
+
+
   if (devices_.isEmpty() || selDevice_ < 0 ||
       selDevice_ >= devices_.size()) {
     // 空状态:本机身份(真数据)+ 说明,无大图标
@@ -1820,13 +1884,11 @@ void MainWindow::refreshDeviceDetail() {
       {Icon::Message, QStringLiteral("发消息"), QStringLiteral("端到端加密"), 2},
       {Icon::Upload, QStringLiteral("传文件"), QStringLiteral("直连优先"), 3},
       {Icon::Clipboard, QStringLiteral("剪贴板"), QStringLiteral("同步到这台设备"), 6},
-      {Icon::Assist, QStringLiteral("邀请控制"),
-       QStringLiteral("分享我的屏幕 · 对方操作"), 7},
-      {Icon::Assist, d.viewOnly() ? QStringLiteral("仅查看屏幕") : QStringLiteral("操作对方设备"),
-       d.viewOnly() ? QStringLiteral("应用内画面 · 对方确认") : QStringLiteral("操作对方屏幕 · 对方确认"), 8},
+      {Icon::Assist, QStringLiteral("远程协助"),
+       d.viewOnly() ? QStringLiteral("查看屏幕或邀请对方帮忙") : QStringLiteral("操作、仅查看或邀请对方帮忙"), 7},
       {Icon::Phone, QStringLiteral("通话"), QStringLiteral("语音 · 视频"), -1},
   };
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < int(sizeof(actions) / sizeof(actions[0])); ++i) {
     auto *tile = new ClickableFrame;
     tile->setObjectName(QStringLiteral("tile"));
     auto *tl = hbox(tile, 0, 11);
@@ -1837,7 +1899,7 @@ void MainWindow::refreshDeviceDetail() {
     tt->addWidget(label(actions[i].text, 14, QFont::DemiBold));
     tt->addWidget(muted(actions[i].sub, 12));
     tl->addLayout(tt, 1);
-    grid->addWidget(tile, i / 3, i % 3);
+    grid->addWidget(tile, i / 3, i == 4 ? 2 : i % 3, 1, i == 3 ? 2 : 1);
     const int page = actions[i].page;
     const Device dev = d;
     connect(tile, &ClickableFrame::clicked, this, [this, page, dev] {
@@ -1853,18 +1915,7 @@ void MainWindow::refreshDeviceDetail() {
       } else if (page == 6) {
         syncClipboardToPeer(dev);
       } else if (page == 7) {
-        assistTargetId_ = dev.deviceId;
-        if (demoMode_)
-          hint(QStringLiteral("已邀请 %1 控制我的屏幕(演示)").arg(dev.name));
-        else
-          remoteInviteControl(dev);
-      } else if (page == 8) {
-        assistTargetId_ = dev.deviceId;
-        if (demoMode_)
-          hint(QStringLiteral("已向 %1 发出请求控制,等待对方确认(演示)")
-                   .arg(dev.name));
-        else
-          remoteRequest(dev);
+        openAssistForPeer(dev.deviceId.isEmpty() ? dev.name : dev.deviceId);
       } else if (page == -1) {
         showCallDialog(dev.deviceId, dev.name);
       } else if (page == -2) {
@@ -2114,10 +2165,7 @@ QWidget *MainWindow::buildMessages() {
         return;
       }
       if (icon == Icon::Assist) {
-        assistTargetId_ = conv.peerId;
-        showPage(4);
-        refreshAll();
-        showPage(4);
+        openAssistForPeer(conv.peerId);
       } else {
         showCallDialog(conv.peerId, conv.name);
       }
@@ -3133,6 +3181,16 @@ void MainWindow::refreshFileDetail() {
 }
 
 // ---------------------------------------------------------------- 协助
+void MainWindow::openAssistForPeer(const QString &id) {
+  if (remoteState_ != RemoteState::Idle) {
+    showRemoteWindow();
+    return;
+  }
+  assistTargetId_ = id;
+  refreshAll();
+  showPage(4);
+}
+
 QWidget *MainWindow::buildAssist() {
   auto *page = new QWidget;
   auto *lay = hbox(page, 0, 0);
@@ -3157,10 +3215,9 @@ QWidget *MainWindow::buildAssist() {
                         d.online ? QStringLiteral("在线") : QStringLiteral("离线"), 0);
     list->insertWidget(list->count() - 1, row);
     rows.push_back(row);
+    row->setEnabled(remoteState_ == RemoteState::Idle && inviteAwaitingPeerId_.isEmpty());
     connect(row, &ClickableFrame::clicked, this, [this, id] {
-      assistTargetId_ = id;
-      refreshAll();
-      showPage(4);
+      openAssistForPeer(id);
     });
   }
   if (selected >= 0)
@@ -3171,75 +3228,6 @@ QWidget *MainWindow::buildAssist() {
   auto *detailHost = new QWidget;
   auto *dl = vbox(detailHost, 26, 14);
   dl->setContentsMargins(28, 16, 28, 16);
-
-  // 待确认配对请求(真数据:pairing.pendingRequests)
-  if (!pendingPairings_.isEmpty()) {
-    const PendingPairing pp = pendingPairings_.first();
-    auto *req = card();
-    auto *rql = vbox(req, 20, 10);
-    auto *rt = new QWidget;
-    auto *rtl = hbox(rt, 0, 12);
-    rtl->addWidget(new Avatar(pp.requesterName, 44));
-    auto *rtt = new QVBoxLayout;
-    rtt->setSpacing(2);
-    rtt->addWidget(label(
-        demoMode_ ? QStringLiteral("林澈 请求查看你的屏幕")
-                  : QStringLiteral("%1 请求与你配对").arg(pp.requesterName),
-        15, QFont::DemiBold));
-    rtt->addWidget(muted(
-        demoMode_ ? QStringLiteral("仅查看,不能操作 · 你可随时断开")
-                  : QStringLiteral("安全码 %1 · 请与对方核对一致后再确认")
-                        .arg(formatPin(pp.pin)),
-        12));
-    rtl->addLayout(rtt, 1);
-    rtl->addWidget(chip(QStringLiteral("待确认"), pal::kWarn,
-                        QColor("#f7ecd9")));
-    rql->addWidget(rt);
-    auto *ops = new QWidget;
-    auto *ol = hbox(ops, 0, 9);
-    auto *allow = primaryBtn(demoMode_ ? QStringLiteral("允许查看")
-                                       : QStringLiteral("确认配对"));
-    auto *deny = ghostBtn(QStringLiteral("拒绝"));
-    connect(allow, &QPushButton::clicked, this, [this, pp] {
-      if (demoMode_) {
-        hint(QStringLiteral("已允许(演示):远控画面接入中"));
-        return;
-      }
-      QString err;
-      engine_->call(QStringLiteral("pairing.respond"),
-                    QJsonObject{{"requestId", pp.requestId},
-                                {"accept", true}},
-                    &err);
-      if (!err.isEmpty()) {
-        hint(QStringLiteral("确认配对失败:%1").arg(err));
-        return;
-      }
-      refreshAll();
-      hint(QStringLiteral("已确认配对,正在建立加密连接"));
-    });
-    connect(deny, &QPushButton::clicked, this, [this, pp] {
-      if (demoMode_) {
-        hint(QStringLiteral("已拒绝本次协助申请(演示)"));
-        return;
-      }
-      QString err;
-      engine_->call(QStringLiteral("pairing.respond"),
-                    QJsonObject{{"requestId", pp.requestId},
-                                {"accept", false}},
-                    &err);
-      if (!err.isEmpty()) {
-        hint(QStringLiteral("拒绝失败:%1").arg(err));
-        return;
-      }
-      refreshAll();
-      hint(QStringLiteral("已拒绝本次配对请求"));
-    });
-    ol->addWidget(allow);
-    ol->addWidget(deny);
-    ol->addStretch();
-    rql->addWidget(ops);
-    dl->addWidget(req);
-  }
 
   auto *target = card();
   auto *tl = vbox(target, 22, 16);
@@ -3307,11 +3295,31 @@ QWidget *MainWindow::buildAssist() {
     connect(pair, &QPushButton::clicked, this, [this] { showScanPair(false); });
     tl->addWidget(pair, 0, Qt::AlignLeft);
   }
+  target->setVisible(remoteState_ == RemoteState::Idle && inviteAwaitingPeerId_.isEmpty());
   dl->addWidget(target);
 
+  // 页面随设备状态重建，展开状态由主窗口保留。
+  const auto fold = [](QWidget *panel, const QString &title, bool *expanded) {
+    auto *outer = vbox(panel, 12, 12);
+    auto *toggle = ghostBtn(title);
+    toggle->setCheckable(true);
+    toggle->setChecked(*expanded);
+    toggle->setMinimumHeight(36);
+    toggle->setStyleSheet(QStringLiteral("text-align:left; padding-left:10px;"));
+    auto *body = new QWidget;
+    outer->addWidget(toggle);
+    outer->addWidget(body);
+    auto update = [toggle, body, expanded](bool open) {
+      *expanded = open;
+      toggle->setIcon(toggle->style()->standardIcon(open ? QStyle::SP_ArrowDown : QStyle::SP_ArrowRight));
+      body->setVisible(open);
+    };
+    QObject::connect(toggle, &QPushButton::toggled, body, update);
+    update(*expanded);
+    return vbox(body, 6, 10);
+  };
   auto *apply = card();
-  auto *al = vbox(apply, 22, 14);
-  al->addWidget(sectionTitle(QStringLiteral("共享我的屏幕时默认允许")));
+  auto *al = fold(apply, QStringLiteral("共享屏幕时的默认权限"), &assistPermsExpanded_);
   struct Perm { QString name, sub; bool *slot; };
   const Perm perms[] = {
       {QStringLiteral("允许对方操作"), QStringLiteral("鼠标与键盘"), &permInput_},
@@ -3346,7 +3354,8 @@ QWidget *MainWindow::buildAssist() {
   auto *shl = hbox(sHead, 0, 9);
   shl->addWidget(sectionTitle(QStringLiteral("远控会话")));
   const QString stateText =
-      remoteState_ == RemoteState::Idle       ? QStringLiteral("未连接")
+      remoteState_ == RemoteState::Idle       ? (inviteAwaitingPeerId_.isEmpty()
+          ? QStringLiteral("共享中") : QStringLiteral("等待对方响应"))
       : remoteState_ == RemoteState::Requesting
           ? QStringLiteral("等待 %1 授权").arg(remotePeerName_)
       : remoteState_ == RemoteState::Incoming
@@ -3376,7 +3385,8 @@ QWidget *MainWindow::buildAssist() {
     shl->addWidget(open);
   }
   ssl->addWidget(sHead);
-  ssl->addWidget(muted(
+  if (remoteState_ != RemoteState::Idle)
+    ssl->addWidget(muted(
       remoteState_ == RemoteState::Active
           ? (remoteRole_ == QStringLiteral("host")
                  ? QStringLiteral("你正在被协助:共享状态、已授予权限与"
@@ -3431,9 +3441,11 @@ QWidget *MainWindow::buildAssist() {
   // 公网临时协助(remote.public* 真 facade):ID + 一次性验证码,
   // 对方无需配对即可申请;默认关,开启需中转已配置。
   auto *pub = card();
-  auto *pbl = vbox(pub, 20, 9);
-  pbl->setContentsMargins(20, 14, 20, 14);
-  pbl->addWidget(sectionTitle(QStringLiteral("公网临时协助")));
+  if (publicRemote_.value("codeIssued").toBool() ||
+      publicRemote_.value("hostState").toString(QStringLiteral("idle")) != QStringLiteral("idle") ||
+      publicRemote_.value("controllerState").toString(QStringLiteral("idle")) == QStringLiteral("active"))
+    assistTemporaryExpanded_ = true;
+  auto *pbl = fold(pub, QStringLiteral("临时连接 · 一次性验证码"), &assistTemporaryExpanded_);
   pbl->addWidget(muted(
       QStringLiteral("临时连接支持验证和授权，暂不传输实时画面。需要看屏时请先配对设备。"),
       12));
@@ -3613,9 +3625,7 @@ QWidget *MainWindow::buildAssist() {
 
   // 状态日志:每次发起/授权/断开/键鼠失败都留痕,跨刷新保留。
   auto *logCard = card();
-  auto *lgl = vbox(logCard, 20, 6);
-  lgl->setContentsMargins(20, 12, 20, 12);
-  lgl->addWidget(sectionTitle(QStringLiteral("协助状态日志")));
+  auto *lgl = fold(logCard, QStringLiteral("协助记录"), &assistLogExpanded_);
   for (const QString &line : remoteLog_) {
     auto *l = muted(line, 12);
     l->setTextFormat(Qt::PlainText);

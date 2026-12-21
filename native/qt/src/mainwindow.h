@@ -54,6 +54,7 @@ private:
   QWidget *buildDevices();
   QWidget *buildMessages();
   QWidget *buildFiles();
+  void openAssistForPeer(const QString &id);
   QWidget *buildAssist();
   QWidget *buildSettings();
 
@@ -178,6 +179,9 @@ private:
   QJsonObject publicRemote_;
   QString publicCode_; // 本次签发的一次性验证码(仅内存展示)
   QSystemTrayIcon *tray_ = nullptr;
+  bool assistPermsExpanded_ = false;
+  bool assistTemporaryExpanded_ = false;
+  bool assistLogExpanded_ = false;
   QString assistTargetId_; // 协助页预选目标(设备详情/聊天跳转)
   QScrollArea *settingsScroll_ = nullptr;
   QVector<QWidget *> settingsCards_;
