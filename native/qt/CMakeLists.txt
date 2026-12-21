@@ -68,14 +68,26 @@ else()
   set(LLWEBRTC_LIB_DEFAULT "${LLCORE_LIB_DIR}/libllwebrtc.so")
   set(LLWEBRTC_RUNTIME_DEFAULT "${LLCORE_LIB_DIR}/libllwebrtc.so")
 endif()
-set(LLWEBRTC_LIB "${LLWEBRTC_LIB_DEFAULT}"
-    CACHE FILEPATH "Path to llwebrtc link library (libllwebrtc.so / llwebrtc.dll.lib)")
+# 不用 CACHE 固化默认值:LLCORE_LIB 改指 debug/release 后,
+# 派生的 llwebrtc 路径必须跟着变;缓存住旧路径会链错 profile
+# 的 DLL(或误判缺失降级桩)。显式 -DLLWEBRTC_LIB= 仍优先
+# (DEFINED 含 cache 条目)。
+if(NOT DEFINED LLWEBRTC_LIB)
+  set(LLWEBRTC_LIB "${LLWEBRTC_LIB_DEFAULT}")
+endif()
 option(LLWEBRTC_BUILD "缺失时 cargo build -p llwebrtc 兜底" ON)
 if(NOT EXISTS "${LLWEBRTC_LIB}" AND LLWEBRTC_BUILD)
   find_program(CARGO_EXECUTABLE cargo
     HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin")
   if(CARGO_EXECUTABLE)
-    if(LLCORE_LIB MATCHES "release")
+    # profile 只看 LLCORE_LIB 所在目录名(target/debug|release),
+    # 不用整路径 MATCHES "release":路径其它段含 release 字样
+    # (用户名/目录名)会误判。目录名非 debug/release 时按
+    # debug 兜底,产物仍落 target/debug,与默认路径不一致时
+    # 下方 EXISTS 检查会如实降级并警告,不链错库。
+    get_filename_component(LLCORE_LIB_DIR_NAME "${LLCORE_LIB_DIR}" NAME)
+    string(TOLOWER "${LLCORE_LIB_DIR_NAME}" LLCORE_LIB_DIR_NAME)
+    if(LLCORE_LIB_DIR_NAME STREQUAL "release")
       set(LLWEBRTC_CARGO_PROFILE --release)
     else()
       set(LLWEBRTC_CARGO_PROFILE "")
@@ -83,9 +95,13 @@ if(NOT EXISTS "${LLWEBRTC_LIB}" AND LLWEBRTC_BUILD)
     message(STATUS
       "llwebrtc 缺失,配置期 cargo build -p llwebrtc 兜底"
       "(${LLWEBRTC_CARGO_PROFILE})…")
+    # --target-dir 钉死产物位置:环境里若设了 CARGO_TARGET_DIR,
+    # cargo 默认产物不在 native/target 下,下方 EXISTS 永远
+    # 找不到而误降级桩。--locked 防配置期改写 Cargo.lock。
     execute_process(
       COMMAND "${CARGO_EXECUTABLE}" build -p llwebrtc
-              ${LLWEBRTC_CARGO_PROFILE}
+              ${LLWEBRTC_CARGO_PROFILE} --locked
+              --target-dir "${LL_NATIVE_DIR}/target"
       WORKING_DIRECTORY "${LL_NATIVE_DIR}"
       RESULT_VARIABLE LLWEBRTC_CARGO_RESULT)
     if(NOT LLWEBRTC_CARGO_RESULT EQUAL 0)
@@ -179,14 +195,32 @@ endif()
 if(WIN32)
   # Media Foundation H264 硬解(mf_h264.cpp)+ 输入注入
   # (input_inject.cpp SendInput)。库对应关系:
-  # mfplat=MFStartup/MFCreate*,mf=MF 核心,mfuuid=MF_MT_*/
-  # MFVideoFormat_*/CLSID_CMSH264DecoderMFT/IID_IMFTransform,
-  # strmiids=CODECAPI_AVLowLatencyMode GUID(缺它 LNK2001),
+  # mfplat=MFStartup/MFShutdown/MFCreateMediaType/
+  # MFCreateSample/MFCreateMemoryBuffer(本壳用到的 MF 函数
+  # 全在 mfplat.dll,MFGet/SetAttributeSize 是 mfapi.h 内联,
+  # 不链 mf.lib 以免无谓引入 mf.dll 硬依赖),
+  # mfuuid=MF_MT_*/MFVideoFormat_*/MFMediaType_Video/
+  # IID_IMFTransform,strmiids=CODECAPI_AVLowLatencyMode GUID,
+  # wmcodecdspuuid=CLSID_CMSH264DecoderMFT(wmcodecdsp.h 的
+  # CLSID 在此库,不在 mfuuid/strmiids——缺它 LNK2001,
+  # 3.1.0 Windows CI 第二轮即栽于此;微软文档 Video
+  # Stabilization MFT 页同述 wmcodecdsp.h 须链此库),
   # ole32=CoCreateInstance/CoInitializeEx,user32=SendInput/
   # VkKeyScanW(后两者虽在 MSVC 默认库里,显式链防配置差异)。
   target_sources(littlelaw-qt PRIVATE src/mf_h264.cpp src/mf_h264.h)
   target_link_libraries(littlelaw-qt PRIVATE
-    mfplat mf mfuuid strmiids ole32 user32)
+    mfplat mfuuid strmiids wmcodecdspuuid ole32 user32)
+  if(MSVC)
+    # mfplat.dll 延迟加载:Windows Server(未装 Media
+    # Foundation 角色功能)/N 版(无 Media Feature Pack)没有
+    # mfplat.dll,硬导入会让 exe 在 loader 阶段就起不来
+    # (0xC0000135/缺 DLL 模态框,CI Server runner 冒烟同理),
+    # 远控/通话的 JPEG 回退根本没机会跑。延迟加载后首次
+    # MFStartup 才触发加载,mf_h264.cpp 以 SEH 捕获缺失并
+    # 如实报错回退 JPEG。delayimp.lib 是延迟加载 helper。
+    target_link_libraries(littlelaw-qt PRIVATE delayimp)
+    target_link_options(littlelaw-qt PRIVATE "/DELAYLOAD:mfplat.dll")
+  endif()
 elseif(UNIX)
   # 输入注入 dlopen libX11/libXtst。
   target_link_libraries(littlelaw-qt PRIVATE ${CMAKE_DL_LIBS})

@@ -55,7 +55,10 @@ let package = Package(
             name: "LittleLawCore",
             dependencies: ["CLlcore", "CLlwebrtc"],
             linkerSettings: [
-                .linkedLibrary("llcore"),
+                // 只链 libllwebrtc.a:它内含 llcore/llcrypto/std
+                // 副本,同时 -lllcore 双静态库会 duplicate symbol。
+                // llcore_engine_create 等符号由 llwebrtc.a 提供,
+                // build.sh 以 nm 校验,缺失时 CI 明示。
                 .linkedLibrary("llwebrtc"),
                 // llcore 静态库内含 rusqlite bundled SQLite 与 ring，
                 // Apple 平台通常还需链接系统框架；以下为预估清单，未验证，

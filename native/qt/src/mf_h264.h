@@ -2,7 +2,8 @@
 // Windows Media Foundation H264 硬解(3.1.0):主控远控
 // 画面/通话对端视频的 Annex-B 样本 -> NV12 -> QImage。
 // 仅 Windows 编译(CMake WIN32 才加入 mf_h264.cpp 并链
-// mfplat/mf/mfuuid/strmiids/ole32);Linux 无 H264 解码器,
+// mfplat(延迟加载)/mfuuid/strmiids/wmcodecdspuuid/ole32);
+// Linux 无 H264 解码器,
 // WebRtcSessions 如实标注并回退 JPEG,不假装能解。
 #include <QByteArray>
 #include <QImage>
