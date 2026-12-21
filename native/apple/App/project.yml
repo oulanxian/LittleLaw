@@ -138,6 +138,7 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: AVFoundation.framework
+      - sdk: ScreenCaptureKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.littlelaw.littlelaw

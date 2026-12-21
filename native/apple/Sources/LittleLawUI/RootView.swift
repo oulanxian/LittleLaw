@@ -72,7 +72,9 @@ public struct RootView: View {
             // toast 置顶且只覆盖 banner 本体：overlay 内容
             // 之外的区域不拦截触摸（此前 glassEffect 的
             // 命中区异常导致点穿/关不掉，真机反馈）。
-            .overlay(alignment: .top) { noticeBanner }
+            .overlay(alignment: .top) {
+                if activeSheet == nil && !remoteCoverVisible { noticeBanner }
+            }
             .overlay(alignment: .bottom) { sessionPill }
             .zIndex(1)
             .sheet(item: Binding<RootSheet?>(
@@ -88,6 +90,7 @@ public struct RootView: View {
             ) { sheet in
                 sheetContent(sheet)
                     .environmentObject(state)
+                    .overlay(alignment: .top) { noticeBanner }
                     .onAppear { sheetAppearCount += 1 }
                     .onDisappear { sheetAppearCount -= 1 }
             }
@@ -105,6 +108,7 @@ public struct RootView: View {
             ) {
                 RemoteSessionView()
                     .environmentObject(state)
+                    .overlay(alignment: .top) { noticeBanner }
                     .onAppear { remoteCoverAppearCount += 1 }
                     .onDisappear { remoteCoverAppearCount -= 1 }
             }
@@ -125,6 +129,7 @@ public struct RootView: View {
         case .remoteInvite:
             if let incoming = state.remoteAlert {
                 RemoteInviteView(incoming: incoming, isPublic: false)
+                    .id(incoming.id)
                     #if os(iOS)
                     .presentationDetents([.medium, .large])
                     .interactiveDismissDisabled()
@@ -171,8 +176,7 @@ public struct RootView: View {
         case .remoteInvite:
             if let incoming = state.remoteAlert {
                 Task {
-                    await state.remoteRespond(
-                        peerId: incoming.peerId, accept: false)
+                    await state.remoteRespond(incoming, accept: false)
                 }
             }
         case .publicInvite:
@@ -247,7 +251,9 @@ public struct RootView: View {
     @ViewBuilder
     private var noticeBanner: some View {
         if let notice = state.notice {
-            HStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .foregroundStyle(.secondary)
                 Text(notice.text)
                     .font(.footnote)
                     .lineLimit(3)
@@ -278,6 +284,7 @@ public struct RootView: View {
             .contentShape(RoundedRectangle(cornerRadius: 14))
             .onTapGesture { state.dismissNotice() }
             .allowsHitTesting(true)
+            .frame(maxWidth: 480)
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .transition(.move(edge: .top).combined(with: .opacity))

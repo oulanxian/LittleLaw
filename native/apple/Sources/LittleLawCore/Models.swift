@@ -46,6 +46,9 @@ public struct Peer: Codable, Equatable, Identifiable, Sendable {
 
     public var id: String { deviceId }
     public var isMine: Bool { isSelfDevice ?? false }
+    public var viewOnlyHost: Bool {
+        ["ios", "ipados"].contains(platform?.lowercased() ?? "")
+    }
     /// 显示名：库里名字为空时退化为短 ID，不编名字。
     public var displayName: String {
         deviceName.isEmpty ? String(deviceId.prefix(8)) + "…" : deviceName
@@ -239,12 +242,17 @@ public struct RemoteStateInfo: Equatable, Sendable {
     public var pendingPeerName: String?
     public var pendingSafetyCode: String?
     public var pendingDeadlineMs: Int64?
+    public var requestKey: String?
+    public var pendingReason: String?
+    public var requested: RemotePermissions?
+    public var grantedAnnotation: Bool?
     public var queuedSignals: Int
     public var transportRouted: Bool
     /// 本会话实际授予/获得的权限（内核 permissions 子对象，
-    /// 缺失为 nil，界面退回本机开关口径，不假装知道对方授予）。
+    /// 缺失为 nil，界面仅在收到明确授权后提供操作）。
     public var grantedInput: Bool? = nil
     public var grantedClipboard: Bool? = nil
+    public var clipboardToController: Bool? = nil
     public var grantedFile: Bool? = nil
 
     public static let idle = RemoteStateInfo(
@@ -278,9 +286,22 @@ public struct RemoteStateInfo: Equatable, Sendable {
         pendingDeadlineMs = pending["deadlineMs"]?.intValue.map { Int64($0) }
         queuedSignals = raw["queuedSignals"]?.intValue ?? 0
         transportRouted = raw["transportRouted"]?.boolValue ?? true
-        let granted = raw["permissions"] ?? raw["grantedPermissions"] ?? .null
-        grantedInput = granted["input"]?.boolValue
-        grantedClipboard = granted["clipboard"]?.boolValue
+        requestKey = pending["requestKey"]?.stringValue
+        pendingReason = pending["reason"]?.stringValue
+        if let permissions = pending["requestedPermissions"] {
+            requested = RemotePermissions(
+                input: permissions["input"]?.boolValue ?? false,
+                clipboard: permissions["clipboard"]?.boolValue ?? false,
+                file: permissions["file"]?.boolValue ?? false)
+        }
+        let session = raw[role == "host" ? "hostSession" : "controllerSession"]
+        let granted = session?["permissions"] ?? raw["permissions"] ?? raw["grantedPermissions"] ?? .null
+        grantedAnnotation = granted["annotate"]?.boolValue
+        grantedInput = granted["input"]?.boolValue ?? session?["capability"]?.stringValue.map {
+            $0 == "fullControl" || $0 == "accessibility"
+        }
+        grantedClipboard = granted["clipboardToHost"]?.boolValue ?? granted["clipboard"]?.boolValue
+        clipboardToController = granted["clipboardToController"]?.boolValue
         grantedFile = granted["file"]?.boolValue
     }
 }
@@ -823,11 +844,12 @@ extension LittleLawEngine {
     /// 授权/拒绝协助申请（remote.respond{peerId,accept,permissions}，
     /// accept 时按 permissions 收紧授予，input=false 降 viewOnly）。
     @discardableResult
-    public func remoteRespond(peerId: String, accept: Bool,
+    public func remoteRespond(peerId: String, requestKey: String, accept: Bool,
                               permissions: RemotePermissions) async throws -> JSONValue {
         try await call(
             method: "remote.respond",
-            params: ["peerId": .string(peerId), "accept": .bool(accept),
+            params: ["peerId": .string(peerId), "requestKey": .string(requestKey),
+                     "accept": .bool(accept),
                      "permissions": permissions.jsonObject])
     }
 

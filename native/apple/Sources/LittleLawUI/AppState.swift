@@ -118,7 +118,10 @@ public struct RemoteIncoming: Identifiable, Equatable, Sendable {
     public var safetyCode: String
     public var reason: String
 
-    public var id: String { peerId }
+    public var requestKey: String = ""
+    public var deadlineMs: Int64? = nil
+    public var requested: RemotePermissions? = nil
+    public var id: String { peerId + ":" + requestKey }
 }
 
 /// 删除同步通知（messagesDeleted 事件）：聊天页据此
@@ -252,7 +255,6 @@ public final class AppState: ObservableObject {
     /// 当前生效的 transport 配置（启动时从 UserDefaults 读）。
     @Published public private(set) var transportSettings = TransportSettings.load()
     /// 协助权限开关（随 remote.request/respond 的 permissions 发出，
-    /// 与 Qt 壳默认一致：操作关、剪贴板/文件开）。
     /// 本地收藏/置顶会话/置顶消息/剪贴板历史（本地偏好，
     /// UserDefaults 持久化；不跨设备同步，与现版一致）。
     @Published public private(set) var favorites: [FavoriteItem] = []
@@ -260,8 +262,30 @@ public final class AppState: ObservableObject {
     @Published public private(set) var pinnedMessages: [String: String] = [:]
     @Published public private(set) var clipboardHistory: [ClipboardHistoryItem] = []
     @Published public var permInput = false
-    @Published public var permClipboard = true
-    @Published public var permFile = true
+    @Published public var permClipboard = false
+    @Published public var permFile = false
+    #if os(macOS)
+    @Published private(set) var screenAllowed = CGPreflightScreenCaptureAccess()
+    @Published private(set) var inputAllowed = AXIsProcessTrusted()
+    private var heldButton: CGMouseButton?
+    private var lastPoint = CGPoint.zero
+
+    func checkMacPermissions() {
+        screenAllowed = CGPreflightScreenCaptureAccess()
+        inputAllowed = AXIsProcessTrusted()
+    }
+
+    func openMacPermission(input: Bool) {
+        if !input && !CGPreflightScreenCaptureAccess() && CGRequestScreenCaptureAccess() {
+            checkMacPermissions()
+            return
+        }
+        let pane = input ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    #endif
     /// 公网远控（remote.public* 真 facade）：状态/验证码/
     /// 审计。验证码只存内存展示，不落盘。
     @Published public private(set) var publicRemote: PublicRemoteState = .idle
@@ -306,7 +330,7 @@ public final class AppState: ObservableObject {
     /// 采集与 H264 硬编档位）。
     @Published public private(set) var remoteMediaWidth = 1280
     @Published public private(set) var remoteMediaHeight = 720
-    @Published public private(set) var remoteMediaFps = 30
+    @Published public private(set) var remoteMediaFps = 15
     /// 进行中的主动配对（deviceId 集合，取消入口用）。
     @Published public private(set) var pairingInFlight: Set<String> = []
     /// 本机局域网地址 "IP:端口"（多网卡列全，refresh 更新；
@@ -573,7 +597,7 @@ public final class AppState: ObservableObject {
         return RemotePermissions(view: true, input: false,
                                  clipboard: permClipboard, file: permFile)
         #else
-        return RemotePermissions(view: true, input: permInput,
+        return RemotePermissions(view: true, input: permInput && AXIsProcessTrusted(),
                                  clipboard: permClipboard, file: permFile)
         #endif
     }
@@ -655,6 +679,9 @@ public final class AppState: ObservableObject {
         callMedia?.stop()
         callMediaActive = false
         screenCapture?.stop()
+        #if os(macOS)
+        releaseMacButton()
+        #endif
         webRtc.teardownAll()
         remoteFrameImage = nil
         remoteFrameAtMs = nil
@@ -676,7 +703,7 @@ public final class AppState: ObservableObject {
         #if os(iOS)
         let capability = "viewOnly"
         #else
-        let capability = "fullControl"
+        let capability = AXIsProcessTrusted() ? "fullControl" : "viewOnly"
         #endif
         do {
             try await engine.remoteConfigure(
@@ -998,6 +1025,11 @@ public final class AppState: ObservableObject {
 
     func applyRemoteState(_ new: RemoteStateInfo) {
         let prev = remoteState
+        #if os(macOS)
+        if new.state != "active" || new.role != "host" || new.peerId != prev.peerId {
+            releaseMacButton()
+        }
+        #endif
         if new.state == "incoming" || new.state == "active" {
             // 对方已发起请求控制（或会话已建立），邀请等待结束，
             // 后续走授权弹窗 / 远控界面，不再显示等待行。
@@ -1009,12 +1041,13 @@ public final class AppState: ObservableObject {
             remoteSessionPresented = true
         }
         if new.state == "active", prev.state != "active" {
+            remoteLocalEnd = false
             remoteStillFrameLogged = false
             remoteRequestSince = nil
             remoteSessionSince = Date()
             remoteSessionPresented = true
             showNotice(prev.role == "host" || new.role == "host"
-                ? "协助会话已建立，对方正在查看你的屏幕"
+                ? "已连接，等待共享画面"
                 : "协助会话已建立")
         }
         if new.state == "idle", prev.state != "idle" {
@@ -1223,13 +1256,16 @@ public final class AppState: ObservableObject {
             remoteAlert = nil
         }
         // 事件没赶上时靠 remote.state 回放待授权申请，弹窗不丢。
-        guard remoteAlert == nil, remoteState.state == "incoming",
-              let peerId = remoteState.peerId, !peerId.isEmpty else { return }
+        guard remoteState.state == "incoming",
+              let peerId = remoteState.peerId, !peerId.isEmpty,
+              let key = remoteState.requestKey,
+              remoteAlert?.requestKey != key else { return }
         remoteAlert = RemoteIncoming(
-            peerId: peerId,
-            peerName: remoteState.pendingPeerName ?? peerName(peerId),
+            peerId: peerId, peerName: peerName(peerId),
             safetyCode: remoteState.pendingSafetyCode ?? "",
-            reason: "")
+            reason: remoteState.pendingReason ?? "",
+            requestKey: key, deadlineMs: remoteState.pendingDeadlineMs,
+            requested: remoteState.requested)
     }
 
     // MARK: - 动作（发送/配对/附件/协助）
@@ -1237,6 +1273,7 @@ public final class AppState: ObservableObject {
     /// 顶部 toast：约 4 秒自动消失；新 notice 重置计时，
     /// 不会被上一条的计时器提前关掉（按 id 核对）。
     public func showNotice(_ text: String, seconds: Double = 4) {
+        guard !text.isEmpty, notice?.text != text else { return }
         let item = NoticeItem(text: text)
         notice = item
         noticeTask?.cancel()
@@ -2116,7 +2153,8 @@ public final class AppState: ObservableObject {
     /// 协助申请（remote.request），对方授权后才建立会话。
     /// transportRouted=false 表示中转未连、信令排队，
     /// 如实标注，不假装已发出。
-    public func remoteRequest(peer: Peer, unattendedPassword: String = "") async {
+    public func remoteRequest(peer: Peer, unattendedPassword: String = "",
+                              viewOnly: Bool = false) async {
         guard let engine else {
             showNotice("内核未连接，无法申请协助")
             return
@@ -2133,9 +2171,14 @@ public final class AppState: ObservableObject {
         remoteInputLogged = false
         appendRemoteLog("向 \(peer.displayName) 发起协助申请（\(linkText(peerId: peer.deviceId))）")
         do {
+            let screenOnly = viewOnly || peer.viewOnlyHost
+            let permissions = screenOnly
+                ? RemotePermissions(input: false, clipboard: false, file: false)
+                : requestedPermissions
             let outcome = try await engine.remoteRequest(
-                peerId: peer.deviceId, permissions: requestedPermissions,
-                unattendedPassword: unattendedPassword)
+                peerId: peer.deviceId, permissions: permissions,
+                unattendedPassword: unattendedPassword,
+                reason: screenOnly ? "申请仅查看你的屏幕" : "申请操作你的设备")
             let routed = outcome["transportRouted"]?.boolValue ?? true
             let queued = outcome["queuedSignals"]?.intValue ?? 0
             appendRemoteLog(routed
@@ -2155,21 +2198,37 @@ public final class AppState: ObservableObject {
     }
 
     /// 授权/拒绝协助申请（弹窗与协助页共用）。
-    public func remoteRespond(peerId: String, accept: Bool) async {
+    func remoteRespond(_ incoming: RemoteIncoming, accept: Bool,
+                       permissions: RemotePermissions? = nil) async {
+        let peerId = incoming.peerId
+        guard remoteAlert?.id == incoming.id else { return }
         guard let engine else {
             showNotice("内核未连接，无法回应协助申请")
             return
         }
         if !accept { remoteLocalEnd = true }
         do {
-            if accept {
-                // 弹窗里勾选的权限同步为本机上限再授权，
-                // 内核按交集收紧，不给超出勾选的权限。
-                await configureRemote()
+            var grant = permissions ?? hostPermissions
+            #if os(macOS)
+            checkMacPermissions()
+            if accept && !screenAllowed {
+                showNotice("请先开启屏幕录制权限")
+                return
             }
-            _ = try await engine.remoteRespond(
-                peerId: peerId, accept: accept, permissions: hostPermissions)
-            remoteAlert = nil
+            grant.input = grant.input && inputAllowed
+            #else
+            grant.input = false
+            #endif
+            if accept { await configureRemote() }
+            let result = try await engine.remoteRespond(
+                peerId: peerId, requestKey: incoming.requestKey, accept: accept,
+                permissions: grant)
+            if remoteAlert?.id == incoming.id { remoteAlert = nil }
+            guard !accept || result["accepted"]?.boolValue == true else {
+                showNotice("申请已失效，未开始共享")
+                await refresh()
+                return
+            }
             appendRemoteLog(accept
                 ? "已接受 \(peerName(peerId)) 的协助请求"
                 : "已拒绝 \(peerName(peerId)) 的协助请求")
@@ -2177,6 +2236,7 @@ public final class AppState: ObservableObject {
         } catch {
             appendRemoteLog(failureText(accept ? "接受协助" : "拒绝协助", error))
             showNotice(failureText("授权回应未发出", error))
+            await refresh()
         }
     }
 
@@ -2184,6 +2244,10 @@ public final class AppState: ObservableObject {
     public func remoteEnd() async {
         guard let engine else { return }
         remoteLocalEnd = true
+        screenCapture?.stop()
+        #if os(macOS)
+        releaseMacButton()
+        #endif
         let peerId = remoteState.peerId ?? remoteAlert?.peerId ?? ""
         do {
             _ = try await engine.remoteEnd(peerId: peerId)
@@ -2301,14 +2365,14 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func publicRespond(accept: Bool) async {
+    public func publicRespond(accept: Bool, permissions: RemotePermissions? = nil) async {
         guard let engine else { return }
         if accept {
             await configureRemote()
         }
         do {
             _ = try await engine.remotePublicRespond(
-                accept: accept, permissions: hostPermissions)
+                accept: accept, permissions: permissions ?? hostPermissions)
             publicAlert = nil
             appendRemoteLog(accept ? "已接受公网远控请求" : "已拒绝公网远控请求")
             await refresh()
@@ -2366,8 +2430,8 @@ public final class AppState: ObservableObject {
     /// WebRTC 信令通道、画面发不出去，不启动采集假装
     /// 共享（界面已由 notePublicRemoteUnsupported 报错）。
     private var isScreenCaptureHost: Bool {
-        remoteState.state == "active"
-            && remoteState.role != "controller"
+        remoteState.state == "active" && !remoteLocalEnd
+            && remoteState.role == "host"
     }
 
     /// 被控 active 时表达采集意图；离开 active 立即停。
@@ -2661,8 +2725,11 @@ public final class AppState: ObservableObject {
         // 有序 ll-input；串行链保证本地发出顺序，
         // 跨通道 Move 抢先到达只移光标、Down 自带坐标
         // 补正，不影响点击成立。
-        if remoteState.grantedInput != false,
-           webRtc.sendRemoteInput(event: event) {
+        let kind = event["kind"]?.stringValue
+        let allowed = kind == "clipboard" ? remoteState.grantedClipboard
+            : kind == "annotation" ? remoteState.grantedAnnotation : remoteState.grantedInput
+        if remoteState.state == "active" && (remoteState.role != "controller" || remoteLocalEnd || allowed != true) { return }
+        if allowed == true, webRtc.sendRemoteInput(event: event) {
             return
         }
         guard let engine else { return }
@@ -3040,21 +3107,17 @@ public final class AppState: ObservableObject {
             }
             // 失败不弹 toast 打断：应答码已在界面展示兜底。
         case "remoteRequested":
-            let peerId = event.payload["peerId"]?.stringValue ?? ""
-            let name = event.payload["peerName"]?.stringValue ?? peerName(peerId)
-            appendRemoteLog("收到 \(name) 的协助请求，等待你授权")
-            remoteAlert = RemoteIncoming(
-                peerId: peerId, peerName: name,
-                safetyCode: event.payload["safetyCode"]?.stringValue ?? "",
-                reason: event.payload["reason"]?.stringValue ?? "")
+            // 读取最终快照，忽略轮询期间已取消或过期的邀请。
             await refresh()
+        case "remoteRequestRejected":
+            break
         case "remoteAccepted":
             appendRemoteLog("对方已接受协助，会话进行中")
             await refresh()
         case "remoteRejected":
             appendRemoteLog("对方拒绝了协助请求")
             await refresh()
-        case "remoteEnded", "remoteRequestExpired", "remoteRequestRejected":
+        case "remoteEnded", "remoteRequestExpired":
             let message = event.payload["message"]?.stringValue ?? ""
             appendRemoteLog("协助会话已结束\(message.isEmpty ? "" : "：\(message)")")
             remoteAlert = nil
@@ -3075,8 +3138,12 @@ public final class AppState: ObservableObject {
             // 门控通过的键鼠事件交平台注入层：macOS 走
             // CGEvent 真注入（需辅助功能权限，未授权如实
             // 标注）；iOS 系统禁止注入，只记日志不假装。
-            injectRemoteInput(event.payload["event"] ?? .null)
+            guard event.payload["peerId"]?.stringValue == remoteState.peerId else { break }
+            handleWebRtcRemoteInput(event.payload["event"] ?? .null)
         case "remoteClipboard":
+            guard remoteState.state == "active", remoteState.role == "controller",
+                  !remoteLocalEnd, remoteState.clipboardToController == true,
+                  event.payload["peerId"]?.stringValue == remoteState.peerId else { break }
             // 远控会话内对方同步的剪贴板（format=text 时
             // dataBase64 为 UTF-8 文本）：真写入本机剪贴板。
             let format = event.payload["format"]?.stringValue ?? ""
@@ -3234,18 +3301,20 @@ public final class AppState: ObservableObject {
     /// 不因对方发了就执行。iOS 注入层本身只记日志。
     private func handleWebRtcRemoteInput(_ event: JSONValue) {
         guard remoteState.state == "active",
-              remoteState.role != "controller" else {
+              remoteState.role == "host", !remoteLocalEnd else {
             appendRemoteLog("收到 DataChannel 输入但本机不在被控会话，已丢弃")
             return
         }
         let kind = event["kind"]?.stringValue ?? ""
         if kind == "clipboard" {
-            let allowed = remoteState.grantedClipboard ?? permClipboard
+            let allowed = remoteState.grantedClipboard ?? false
             guard allowed else {
                 appendRemoteLog("对方经 DataChannel 同步剪贴板，但本机未授予剪贴板权限，已丢弃")
                 return
             }
-            if let text = event["text"]?.stringValue, !text.isEmpty {
+            let decoded = event["dataBase64"]?.stringValue.flatMap { Data(base64Encoded: $0) }
+                .flatMap { String(data: $0, encoding: .utf8) }
+            if let text = event["text"]?.stringValue ?? decoded, !text.isEmpty {
                 #if os(iOS)
                 UIPasteboard.general.string = text
                 #elseif os(macOS)
@@ -3256,7 +3325,7 @@ public final class AppState: ObservableObject {
             }
             return
         }
-        let allowed = remoteState.grantedInput ?? permInput
+        let allowed = remoteState.grantedInput ?? false
         guard allowed else {
             if !remoteInputLogged {
                 remoteInputLogged = true
@@ -3267,12 +3336,22 @@ public final class AppState: ObservableObject {
         injectRemoteInput(event)
     }
 
+    #if os(macOS)
+    private func releaseMacButton() {
+        guard let button = heldButton else { return }
+        heldButton = nil
+        let type: CGEventType = button == .left ? .leftMouseUp
+            : button == .right ? .rightMouseUp : .otherMouseUp
+        CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: lastPoint,
+                mouseButton: button)?.post(tap: .cghidEventTap)
+    }
+    #endif
+
     /// 被控注入层：macOS 用 CGEvent 真注入指针/滚轮/文本
     /// （需辅助功能权限，未授权时事件被系统丢弃——先查
     /// AXIsProcessTrusted 并如实标注）；iOS 系统禁止向
     /// 其他 App 注入，只记一次日志。坐标 x/y 为 0..1
-    /// 归一化（主屏）。按键 HID 码到 CGKeyCode 的完整
-    /// 映射未做：textInput 走 Unicode 上屏，特殊键标注未执行。
+    /// 归一化（主屏）。支持 Unicode 文本和常用 Qt 特殊键。
     private func injectRemoteInput(_ event: JSONValue) {
         #if os(macOS)
         guard AXIsProcessTrusted() else {
@@ -3284,43 +3363,92 @@ public final class AppState: ObservableObject {
             return
         }
         let kind = event["kind"]?.stringValue ?? ""
-        let screen = NSScreen.main?.frame ?? .zero
-        let point = CGPoint(
-            x: screen.minX + (event["x"]?.doubleValue ?? 0) * screen.width,
-            y: screen.minY + (event["y"]?.doubleValue ?? 0) * screen.height)
+        // 与 ScreenCaptureKit 选取同一主屏，避免前台窗口位于副屏时点错。
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        let x = event["x"]?.doubleValue ?? 0.5
+        let y = event["y"]?.doubleValue ?? 0.5
+        guard (0...1).contains(x), (0...1).contains(y), !screen.isEmpty else { return }
+        let point = CGPoint(x: screen.minX + x * max(0, screen.width - 1),
+                            y: screen.minY + y * max(0, screen.height - 1))
         func post(_ type: CGEventType, _ button: CGMouseButton = .left) {
-            CGEvent(
-                mouseEventSource: nil, mouseType: type,
-                mouseCursorPosition: point, mouseButton: button)?
-                .post(tap: .cghidEventTap)
+            lastPoint = point
+            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
+                    mouseButton: button)?.post(tap: .cghidEventTap)
         }
         switch kind {
-        case "pointerMove", "mouseMove", "move":
-            post(.mouseMoved)
-        case "pointerDown", "mouseDown", "buttonDown",
+        case "pointerMove", "mouse_move", "mouseMove", "move":
+            if let button = heldButton {
+                post(button == .left ? .leftMouseDragged :
+                    button == .right ? .rightMouseDragged : .otherMouseDragged, button)
+            } else {
+                post(.mouseMoved)
+            }
+        case "pointerDown", "mouseDown", "buttonDown", "mouse_button",
              "pointerUp", "mouseUp", "buttonUp":
-            let pressed = kind.hasSuffix("Down")
-            // button: Qt::MouseButton（1 左 2 右 4 中）。
-            switch event["button"]?.intValue ?? 1 {
-            case 2: post(pressed ? .rightMouseDown : .rightMouseUp, .right)
-            case 4: post(pressed ? .otherMouseDown : .otherMouseUp, .center)
-            default: post(pressed ? .leftMouseDown : .leftMouseUp)
+            let pressed = event["pressed"]?.boolValue ?? kind.hasSuffix("Down")
+            if !pressed {
+                lastPoint = point
+                releaseMacButton()
+                return
+            }
+            releaseMacButton()
+            // The Rust fallback uses a zero-based enum. The data channel uses Qt flags.
+            let rawButton = event["button"]?.intValue ?? 0
+            if kind == "mouse_button" && !(0...2).contains(rawButton) { return }
+            let button = kind == "mouse_button" ? (1 << rawButton) : rawButton
+            switch button {
+            case 2: heldButton = .right; post(.rightMouseDown, .right)
+            case 3, 4: heldButton = .center; post(.otherMouseDown, .center)
+            default: heldButton = .left; post(.leftMouseDown)
             }
         case "wheel", "scroll":
-            let deltaY = Int32(event["deltaYMilli"]?.intValue ?? 0) / 1000
-            let deltaX = Int32(event["deltaXMilli"]?.intValue ?? 0) / 1000
-            CGEvent(
-                scrollWheelEvent2Source: nil, units: .line,
-                wheelCount: 2, wheel1: -deltaY, wheel2: -deltaX,
-                wheel3: 0)?.post(tap: .cghidEventTap)
-        case "textInput", "text":
-            if let text = event["text"]?.stringValue, !text.isEmpty {
-                let utf16 = Array(text.utf16)
-                if let keyEvent = CGEvent(
-                    keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
-                    keyEvent.keyboardSetUnicodeString(
-                        stringLength: utf16.count, unicodeString: utf16)
-                    keyEvent.post(tap: .cghidEventTap)
+            func steps(_ axis: String) -> Int32 {
+                let units = event[axis]?.doubleValue
+                    ?? ((event[axis + "Milli"]?.doubleValue ?? 0) / 1000)
+                guard units.isFinite else { return 0 }
+                return Int32(min(100, max(-100, units.rounded())))
+            }
+            let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                 wheelCount: 2, wheel1: steps("deltaY"),
+                                 wheel2: steps("deltaX"), wheel3: 0)
+            scroll?.location = point
+            scroll?.post(tap: .cghidEventTap)
+        case "textInput", "text_input", "text", "keyDown", "keyUp", "key":
+            let down = event["pressed"]?.boolValue ?? (kind != "keyUp")
+            let key = event["key"]?.intValue ?? event["code"]?.intValue ?? 0
+            let special: [Int: CGKeyCode] = [
+                0x01000000: 53, 0x01000001: 48, 0x01000003: 51, 0x01000004: 36,
+                0x01000005: 76, 0x01000007: 117, 0x01000012: 123, 0x01000013: 126,
+                0x01000014: 124, 0x01000015: 125
+            ]
+            let hid: [Int: CGKeyCode] = [
+                0x28: 36, 0x29: 53, 0x2a: 51, 0x2b: 48, 0x2c: 49,
+                0x4a: 115, 0x4b: 116, 0x4c: 117, 0x4d: 119, 0x4e: 121,
+                0x4f: 124, 0x50: 123, 0x51: 125, 0x52: 126
+            ]
+            let usage = key & 0xffff
+            let physicalKeys: [CGKeyCode] = [
+                0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46,
+                45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
+                18, 19, 20, 21, 23, 22, 26, 28, 25, 29
+            ]
+            var virtualKey = special[key]
+            if kind == "key", key >> 16 == 7 {
+                virtualKey = physicalKeys.indices.contains(usage - 4)
+                    ? physicalKeys[usage - 4] : hid[usage]
+            }
+            if let code = virtualKey {
+                CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)?
+                    .post(tap: .cghidEventTap)
+            } else if down, let text = event["text"]?.stringValue, !text.isEmpty {
+                for character in text.prefix(4096) {
+                    let units = Array(String(character).utf16)
+                    guard units.count <= 20 else { continue }
+                    for pressed in [true, false] {
+                        let keyEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: pressed)
+                        keyEvent?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                        keyEvent?.post(tap: .cghidEventTap)
+                    }
                 }
             }
         case "annotation":
@@ -3328,7 +3456,7 @@ public final class AppState: ObservableObject {
         default:
             if !remoteInputLogged {
                 remoteInputLogged = true
-                appendRemoteLog("收到对方按键事件（特殊键映射未接，未执行）")
+                appendRemoteLog("收到暂不支持的操作，未执行")
             }
         }
         #else

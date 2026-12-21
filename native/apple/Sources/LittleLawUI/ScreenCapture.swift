@@ -5,6 +5,29 @@ import Foundation
 #if os(iOS)
 import ReplayKit
 import UIKit
+#elseif os(macOS)
+import ScreenCaptureKit
+
+/// 将每个输出绑定到本次采集。上一次会话迟到的帧和错误不会进入下一次会话。
+private final class DisplayOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+    var video: ((CVPixelBuffer) -> Void)?
+    var failure: ((Error) -> Void)?
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let frames = CMSampleBufferGetSampleAttachmentsArray(
+                sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let status = frames.first?[.status] as? Int,
+              status == SCFrameStatus.complete.rawValue,
+              let buffer = sampleBuffer.imageBuffer else { return }
+        video?(buffer)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        failure?(error)
+    }
+}
 #endif
 
 /// 被控采集阶段。界面按阶段决定标题与是否给重试按钮，
@@ -55,7 +78,7 @@ struct ScreenCaptureStatus: Equatable, Sendable {
 /// 被控画面采集：截屏 -> 原始像素缓冲回调上行
 /// （AppState 交 WebRTC H264 硬编，远控只走 WebRTC，
 /// 没有 JPEG 编码/上行通道）。
-/// - macOS：定时 CGDisplayCreateImage 主屏。需屏幕录制
+/// - macOS：ScreenCaptureKit 采集主屏。需屏幕录制
 ///   权限（CGPreflightScreenCaptureAccess），未授权时
 ///   请求并如实报错，不发黑帧冒充。
 /// - iOS：RPScreenRecorder.startCapture 应用内采集。
@@ -99,7 +122,8 @@ final class ScreenCaptureEngine: @unchecked Sendable {
     private let captureQueue = DispatchQueue(
         label: "cc.joywiki.littlelaw.screencapture",
         qos: .userInitiated)
-    private var timer: DispatchSourceTimer?
+    private var displayStream: SCStream?
+    private var displayOutput: DisplayOutput?
     #endif
 
     #if os(iOS)
@@ -125,7 +149,9 @@ final class ScreenCaptureEngine: @unchecked Sendable {
     }
 
     deinit {
-        #if os(iOS)
+        #if os(macOS)
+        displayStream?.stopCapture { _ in }
+        #elseif os(iOS)
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -154,14 +180,14 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         let newFps = min(30, max(5, fps))
         // 状态轮询每秒都会同步一次：无变化不重启定时器，
         // 否则截屏节拍被反复重置、帧率永远上不去。
-        let fpsChanged = newFps != targetFps
+        let targetChanged = newFps != targetFps || newWidth != targetWidth
         targetWidth = newWidth
         targetFps = newFps
         let wasDesired = desiredRunning
         lock.unlock()
         #if os(macOS)
-        if wasDesired, fpsChanged {
-            restartTimer()
+        if wasDesired, targetChanged, CGPreflightScreenCaptureAccess() {
+            retry()
         }
         #endif
     }
@@ -216,8 +242,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         lock.unlock()
         cancelScheduledWork()
         #if os(macOS)
-        timer?.cancel()
-        timer = nil
+        stopDisplayStream()
         #elseif os(iOS)
         let recorder = RPScreenRecorder.shared()
         if recorder.isRecording {
@@ -237,22 +262,17 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         if desired { framesThisAttempt = 0 }
         lock.unlock()
         guard desired else { return }
-        if !CGPreflightScreenCaptureAccess() {
-            // 触发系统授权弹窗；未授权前截屏只会拿到
-            // 桌面壁纸/空帧，必须如实标注而不是发假画面。
-            // 首次拒绝后系统不再弹窗，只能去设置里勾选。
-            _ = CGRequestScreenCaptureAccess()
+        stopDisplayStream()
+        guard CGPreflightScreenCaptureAccess() else {
             emitStatus(ScreenCaptureStatus(
-                phase: .blocked,
-                message: "本机未授予屏幕录制权限，对方看不到画面",
-                guidance: "系统设置 > 隐私与安全性 > 屏幕录制，勾选 LittleLaw 后点「重试采集」",
+                phase: .blocked, message: "请先允许屏幕录制",
+                guidance: "打开系统设置，允许 LittleLaw 录制屏幕后重试。",
                 canRetry: true))
-        } else {
-            emitStatus(ScreenCaptureStatus(
-                phase: .awaitingAuthorization,
-                message: "正在启动屏幕采集，等待首帧…"))
+            return
         }
-        restartTimer()
+        emitStatus(ScreenCaptureStatus(
+            phase: .awaitingAuthorization, message: "正在连接主显示器…"))
+        startDisplayStream(gen)
         #elseif os(iOS)
         lock.lock()
         let desired = desiredRunning && gen == generation
@@ -556,68 +576,93 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         retry?.cancel()
     }
 
-    // MARK: - macOS 定时截屏
+    // MARK: - macOS 主显示器
 
     #if os(macOS)
-    private func restartTimer() {
-        timer?.cancel()
+    private func stopDisplayStream() {
         lock.lock()
-        let fps = targetFps
-        let active = desiredRunning
+        let old = displayStream
+        displayStream = nil
+        displayOutput = nil
         lock.unlock()
-        guard active else { return }
-        let timer = DispatchSource.makeTimerSource(queue: captureQueue)
-        timer.schedule(
-            deadline: .now(),
-            repeating: .milliseconds(max(33, 1000 / fps)),
-            leeway: .milliseconds(10))
-        timer.setEventHandler { [weak self] in
-            self?.captureMainDisplay()
-        }
-        self.timer = timer
-        timer.resume()
+        old?.stopCapture { _ in }
     }
 
-    private func captureMainDisplay() {
-        guard isDesiredRunning else { return }
-        guard CGPreflightScreenCaptureAccess() else {
-            // 权限未给：不截（只会是壁纸），状态去重后
-            // 只报一次，等用户去设置勾选后定时器自恢复。
-            lock.lock()
-            running = false
-            lock.unlock()
-            emitStatus(ScreenCaptureStatus(
-                phase: .blocked,
-                message: "本机未授予屏幕录制权限，对方看不到画面",
-                guidance: "系统设置 > 隐私与安全性 > 屏幕录制，勾选 LittleLaw 后点「重试采集」",
-                canRetry: true))
-            return
+    private func startDisplayStream(_ gen: Int) {
+        Task { [weak self] in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: {
+                    $0.displayID == CGMainDisplayID()
+                }) else {
+                    self?.displayFailed(gen, "找不到主显示器")
+                    return
+                }
+                try self?.attachDisplay(display, generation: gen)
+            } catch {
+                self?.displayFailed(gen, error.localizedDescription)
+            }
         }
-        guard let image = CGDisplayCreateImage(CGMainDisplayID()) else {
-            lock.lock()
-            running = false
-            lock.unlock()
-            emitStatus(ScreenCaptureStatus(
-                phase: .failed,
-                message: "截屏失败（CGDisplayCreateImage 返回空），对方画面暂停",
-                guidance: "点「重试采集」；仍失败请检查屏幕录制权限与显示器状态",
-                canRetry: true))
-            return
-        }
+    }
+
+    private func attachDisplay(_ display: SCDisplay, generation gen: Int) throws {
         lock.lock()
-        running = true
-        let width = targetWidth
+        let width = min(targetWidth, display.width) & ~1
+        let fps = targetFps
+        let live = desiredRunning && gen == generation
         lock.unlock()
-        let scaled = JPEGEncoder.scale(image, maxWidth: width)
-            ?? image
-        guard let buffer = PixelBufferFactory.make(
-            from: scaled, width: scaled.width,
-            height: scaled.height) else {
-            reportEncodeFailure("画面帧转换失败（CGImage 转像素缓冲返回空），对方画面暂停")
-            return
+        guard live, width > 0 else { return }
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = max(2, width * display.height / display.width) & ~1
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = true
+        config.queueDepth = 3
+        let output = DisplayOutput()
+        output.video = { [weak self] buffer in
+            guard let self else { return }
+            self.lock.lock()
+            let valid = self.desiredRunning && gen == self.generation && self.displayStream != nil
+            if valid { self.running = true }
+            self.lock.unlock()
+            guard valid else { return }
+            self.onVideoBuffer?(buffer)
+            self.noteFrameCaptured()
         }
-        onVideoBuffer?(buffer)
-        noteFrameCaptured()
+        output.failure = { [weak self] error in
+            self?.displayFailed(gen, error.localizedDescription)
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let stream = SCStream(filter: filter, configuration: config, delegate: output)
+        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: captureQueue)
+        lock.lock()
+        guard desiredRunning, generation == gen else { lock.unlock(); return }
+        displayStream = stream
+        displayOutput = output
+        lock.unlock()
+        stream.startCapture { [weak self, weak stream] error in
+            guard let self else { stream?.stopCapture { _ in }; return }
+            self.lock.lock()
+            let current = self.desiredRunning && self.generation == gen
+            self.lock.unlock()
+            if !current { stream?.stopCapture { _ in }; return }
+            if let error { self.displayFailed(gen, error.localizedDescription) }
+        }
+    }
+
+    private func displayFailed(_ gen: Int, _ message: String) {
+        lock.lock()
+        guard desiredRunning, generation == gen else { lock.unlock(); return }
+        running = false
+        displayStream = nil
+        displayOutput = nil
+        lock.unlock()
+        emitStatus(ScreenCaptureStatus(
+            phase: .failed, message: "主屏共享已暂停",
+            guidance: "检查屏幕录制权限和显示器连接后重试。",
+            canRetry: true, rawError: message))
     }
     #endif
 

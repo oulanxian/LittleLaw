@@ -32,7 +32,7 @@ public enum JSONValue: Equatable, Sendable {
 
     public var intValue: Int? {
         guard case .number(let value) = self else { return nil }
-        return Int(value)
+        return Int(exactly: value.rounded(.towardZero))
     }
 
     /// 浮点值（remoteInput 事件 x/y 是 0..1 归一化小数，

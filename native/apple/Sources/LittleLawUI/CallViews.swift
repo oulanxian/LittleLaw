@@ -237,6 +237,7 @@ struct RemoteFrameView: View {
     /// 独立远控界面传 nil 撑满可用高度；协助页内嵌用固定高。
     var frameHeight: CGFloat? = 260
     var showKeyboard: Bool = true
+    private var canControl: Bool { state.remoteState.grantedInput == true }
     @State private var annotationMode = false
     @State private var keyboardText = ""
     @State private var lastDragSent = Date.distantPast
@@ -262,8 +263,8 @@ struct RemoteFrameView: View {
             frameArea
             HStack(spacing: 12) {
                 Picker("操作模式", selection: modeSelection) {
-                    Text("操作").tag(0)
-                    Text("标注").tag(1)
+                    if canControl { Text("操作").tag(0) }
+                    if state.remoteState.grantedAnnotation == true { Text("标注").tag(1) }
                     Text("缩放").tag(2)
                 }
                 .pickerStyle(.segmented)
@@ -279,10 +280,11 @@ struct RemoteFrameView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if showKeyboard {
+            if showKeyboard && canControl {
                 keyboardSection
             }
         }
+        .onAppear { if !canControl { zoomMode = true } }
         .onDisappear { releasePointerIfNeeded() }
     }
 
@@ -443,14 +445,15 @@ struct RemoteFrameView: View {
 
     private func normalized(
         _ point: CGPoint, in size: CGSize
-    ) -> (x: Double, y: Double) {
+    ) -> (x: Double, y: Double)? {
         let rect = displayRect(in: size)
-        guard rect.width > 0, rect.height > 0 else { return (0, 0) }
+        guard state.remoteFrameImage != nil, rect.width > 0, rect.height > 0 else { return nil }
         // 反变换缩放/平移：画面以容器中心为锚 scale+offset。
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let content = CGPoint(
             x: center.x + (point.x - center.x - pan.width) / zoom,
             y: center.y + (point.y - center.y - pan.height) / zoom)
+        guard rect.contains(content) else { return nil }
         return (
             min(1, max(0, Double((content.x - rect.minX) / rect.width))),
             min(1, max(0, Double((content.y - rect.minY) / rect.height))))
@@ -474,8 +477,12 @@ struct RemoteFrameView: View {
     private func handleDrag(
         _ value: DragGesture.Value, in size: CGSize, ended: Bool
     ) {
-        let start = normalized(value.startLocation, in: size)
-        let current = normalized(value.location, in: size)
+        guard canControl || annotationMode,
+              let start = normalized(value.startLocation, in: size),
+              let current = normalized(value.location, in: size) else {
+            if ended { releasePointerIfNeeded() }
+            return
+        }
         if annotationMode {
             guard ended else { return }
             state.enqueueRemoteInput(event: [
@@ -526,9 +533,9 @@ struct RemoteFrameView: View {
         // 同步入队 AppState 串行链：Down 必在 Up 前
         // 发出，不再每事件独立 Task 乱序。
         state.enqueueRemoteInput(event: pointerEvent(
-            "pointerDown", x: 0.5, y: 0.5, button: 2))
+            "pointerDown", x: lastPointerPoint.x, y: lastPointerPoint.y, button: 2))
         state.enqueueRemoteInput(event: pointerEvent(
-            "pointerUp", x: 0.5, y: 0.5, button: 2))
+            "pointerUp", x: lastPointerPoint.x, y: lastPointerPoint.y, button: 2))
         state.enqueueRemoteInputFlush()
     }
 
@@ -563,7 +570,7 @@ struct RemoteFrameView: View {
     private func sendWheel(deltaY: Int) {
         state.enqueueRemoteInput(event: [
             "kind": .string("wheel"),
-            "x": .number(0.5), "y": .number(0.5),
+            "x": .number(lastPointerPoint.x), "y": .number(lastPointerPoint.y),
             "deltaYMilli": .number(Double(deltaY * 1000)),
             "deltaXMilli": .number(0),
         ])
@@ -590,98 +597,108 @@ struct RemoteInviteView: View {
     let incoming: RemoteIncoming
     let isPublic: Bool
     @State private var responding = false
+    @State private var grant = RemotePermissions(input: false, clipboard: false, file: false)
+    @State private var now = Date()
+
+    private var remaining: Int? {
+        incoming.deadlineMs.map { max(0, Int(ceil(Double($0) / 1000 - now.timeIntervalSince1970))) }
+    }
+
+    private var canShare: Bool {
+        #if os(macOS)
+        if !isPublic && !state.screenAllowed { return false }
+        #endif
+        return !responding && remaining != 0
+    }
 
     var body: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "person.wave.2")
-                .font(.system(size: 40))
-                .foregroundStyle(.primary)
-                .padding(.top, 8)
-            VStack(spacing: 6) {
-                Text(isPublic ? "公网远控请求" : "协助请求")
-                    .font(.title3.weight(.semibold))
-                Text("「\(incoming.peerName)」请求查看你的屏幕")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                if !incoming.safetyCode.isEmpty {
-                    Text("安全码 \(incoming.safetyCode)，请与对方核对一致后再允许")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                if !incoming.reason.isEmpty {
-                    Text("对方说明：\(incoming.reason)")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+        VStack(spacing: 14) {
+            HStack {
+                Text(isPublic ? "临时协助" : "共享你的屏幕？").font(.title2.bold())
+                Spacer()
+                if let remaining {
+                    Text("\(remaining) 秒").monospacedDigit().foregroundStyle(.secondary)
                 }
             }
-            permissionSection
-            #if os(iOS)
-            Text("点「允许」后，系统还会弹窗询问是否录制屏幕，必须再点「允许」对方才能看到画面；误点拒绝可在远控界面重新授权。你可随时断开，权限只对本次会话生效")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .multilineTextAlignment(.center)
-            #else
-            Text("允许后进入远控界面，你可随时断开；权限只对本次会话生效")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            #endif
-            HStack(spacing: 16) {
-                Button(role: .destructive) {
-                    respond(accept: false)
-                } label: {
-                    Text("拒绝")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(incoming.peerName).font(.headline)
+                    if !incoming.safetyCode.isEmpty {
+                        LabeledContent("核对安全码") {
+                            Text(incoming.safetyCode).font(.title3.monospacedDigit().bold())
+                        }
+                        .padding(12)
+                        .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    if !incoming.reason.isEmpty {
+                        Text(incoming.reason).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                    }
+                    if isPublic {
+                        Text("临时连接目前不支持传输画面。").foregroundStyle(.secondary)
+                    } else {
+                        #if os(macOS)
+                        MacPermissionPanel()
+                        #else
+                        Text("iOS 仅共享应用内画面。请在系统弹窗中确认录制。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        #endif
+                    }
+                    Divider()
+                    Text("本次允许对方").font(.subheadline.bold())
+                    #if os(macOS)
+                    if incoming.requested?.input == true || isPublic {
+                        Toggle("操作鼠标和键盘", isOn: $grant.input)
+                            .disabled(!state.inputAllowed)
+                    }
+                    #endif
+                    if incoming.requested?.clipboard == true || isPublic {
+                        Toggle("共享剪贴板", isOn: $grant.clipboard)
+                    }
+                    if incoming.requested?.file == true || isPublic {
+                        Toggle("传输文件", isOn: $grant.file)
+                    }
+                    Text("可随时断开，本次选择不会修改默认权限。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 12) {
+                Button(role: .destructive) { respond(accept: false) } label: {
+                    Text("拒绝").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .disabled(responding)
-                Button {
-                    respond(accept: true)
-                } label: {
-                    Text(responding ? "处理中…" : "允许")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                Button { respond(accept: true) } label: {
+                    Text(responding ? "处理中…" : (isPublic ? "允许连接" :
+                        (grant.input ? "允许操作" : "共享屏幕"))).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(responding)
+                .disabled(!canShare)
+            }
+            .controlSize(.large)
+        }
+        .padding(22)
+        .task(id: incoming.id) {
+            #if os(macOS)
+            state.checkMacPermissions()
+            grant.input = state.inputAllowed && state.permInput && (incoming.requested?.input ?? isPublic)
+            #endif
+            grant.clipboard = state.permClipboard && (incoming.requested?.clipboard ?? isPublic)
+            grant.file = state.permFile && (incoming.requested?.file ?? isPublic)
+            while !Task.isCancelled, remaining != nil, remaining != 0 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                now = Date()
             }
         }
-        .padding(24)
-    }
-
-    @ViewBuilder
-    private var permissionSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("授予权限")
-                .font(.subheadline.weight(.semibold))
-            #if os(iOS)
-            Toggle("允许对方操作（鼠标与键盘）", isOn: .constant(false))
-                .disabled(true)
-            Text("iOS 系统禁止注入触控：对方只能看屏并标注指引，不能操作你的手机")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            #else
-            Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
-            #endif
-            Toggle("同步剪贴板", isOn: $state.permClipboard)
-            Toggle("传输文件", isOn: $state.permFile)
-        }
-        .padding(14)
-        .background(
-            Color.secondary.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func respond(accept: Bool) {
         responding = true
         Task {
             if isPublic {
-                await state.publicRespond(accept: accept)
+                await state.publicRespond(accept: accept, permissions: grant)
             } else {
-                await state.remoteRespond(
-                    peerId: incoming.peerId, accept: accept)
+                await state.remoteRespond(incoming, accept: accept, permissions: grant)
             }
             responding = false
         }
@@ -815,37 +832,7 @@ struct RemoteSessionView: View {
             // 仍在安全区内，工具栏不压 tab/Home 条。
             sessionBackground.ignoresSafeArea()
             GeometryReader { geometry in
-                if isControlling,
-                   geometry.size.width > geometry.size.height {
-                    // 横屏主控：画面全屏撑满，头部/工具栏浮层
-                    // 叠加，不再上下挤压画面（此前横屏少一块/
-                    // 被裁）。浮层在 GeometryReader 安全区内。
-                    ZStack {
-                        RemoteFrameView(
-                            frameHeight: nil,
-                            showKeyboard: keyboardShown)
-                            .padding(.horizontal, 8)
-                        VStack {
-                            header
-                                .padding(8)
-                                .background(
-                                    .regularMaterial,
-                                    in: RoundedRectangle(
-                                        cornerRadius: 12))
-                            Spacer()
-                            if toolbarExpanded {
-                                toolbar
-                                    .padding(8)
-                                    .background(
-                                        .regularMaterial,
-                                        in: RoundedRectangle(
-                                            cornerRadius: 12))
-                            }
-                        }
-                        .padding(8)
-                    }
-                } else {
-                    VStack(spacing: 10) {
+                VStack(spacing: geometry.size.height < 440 ? 4 : 10) {
                         header
                         if isControlling {
                             controllingBody
@@ -860,8 +847,7 @@ struct RemoteSessionView: View {
                             Spacer()
                         }
                     }
-                    .padding(isControlling ? 10 : 16)
-                }
+                .padding(isControlling ? 8 : 16)
             }
         }
         // 主控黑底配深色方案：标题/工具栏/键盘区文字
@@ -904,7 +890,6 @@ struct RemoteSessionView: View {
                 }
                 .buttonStyle(.bordered)
                 Spacer()
-                disconnectButton
             }
             .font(.caption)
         }
@@ -915,21 +900,20 @@ struct RemoteSessionView: View {
         // 工具栏一行横滚：竖屏窄宽不挤压、不竖排。
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                qualityMenu
-                fpsMenu
                 Button {
                     Task { await state.sendRemoteClipboard() }
                 } label: {
                     Label("剪贴板", systemImage: "doc.on.clipboard")
                 }
                 .buttonStyle(.bordered)
+                .disabled(state.remoteState.grantedClipboard != true)
                 Button {
                     showingFileImporter = true
                 } label: {
                     Label("文件", systemImage: "doc.badge.plus")
                 }
                 .buttonStyle(.bordered)
-                .disabled(peerId == nil)
+                .disabled(peerId == nil || state.remoteState.grantedFile != true)
                 Button {
                     keyboardShown.toggle()
                 } label: {
@@ -939,6 +923,7 @@ struct RemoteSessionView: View {
                             ? "keyboard.fill" : "keyboard")
                 }
                 .buttonStyle(.bordered)
+                .disabled(state.remoteState.grantedInput != true)
                 Button {
                     toolbarExpanded = false
                     keyboardShown = false
@@ -946,7 +931,6 @@ struct RemoteSessionView: View {
                     Label("收起", systemImage: "chevron.down")
                 }
                 .buttonStyle(.bordered)
-                disconnectButton
             }
             .font(.caption)
             .padding(.vertical, 2)
@@ -996,9 +980,9 @@ struct RemoteSessionView: View {
     @ViewBuilder
     private var fpsMenu: some View {
         Menu {
+            fpsButton(5)
+            fpsButton(10)
             fpsButton(15)
-            fpsButton(30)
-            fpsButton(60)
         } label: {
             Label(
                 "帧率 \(state.remoteMediaFps)fps",
@@ -1028,14 +1012,19 @@ struct RemoteSessionView: View {
 
     @ViewBuilder
     private var hostBody: some View {
-        hostStatus
-        permissionSection
-        Button("断开协助", role: .destructive) {
-            Task { await disconnect() }
+        ScrollView {
+            VStack(spacing: 14) {
+                hostStatus
+                permissionSection
+                #if os(macOS)
+                MacPermissionPanel()
+                #endif
+                HStack {
+                    qualityMenu
+                    fpsMenu
+                }
+            }
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        Spacer()
     }
 
     /// 被控标题按采集阶段说实话：没真共享时不宣称
@@ -1070,7 +1059,7 @@ struct RemoteSessionView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             #else
-            Text(state.permInput
+            Text(state.remoteState.grantedInput == true
                 ? "已授予操作权限：对方可移动鼠标与输入。你可随时断开"
                 : "仅查看：对方不能操作你的电脑。你可随时断开")
                 .font(.footnote)
@@ -1142,35 +1131,12 @@ struct RemoteSessionView: View {
                     "对方操作", value: granted ? "已授予" : "仅查看")
                     .font(.footnote)
             }
-            #if os(iOS)
-            Toggle("允许对方操作", isOn: .constant(false))
-                .disabled(true)
-            Text("iOS 系统禁止注入触控，对方只能看屏标注")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            #else
-            Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
-            #endif
-            Toggle("同步剪贴板", isOn: $state.permClipboard)
-            Toggle("传输文件", isOn: $state.permFile)
-            Text("开关同步为本机被协助权限上限，下次授权按此收紧")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            LabeledContent("剪贴板", value: state.remoteState.grantedClipboard == true ? "已允许" : "关闭")
+            LabeledContent("文件传输", value: state.remoteState.grantedFile == true ? "已允许" : "关闭")
         }
         .font(.footnote)
         .padding(12)
-        .background(
-            Color.secondary.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 14))
-        .onChange(of: state.permInput) { _, _ in
-            Task { await state.configureRemote() }
-        }
-        .onChange(of: state.permClipboard) { _, _ in
-            Task { await state.configureRemote() }
-        }
-        .onChange(of: state.permFile) { _, _ in
-            Task { await state.configureRemote() }
-        }
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
     }
 
     // MARK: - 等待 / 头部
@@ -1231,11 +1197,12 @@ struct RemoteSessionView: View {
             Spacer()
             Button("收起") { dismiss() }
                 .buttonStyle(.bordered)
+            if isControlling || isHost { disconnectButton }
         }
     }
 
     private var statusText: String {
-        if isControlling { return "主控中 · 正在查看对方屏幕" }
+        if isControlling { return state.remoteState.grantedInput == true ? "可操作" : "仅查看" }
         if isHost {
             return state.screenCaptureStatus?.phase == .capturing
                 ? "被控中 · 对方正在查看你的屏幕"
@@ -1270,7 +1237,7 @@ struct RemoteSessionView: View {
                 "选择文件失败：\(error.localizedDescription)",
                 seconds: 6)
         case .success(let urls):
-            guard let url = urls.first else { return }
+            guard let url = urls.first, state.remoteState.grantedFile == true else { return }
             guard let peerId,
                   let conversation = state.conversations.first(
                     where: { $0.peerId == peerId }) else {

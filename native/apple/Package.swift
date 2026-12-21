@@ -76,6 +76,7 @@ let package = Package(
                 // CoreVideo）与通话采集播放（AVFoundation）。
                 // import 已在源码内，显式声明链接防 Xcode
                 // App target 链接期缺框架符号。
+                .linkedFramework("ScreenCaptureKit", .when(platforms: [.macOS])),
                 .linkedFramework("VideoToolbox", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("CoreMedia", .when(platforms: [.iOS, .macOS])),
                 .linkedFramework("CoreVideo", .when(platforms: [.iOS, .macOS])),

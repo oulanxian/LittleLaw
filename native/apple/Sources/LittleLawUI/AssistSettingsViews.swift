@@ -6,6 +6,43 @@ import UserNotifications
 import UIKit
 #endif
 
+#if os(macOS)
+/// 仅在用户主动点击时打开系统权限设置，返回应用时重新检测。
+struct MacPermissionPanel: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            permission("屏幕录制", note: "共享主显示器", input: false, ready: state.screenAllowed)
+            permission("辅助功能", note: "仅在允许对方操作时需要", input: true, ready: state.inputAllowed)
+        }
+        .onAppear { state.checkMacPermissions() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { state.checkMacPermissions() }
+        }
+    }
+
+    private func permission(_ name: String, note: String, input: Bool, ready: Bool) -> some View {
+        HStack {
+            Image(systemName: ready ? "checkmark.circle.fill" : "lock.circle")
+                .foregroundStyle(ready ? Color.green : Color.secondary)
+            VStack(alignment: .leading) {
+                Text(name).font(.headline)
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if ready {
+                Text("已开启").foregroundStyle(.secondary)
+            } else {
+                Button("去开启") { state.openMacPermission(input: input) }
+                    .buttonStyle(.bordered)
+            }
+        }
+    }
+}
+#endif
+
 /// 协助页：待确认配对请求、远控双模式入口（邀请控制/
 /// 请求控制）、远控会话、状态日志。
 /// 信令走 remote.* facade 真路由（中转加密通道；未连中转排队
@@ -23,33 +60,28 @@ struct AssistView: View {
 
     var body: some View {
         List {
+            if state.remoteState.state != "idle" || state.remoteSessionLive { sessionSection }
             pendingPairSection
             dualModeSection
-            sessionSection
+            #if os(macOS)
+            Section("共享此 Mac 前") { MacPermissionPanel() }
+            #endif
             publicSection
             Section("本机被协助") {
                 Text(AssistCapability.local.userDescription)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 #if os(iOS)
-                Text("被控画面在 App 内采集共享；切到后台/锁屏会停帧，回前台恢复。iOS 禁止注入触控，对方只能看屏标注")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                #endif
-                // 被协助权限上限只在此处预设（邀请弹窗与
-                // 被控界面是会话内确认，不再第三处重复）。
-                #if os(iOS)
-                Toggle("允许对方操作（鼠标与键盘）", isOn: .constant(false))
-                    .disabled(true)
-                Text("iOS 系统禁止注入触控：本机被控只能共享看屏指导，此开关在 iOS 上无法开启（不是故障）。本机主控其他设备时操作权限正常申请，由对方授权")
+                Text("iOS 仅共享应用内画面，切到后台或锁屏后暂停。你可以申请操作其他设备。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 #else
                 Toggle("允许对方操作（鼠标与键盘）", isOn: $state.permInput)
+                    .disabled(!state.inputAllowed)
                 #endif
                 Toggle("同步剪贴板", isOn: $state.permClipboard)
                 Toggle("传输文件", isOn: $state.permFile)
-                Text("以上为本机被协助的权限上限，授权时按此收紧；关闭「允许对方操作」即仅查看")
+                Text("这些是共享时的默认选项，每次收到邀请时可以单独调整。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .onChange(of: state.permInput) { _, _ in
@@ -61,22 +93,9 @@ struct AssistView: View {
                     .onChange(of: state.permFile) { _, _ in
                         Task { await state.configureRemote() }
                     }
-                HStack {
-                    Text("无人值守（预先授权）")
-                    Spacer()
-                    Text("未开启")
-                        .foregroundStyle(.secondary)
-                }
-                Text("本机被无人值守连入需预先设密码，内核尚未提供设密码的 facade 入口，此处如实标注、不放假开关；申请对方时可在上方填对方的无人值守密码")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
-            Section("协助状态日志") {
-                if state.remoteLog.isEmpty {
-                    EmptyStateView(
-                        title: "暂无日志",
-                        message: "发起或接受协助后，这里记录信令结果")
-                } else {
+            if !state.remoteLog.isEmpty {
+                Section("协助状态日志") {
                     ForEach(state.remoteLog.indices, id: \.self) { index in
                         Text(state.remoteLog[index])
                             .font(.footnote)
@@ -84,12 +103,8 @@ struct AssistView: View {
                     }
                 }
             }
-            Section("协助记录") {
-                if state.publicAudit.isEmpty {
-                    EmptyStateView(
-                        title: "暂无协助记录",
-                        message: "公网远控的发码/拨入/会话记录会显示在这里")
-                } else {
+            if !state.publicAudit.isEmpty {
+                Section("临时协助记录") {
                     ForEach(state.publicAudit.indices, id: \.self) { index in
                         Text(state.publicAudit[index])
                             .font(.footnote)
@@ -110,13 +125,7 @@ struct AssistView: View {
     /// 弹窗之外在这里也能处理，弹窗关掉不丢）。
     @ViewBuilder
     private var pendingPairSection: some View {
-        if state.pendingPairRequests.isEmpty {
-            Section {
-                EmptyStateView(
-                    title: "暂无待确认的请求",
-                    message: "有人请求配对或协助时，会出现在这里")
-            }
-        } else {
+        if !state.pendingPairRequests.isEmpty {
             Section("待确认配对请求") {
                 ForEach(state.pendingPairRequests) { request in
                     VStack(alignment: .leading, spacing: 6) {
@@ -156,8 +165,8 @@ struct AssistView: View {
     ///   对方发 remote.request 申请，对方授权后我来操作。
     @ViewBuilder
     private var dualModeSection: some View {
-        Section("远程协助（两种模式）") {
-            Text("邀请控制是把我的屏幕给对方操作（本机被控）；请求控制是我去操作对方的屏幕（本机主控）。两种模式都要被控一方点「允许」授权后才开始共享，可随时断开")
+        Section("选择协助设备") {
+            Text("选择要操作的设备，或邀请对方协助你。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             if let waiting = state.remoteInvitePeer {
@@ -166,7 +175,7 @@ struct AssistView: View {
                         "已邀请 \(waiting.displayName) 控制本机",
                         systemImage: "hourglass")
                         .font(.headline)
-                    Text("等待对方在设备详情/协助页点「请求控制」发起；对方发起后这里会弹授权窗，你点「允许」才开始共享你的屏幕")
+                    Text("对方发起申请后，请核对设备和权限，确认后才开始共享。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Button("取消等待邀请", role: .destructive) {
@@ -204,12 +213,16 @@ struct AssistView: View {
                 }
             }
             if state.remoteState.state != "idle" {
-                Text("已有协助会话进行中（见下方「远控会话」），断开后才能再邀请或请求")
+                Text("请先结束上方会话，再发起新请求。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            SecureField("对方无人值守密码（可选，仅「请求控制」用，填了免对方弹窗）",
-                        text: $unattendedPassword)
+            if !state.peers.isEmpty {
+                DisclosureGroup("高级连接选项") {
+                    SecureField("对方预先设置的无人值守密码", text: $unattendedPassword)
+                    Text("仅在对方已配置无人值守时使用。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -221,30 +234,32 @@ struct AssistView: View {
             || state.remoteInvitePeer != nil
         VStack(spacing: 8) {
             Button {
-                Task { await state.remoteInvite(peer: peer) }
-            } label: {
-                modeLabel(
-                    title: "邀请控制（请对方控制我）",
-                    subtitle: inviteSubtitle,
-                    systemImage: "display")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(busy)
-            Button {
                 Task {
-                    await state.remoteRequest(
-                        peer: peer,
-                        unattendedPassword: unattendedPassword)
+                    await state.remoteRequest(peer: peer, unattendedPassword: unattendedPassword)
                 }
             } label: {
                 modeLabel(
-                    title: "请求控制（我控制对方）",
-                    subtitle: "请求操作对方屏幕：向对方发申请，对方授权后我来操作",
-                    systemImage: "cursorarrow.click")
+                    title: peer.viewOnlyHost ? "仅查看屏幕" : "操作对方设备",
+                    subtitle: peer.viewOnlyHost ? "仅共享应用内画面" : "操作范围由对方确认",
+                    systemImage: peer.viewOnlyHost ? "eye" : "cursorarrow.click")
+            }
+            .buttonStyle(.borderedProminent)
+            HStack(spacing: 10) {
+                if !peer.viewOnlyHost {
+                    Button("仅查看屏幕") {
+                        Task {
+                            await state.remoteRequest(peer: peer,
+                                unattendedPassword: unattendedPassword, viewOnly: true)
+                        }
+                    }
+                }
+                Button("邀请对方帮我") {
+                    Task { await state.remoteInvite(peer: peer) }
+                }
             }
             .buttonStyle(.bordered)
-            .disabled(busy)
         }
+        .disabled(busy)
     }
 
     private func modeLabel(
@@ -266,20 +281,6 @@ struct AssistView: View {
         .padding(.vertical, 4)
     }
 
-    /// 邀请副标题：主文案固定区分方向，能力/权限上限如实
-    /// 补一句（iOS 不能注入、操作权限关时只能查看），
-    /// 不承诺本机给不了的控制。
-    private var inviteSubtitle: String {
-        let base = "分享我的屏幕，邀请对方操作：对方发起后由我授权"
-        #if os(iOS)
-        return base + "（iOS 只能共享看屏指导，对方不能注入操作）"
-        #else
-        return state.permInput
-            ? base
-            : base + "（当前「允许对方操作」未开，对方只能查看，可在下方打开）"
-        #endif
-    }
-
     @ViewBuilder
     private var sessionSection: some View {
         Section("远控会话") {
@@ -288,23 +289,6 @@ struct AssistView: View {
                 LabeledContent(
                     "排队信令",
                     value: "\(state.remoteState.queuedSignals) 条（中转连上后自动发出）")
-            }
-            if state.remoteState.state == "incoming",
-               let peerId = state.remoteState.peerId {
-                HStack(spacing: 12) {
-                    Button("接受") {
-                        Task {
-                            await state.remoteRespond(peerId: peerId, accept: true)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Button("拒绝") {
-                        Task {
-                            await state.remoteRespond(peerId: peerId, accept: false)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                }
             }
             if state.remoteState.state != "idle" {
                 Button(

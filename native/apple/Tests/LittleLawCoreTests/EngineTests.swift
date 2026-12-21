@@ -131,6 +131,31 @@ final class EngineTests: XCTestCase {
     }
 
     /// 公网远控/通话/帧状态解析（形状对 facade_ffi.rs 与约定段）。
+    func testRemoteSessionUsesNegotiatedPermissions() {
+        for role in ["controller", "host"] {
+            let info = RemoteStateInfo(raw: .object([
+                "role": .string(role), "state": .string("active"),
+                "capability": .string("fullControl"),
+                role + "Session": .object([
+                    "capability": .string("viewOnly"),
+                    "permissions": .object(["input": .bool(false), "clipboard": .bool(true),
+                                            "file": .bool(false), "annotate": .bool(true)])
+                ])
+            ]))
+            XCTAssertEqual(info.grantedInput, false)
+            XCTAssertEqual(info.grantedClipboard, true)
+            XCTAssertEqual(info.grantedFile, false)
+            XCTAssertEqual(info.grantedAnnotation, true)
+        }
+        let pending = RemoteStateInfo(raw: .object(["pendingRequest": .object([
+            "requestKey": .string("18446744073709551615"),
+            "requestedPermissions": .object(["input": .bool(true)])
+        ])]))
+        XCTAssertEqual(pending.requestKey, "18446744073709551615")
+        XCTAssertEqual(pending.requested?.input, true)
+        XCTAssertEqual(pending.requested?.file, false)
+    }
+
     func testRemotePublicAndCallParsing() {
         let publicState = PublicRemoteState(raw: .object([
             "publicId": .string("123 456 789"),
