@@ -3,7 +3,6 @@ name: build-all-platforms
 on:
   push:
     branches: [main]
-    tags: ["v*"]
     # 原生端由 native-android、native-apple 和 native-qt 分别构建。
     paths-ignore:
       - "native/**"
