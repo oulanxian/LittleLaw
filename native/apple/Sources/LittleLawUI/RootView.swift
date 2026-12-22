@@ -91,7 +91,7 @@ public struct RootView: View {
             ) { sheet in
                 sheetContent(sheet)
                     .environmentObject(state)
-                    .overlay(alignment: .top) { noticeBanner }
+                    .safeAreaInset(edge: .top, spacing: 0) { noticeBanner }
                     .onAppear { sheetAppearCount += 1 }
                     .onDisappear { sheetAppearCount -= 1 }
             }
@@ -109,7 +109,7 @@ public struct RootView: View {
             ) {
                 RemoteSessionView()
                     .environmentObject(state)
-                    .overlay(alignment: .top) { noticeBanner }
+                    .safeAreaInset(edge: .top, spacing: 0) { noticeBanner }
                     .onAppear { remoteCoverAppearCount += 1 }
                     .onDisappear { remoteCoverAppearCount -= 1 }
             }

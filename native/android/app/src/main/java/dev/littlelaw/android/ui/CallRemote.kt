@@ -27,6 +27,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
@@ -538,6 +543,7 @@ internal fun RemoteScreen(
         ) { _, message -> onNotice(message) }
     }
 
+    val compactKeyboard = typing && landscape && WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val controlling = active && isController
     val enabled = controlling && remote?.permInput == true && !paused && hasFrame
     DisposableEffect(mouse, enabled, mode, expanded, landscape) {
@@ -578,16 +584,17 @@ internal fun RemoteScreen(
         when {
             // ---- 主控:画面 + 工具栏 ----
             remote?.state == "active" && isController && peerId.isNotEmpty() -> {
-                RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom, Modifier.weight(1f))
+                RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom,
+                    { zoom = it }, Modifier.weight(1f))
                 if (!expanded) {
                     TextButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
                         Text("显示工具  ⌃")
                     }
                 } else {
                     if (typing && enabled) {
-                        RemoteKeyboard(androidHost, mac, { typing = false }) { repository.remoteSendInput(peerId, it) }
+                        RemoteKeyboard(androidHost, mac, compactKeyboard, { typing = false }) { repository.remoteSendInput(peerId, it) }
                     }
-                    Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
+                    if (!compactKeyboard || !enabled) Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
                         RoundedCornerShape(16.dp)), verticalAlignment = Alignment.CenterVertically) {
                         Box {
                             TextButton(onClick = { tools = true }) {
@@ -735,6 +742,7 @@ private fun RemoteCanvas(
     mouse: RemoteMouse,
     speed: Float,
     zoom: Float,
+    onZoom: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -747,7 +755,12 @@ private fun RemoteCanvas(
     val fit = remember(boxSize, width, height) {
         RemoteBounds.fit(boxSize.width, boxSize.height, width, height)
     }
-    var pan by remember(fit, zoom) { mutableStateOf(Offset.Zero) }
+    var pan by remember(fit) { mutableStateOf(Offset.Zero) }
+    val currentZoom by rememberUpdatedState(zoom)
+    val changeZoom by rememberUpdatedState(onZoom)
+    LaunchedEffect(zoom, fit) {
+        if (zoom == 1f) pan = Offset.Zero
+    }
     val bounds = fit?.transformed(zoom, pan.x, pan.y)
     var cursor by mouse.position
     fun send(kind: String, x: Float, y: Float, button: Int = 1) {
@@ -770,25 +783,25 @@ private fun RemoteCanvas(
                 .clipToBounds()
                 .onSizeChanged { boxSize = it }
                 // 每帧 bitmap 都会替换。只在尺寸或授权改变时重建手势监听。
-                .pointerInput(peerId, inputEnabled, mode, fit, speed, zoom) {
+                .pointerInput(peerId, inputEnabled, mode, fit, speed) {
                     val base = fit ?: return@pointerInput
+                    if (mode == TouchMode.Zoom || !inputEnabled) { // Inspection never emits remote input.
+                        detectTransformGestures { center, movement, scale, _ ->
+                            val before = currentZoom
+                            val after = (before * scale).coerceIn(1f, 5f)
+                            val mid = Offset(boxSize.width / 2f, boxSize.height / 2f)
+                            val visible = base.transformed(before, pan.x, pan.y)
+                            val origin = Offset(visible.left + visible.width / 2, visible.top + visible.height / 2)
+                            val desired = center + movement + (origin - center) * (after / before) - mid
+                            val bounded = base.transformed(after, desired.x, desired.y)
+                            pan = Offset(bounded.left + bounded.width / 2, bounded.top + bounded.height / 2) - mid
+                            if (after != before) changeZoom(after)
+                        }
+                        return@pointerInput
+                    }
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        val video = base.transformed(zoom, pan.x, pan.y)
-                        if (mode == TouchMode.Zoom || !inputEnabled) {
-                            if (zoom <= 1f) return@awaitEachGesture
-                            down.consume()
-                            while (true) {
-                                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                                if (!c.pressed) break
-                                val d = c.position - c.previousPosition
-                                val next = base.transformed(zoom, pan.x + d.x, pan.y + d.y)
-                                pan = Offset(next.left + next.width / 2 - boxSize.width / 2f,
-                                    next.top + next.height / 2 - boxSize.height / 2f)
-                                c.consume()
-                            }
-                            return@awaitEachGesture
-                        }
+                        val video = base.transformed(currentZoom, pan.x, pan.y)
                         down.consume()
                         if (mode != TouchMode.Direct) {
                             val wheel = WheelSteps(22.dp.toPx())
@@ -903,7 +916,7 @@ private enum class TouchMode(val title: String, val hint: String) {
     Direct("触控", "触控 · 直接点击或拖动"),
     Pad("指针", "指针 · 滑动移动，双指滚动或右键"),
     Scroll("滚动", "滚动 · 上下滑动页面"),
-    Zoom("画面", "画面 · 缩放后拖动平移"),
+    Zoom("画面", "画面 · 双指缩放，拖动平移"),
 }
 
 private class RemoteMouse(val send: (JSONObject) -> Unit) {
@@ -935,18 +948,19 @@ private class RemoteMouse(val send: (JSONObject) -> Unit) {
 }
 
 @Composable
-private fun RemoteKeyboard(androidHost: Boolean, mac: Boolean, close: () -> Unit, send: (JSONObject) -> Unit) {
+private fun RemoteKeyboard(androidHost: Boolean, mac: Boolean, compact: Boolean, close: () -> Unit, send: (JSONObject) -> Unit) {
     var draft by remember { mutableStateOf("") }
     val keyboard = RemoteMouse(send)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(value = draft, onValueChange = { draft = it }, modifier = Modifier.weight(1f),
             placeholder = { Text("发送到远端输入框") }, singleLine = true)
+        if (compact) TextButton(onClick = close) { Text("收起") }
         TextButton(enabled = draft.isNotEmpty(), onClick = {
             send(JSONObject().put("kind", "textInput").put("text", draft))
             close()
         }) { Text("发送") }
     }
-    if (!androidHost) Row(Modifier.horizontalScroll(rememberScrollState())) {
+    if (!androidHost && !compact) Row(Modifier.horizontalScroll(rememberScrollState())) {
         val primary = if (mac) 0x01000022 else 0x01000021
         listOf("复制" to 67, "粘贴" to 86, "全选" to 65, "撤销" to 90).forEach { (label, code) ->
             TextButton(onClick = { keyboard.keys(primary, code) }) { Text(label) }

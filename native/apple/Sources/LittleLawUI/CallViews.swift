@@ -249,6 +249,17 @@ struct RemoteFrameView: View {
     private var canControl: Bool { state.remoteState.grantedInput == true }
     @State private var annotationMode = false
     @State private var keyboardText = ""
+    @FocusState private var typingText: Bool
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalClass
+    #endif
+    private var compactKeyboard: Bool {
+        #if os(iOS)
+        return showKeyboard && typingText && verticalClass == .compact
+        #else
+        return false
+        #endif
+    }
     @State private var lastDragSent = Date.distantPast
     /// 本次拖拽是否已发 pointerDown。不能用
     /// translation == .zero 判首帧：DragGesture 首个
@@ -269,10 +280,13 @@ struct RemoteFrameView: View {
 
     var body: some View {
         VStack(spacing: 2) {
+            if state.remoteFrameImage != nil, let note = state.remoteFrameNote {
+                Text(note).font(.caption).foregroundStyle(.orange).lineLimit(1)
+            }
             frameArea
             if showControls {
                 if showKeyboard && canControl && state.remoteFrameImage != nil { keyboardSection }
-                controlStrip
+                if !compactKeyboard { controlStrip }
             } else {
                 Button { showControls = true } label: {
                     Label("显示工具", systemImage: "chevron.up").font(.caption).frame(maxWidth: .infinity, minHeight: 32)
@@ -441,26 +455,32 @@ struct RemoteFrameView: View {
             TextField("发送到远端输入框", text: $keyboardText)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { sendKeyboardText() }
+                .focused($typingText)
+            if compactKeyboard {
+                Button("收起") { typingText = false; showKeyboard = false }
+            }
             Button("发送") { sendKeyboardText() }
                 .disabled(keyboardText.isEmpty)
         }
-        // 特殊键一行横滚：窄屏/竖屏也不挤成竖排。
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if !androidHost {
-                    keyButton("复制") { shortcut(67) }
-                    keyButton("粘贴") { shortcut(86) }
-                    keyButton("全选") { shortcut(65) }
-                    keyButton("撤销") { shortcut(90) }
-                    keyButton("切换窗口") { shortcut(0x01000001, cycle: true) }
+        if !compactKeyboard {
+            // 特殊键一行横滚：窄屏/竖屏也不挤成竖排。
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if !androidHost {
+                        keyButton("复制") { shortcut(67) }
+                        keyButton("粘贴") { shortcut(86) }
+                        keyButton("全选") { shortcut(65) }
+                        keyButton("撤销") { shortcut(90) }
+                        keyButton("切换窗口") { shortcut(0x01000001, cycle: true) }
+                    }
+                    ForEach(androidHost ? ["Escape"] :
+                            ["Return", "Tab", "Escape", "Backspace", "Up", "Down", "Left", "Right"],
+                            id: \.self) { key in
+                        keyButton(androidHost ? "返回" : key) { sendSpecialKey(key) }
+                    }
                 }
-                ForEach(androidHost ? ["Escape"] :
-                        ["Return", "Tab", "Escape", "Backspace", "Up", "Down", "Left", "Right"],
-                        id: \.self) { key in
-                    keyButton(androidHost ? "返回" : key) { sendSpecialKey(key) }
-                }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
         }
     }
 
@@ -496,23 +516,6 @@ struct RemoteFrameView: View {
                         .foregroundStyle(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
                         .padding()
-                }
-                // 有旧帧但已停帧时，诊断叠在画面底部，
-                // 不让主控对着静止画面猜。
-                if state.remoteFrameImage != nil,
-                   let note = state.remoteFrameNote {
-                    VStack {
-                        Spacer()
-                        Text(note)
-                            .font(.caption)
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(8)
-                            .background(
-                                Color.black.opacity(0.65),
-                                in: RoundedRectangle(cornerRadius: 8))
-                            .padding(8)
-                    }
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -563,6 +566,28 @@ struct RemoteFrameView: View {
                     }
                     .onEnded { _ in pinchStart = nil })
             .onTapGesture(count: 2) { if zoomMode { resetZoom() } }
+            #if os(iOS)
+            .overlay {
+                if mouseMode && viewport.fitted.width > 0 && viewport.fitted.height > 0 {
+                    RemoteTrackpad(move: { delta in
+                        movePointer(lastPointerPoint.x + Double(delta.x / (viewport.fitted.width * zoom)) * speed,
+                                    lastPointerPoint.y + Double(delta.y / (viewport.fitted.height * zoom)) * speed)
+                    }, wheel: { sendWheel(deltaY: $0) }, tap: { button in
+                        if !dragPointerDown && !scrolling { click(button) }
+                    }, finish: { state.enqueueRemoteInputFlush() }, scrollOnly: scrolling)
+                }
+            }
+            #elseif os(macOS)
+            .overlay {
+                if canControl && !androidHost && !pad && !annotationMode && !zoomMode {
+                    DesktopMouseExtras { point, steps in
+                        guard let p = viewport.normalized(point, pan: pan) else { return }
+                        lastPointerPoint = (Double(p.x), Double(p.y))
+                        if let steps { sendWheel(deltaY: steps) } else { click(2) }
+                    }
+                }
+            }
+            #endif
             .onChange(of: viewport) { previous, current in
                 if previous.fitted != current.fitted || previous.bounds != current.bounds {
                     releasePointerIfNeeded()
@@ -594,7 +619,9 @@ struct RemoteFrameView: View {
         _ value: DragGesture.Value, in viewport: RemoteViewport, ended: Bool
     ) {
         if mouseMode {
+            #if os(macOS)
             handlePad(value, in: viewport, ended: ended)
+            #endif
             return
         }
         guard canControl || annotationMode,
@@ -656,6 +683,7 @@ struct RemoteFrameView: View {
         state.enqueueRemoteInput(event: pointerEvent("pointerMove", x: lastPointerPoint.x, y: lastPointerPoint.y, button: dragPointerDown ? 1 : 0))
     }
 
+    #if os(macOS)
     private func handlePad(_ value: DragGesture.Value, in viewport: RemoteViewport, ended: Bool) {
         guard viewport.fitted.width > 0, viewport.fitted.height > 0 else { return }
         if dragOrigin == nil {
@@ -682,6 +710,8 @@ struct RemoteFrameView: View {
         }
         if ended { dragOrigin = nil; state.enqueueRemoteInputFlush() }
     }
+
+    #endif
 
     private func click(_ button: Int) {
         releasePointerIfNeeded()
@@ -754,6 +784,120 @@ struct RemoteFrameView: View {
         state.enqueueRemoteInputFlush()
     }
 }
+
+#if os(iOS)
+/// Keep the finger count for the whole gesture. Lifting the second finger
+/// must never turn a scroll into a left click.
+private struct RemoteTrackpad: UIViewRepresentable {
+    var move: (CGPoint) -> Void
+    var wheel: (Int) -> Void
+    var tap: (Int) -> Void
+    var finish: () -> Void
+    var scrollOnly: Bool
+
+    func makeUIView(context: Context) -> Pad {
+        let pad = Pad()
+        pad.isMultipleTouchEnabled = true
+        pad.backgroundColor = .clear
+        return pad
+    }
+
+    func updateUIView(_ view: Pad, context: Context) { view.actions = self }
+
+    final class Pad: UIView {
+        var actions: RemoteTrackpad?
+        private var primary: UITouch?
+        private var start = CGPoint.zero
+        private var previous = CGPoint.zero
+        private var began: TimeInterval = 0
+        private var lastSent: TimeInterval = 0
+        private var multiple = false
+        private var moved = false
+        private var remainder: CGFloat = 0
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if primary != nil { multiple = true; return }
+            guard let touch = touches.first else { return }
+            primary = touch
+            start = touch.location(in: self)
+            previous = start
+            began = touch.timestamp
+            lastSent = 0
+            moved = false
+            multiple = touches.count > 1
+            remainder = 0
+        }
+
+        private func update(_ touch: UITouch, final: Bool) {
+            guard let actions else { return }
+            let p = touch.location(in: self)
+            if !moved && hypot(p.x - start.x, p.y - start.y) <= 4 { return }
+            moved = true
+            if !final && touch.timestamp - lastSent < 0.016 { return }
+            let d = CGPoint(x: p.x - previous.x, y: p.y - previous.y)
+            previous = p
+            lastSent = touch.timestamp
+            if multiple || actions.scrollOnly {
+                remainder += d.y
+                let steps = Int(remainder / 18)
+                remainder -= CGFloat(steps * 18)
+                if steps != 0 { actions.wheel(max(-8, min(8, steps))) }
+            } else if d != .zero {
+                actions.move(d)
+            }
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if let primary, touches.contains(primary) { update(primary, final: false) }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard let touch = primary, touches.contains(touch) else { return }
+            update(touch, final: true)
+            if moved { actions?.finish() }
+            if !moved { actions?.tap(multiple || touch.timestamp - began >= 0.45 ? 2 : 1) }
+            primary = nil
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            primary = nil
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+/// Let SwiftUI keep left-button dragging and hover. Handle secondary clicks
+/// and wheel events only inside the remote canvas.
+private struct DesktopMouseExtras: NSViewRepresentable {
+    let send: (CGPoint, Int?) -> Void
+
+    func makeNSView(context: Context) -> Surface { Surface(frame: .zero) }
+    func updateNSView(_ view: Surface, context: Context) { view.send = send }
+
+    final class Surface: NSView {
+        var send: ((CGPoint, Int?) -> Void)?
+        private var remainder: CGFloat = 0
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            switch NSApp.currentEvent?.type {
+            case .rightMouseDown, .scrollWheel: return super.hitTest(point)
+            default: return nil
+            }
+        }
+        override func rightMouseDown(with event: NSEvent) {
+            send?(convert(event.locationInWindow, from: nil), nil)
+        }
+        override func scrollWheel(with event: NSEvent) {
+            remainder += event.scrollingDeltaY / (event.hasPreciseScrollingDeltas ? 18 : 1)
+            let steps = Int(remainder)
+            guard steps != 0 else { return }
+            remainder -= CGFloat(steps)
+            send?(convert(event.locationInWindow, from: nil), min(8, max(-8, steps)))
+        }
+    }
+}
+#endif
 
 /// 被控邀请弹窗（全局，任意页面）：接受前勾选权限
 /// （操作/剪贴板/文件），拒绝直接回绝。iOS 系统禁止
@@ -1418,7 +1562,8 @@ struct SharingControls: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Image(systemName: "display").foregroundStyle(.green)
-                Text(session.grantedInput == true ? "正在被控" : "共享中").bold()
+                Text(session.grantedInput == true ? "正在被控" :
+                    state.screenCaptureStatus?.phase == .capturing ? "共享中" : "等待共享").bold()
                 Text(state.peerName(session.peerId ?? "")).lineLimit(1)
                 Spacer()
                 Button(compact ? "详情" : "收起") {
@@ -1429,12 +1574,30 @@ struct SharingControls: View {
                     .buttonStyle(.borderedProminent).tint(.red)
             }
             if !compact {
-                Text([session.unattended ? "密钥连接" : "本次授权",
-                      session.grantedInput == true ? "键鼠" : "仅查看",
-                      session.grantedClipboard == true ? "剪贴板" : "",
-                      session.grantedFile == true ? "文件" : ""]
-                    .filter { !$0.isEmpty }.joined(separator: "  ·  "))
-                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Text([session.unattended ? "密钥连接" : "本次授权",
+                          session.grantedInput == true ? "键鼠" : "仅查看",
+                          session.grantedClipboard == true ? "剪贴板" : "",
+                          session.grantedFile == true ? "文件" : ""]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Menu("画质") {
+                        ForEach([480, 720, 1080], id: \.self) { height in
+                            Button("\(height)p") {
+                                Task { await state.applyRemoteMedia(width: height == 480 ? 854 : height * 16 / 9,
+                                    height: height, fps: state.remoteMediaFps) }
+                            }
+                        }
+                        Divider()
+                        ForEach([5, 10, 15], id: \.self) { fps in
+                            Button("\(fps) fps") {
+                                Task { await state.applyRemoteMedia(width: state.remoteMediaWidth,
+                                    height: state.remoteMediaHeight, fps: fps) }
+                            }
+                        }
+                    }.fixedSize()
+                }
             }
         }
         .padding(.horizontal, 14)
