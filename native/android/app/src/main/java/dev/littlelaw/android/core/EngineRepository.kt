@@ -10,6 +10,7 @@ import dev.littlelaw.android.remote.RemoteGate
 import dev.littlelaw.android.remote.RemoteInvite
 import dev.littlelaw.android.media.CallMediaController
 import dev.littlelaw.android.remote.RemoteSessionController
+import dev.littlelaw.android.remote.RemoteAccessibilityService.GlobalAction
 import dev.littlelaw.android.webrtc.WebRtcSessionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -2874,6 +2875,10 @@ class EngineRepository(context: Context) {
                 // 以文本注入近似(无障碍无物理键盘注入)。
                 val text = event.optString("text")
                 when {
+                    event.optInt("key") == 0x01000010 ->
+                        RemoteSessionController.injectGlobalAction(sessionId, GlobalAction.HOME)
+                    event.optInt("key") == 0x01000001 ->
+                        RemoteSessionController.injectGlobalAction(sessionId, GlobalAction.RECENTS)
                     event.optInt("key") == 0x01000000 ->
                         RemoteSessionController.injectGlobalAction(
                             sessionId,
@@ -2914,6 +2919,8 @@ class EngineRepository(context: Context) {
             "key" -> {
                 // Rust 信令回退使用 HID 键盘页的 Escape；只处理按下。
                 if (!event.optBoolean("pressed")) null else when (event.optInt("code")) {
+                    0x0007004a, 0x01000010 -> RemoteSessionController.injectGlobalAction(sessionId, GlobalAction.HOME)
+                    0x0007002b, 0x01000001 -> RemoteSessionController.injectGlobalAction(sessionId, GlobalAction.RECENTS)
                     0x00070029, 0x01000000 -> RemoteSessionController.injectGlobalAction(
                         sessionId,
                         dev.littlelaw.android.remote.RemoteAccessibilityService

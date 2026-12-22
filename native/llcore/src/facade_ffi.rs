@@ -5176,6 +5176,10 @@ fn qt_key_to_hid(key: i64) -> Option<u32> {
         0x0100_0015 => 0x51,                       // Down
         0x0100_0016 => 0x4b,                       // PageUp
         0x0100_0017 => 0x4e,                       // PageDown
+        0x0100_0020 => 0xe1, // Shift
+        0x0100_0021 => 0xe0, // Control
+        0x0100_0022 => 0xe3, // Meta
+        0x0100_0023 => 0xe2, // Alt
         0x0100_0030..=0x0100_003b => 0x3a + (key - 0x0100_0030) as u32, // F1..F12
         0x20 => 0x2c,                              // Space
         0x2d => 0x2d,                              // -

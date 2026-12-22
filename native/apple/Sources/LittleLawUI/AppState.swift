@@ -3429,12 +3429,14 @@ public final class AppState: ObservableObject {
             let special: [Int: CGKeyCode] = [
                 0x01000000: 53, 0x01000001: 48, 0x01000003: 51, 0x01000004: 36,
                 0x01000005: 76, 0x01000007: 117, 0x01000012: 123, 0x01000013: 126,
-                0x01000014: 124, 0x01000015: 125
+                0x01000014: 124, 0x01000015: 125, 0x01000020: 56, 0x01000021: 59,
+                0x01000022: 55, 0x01000023: 58, 0x01000010: 115, 0x01000011: 119
             ]
             let hid: [Int: CGKeyCode] = [
                 0x28: 36, 0x29: 53, 0x2a: 51, 0x2b: 48, 0x2c: 49,
                 0x4a: 115, 0x4b: 116, 0x4c: 117, 0x4d: 119, 0x4e: 121,
-                0x4f: 124, 0x50: 123, 0x51: 125, 0x52: 126
+                0x4f: 124, 0x50: 123, 0x51: 125, 0x52: 126,
+                0xe0: 59, 0xe1: 56, 0xe2: 58, 0xe3: 55
             ]
             let usage = key & 0xffff
             let physicalKeys: [CGKeyCode] = [
@@ -3443,6 +3445,7 @@ public final class AppState: ObservableObject {
                 18, 19, 20, 21, 23, 22, 26, 28, 25, 29
             ]
             var virtualKey = special[key]
+            if (65...90).contains(key) { virtualKey = physicalKeys[key - 65] }
             if kind == "key", key >> 16 == 7 {
                 virtualKey = physicalKeys.indices.contains(usage - 4)
                     ? physicalKeys[usage - 4] : hid[usage]

@@ -21,6 +21,10 @@ int qtKeyFromHid(int code) {
   if (usage >= 58 && usage <= 69) return Qt::Key_F1 + usage - 58;
   switch (usage) {
   case 39: return '0';
+  case 0xe0: return Qt::Key_Control;
+  case 0xe1: return Qt::Key_Shift;
+  case 0xe2: return Qt::Key_Alt;
+  case 0xe3: return Qt::Key_Meta;
   case 40: return Qt::Key_Return;
   case 41: return Qt::Key_Escape;
   case 42: return Qt::Key_Backspace;
@@ -77,6 +81,7 @@ WORD qtKeyToVk(int key, const QString &text) {
   case 0x01000014: return VK_RIGHT;    // Qt::Key_Right
   case 0x01000015: return VK_DOWN;     // Qt::Key_Down
   case 0x01000020: return VK_SHIFT;    // Qt::Key_Shift
+  case 0x01000022: return VK_LWIN;
   case 0x01000021: return VK_CONTROL;  // Qt::Key_Control
   case 0x01000023: return VK_MENU;     // Qt::Key_Alt
   default: break;
@@ -333,6 +338,7 @@ unsigned long qtKeyToKeysym(X11 &x11, int key, const QString &text) {
   case 0x01000014: name = "Right"; break;
   case 0x01000015: name = "Down"; break;
   case 0x01000020: name = "Shift_L"; break;
+  case 0x01000022: name = "Super_L"; break;
   case 0x01000021: name = "Control_L"; break;
   case 0x01000023: name = "Alt_L"; break;
   default: break;

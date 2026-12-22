@@ -234,10 +234,18 @@ struct CallView: View {
 ///   特殊键一行横滚，不竖排挤压画面。
 struct RemoteFrameView: View {
     @EnvironmentObject private var state: AppState
-    /// 独立远控界面传 nil 撑满可用高度；协助页内嵌用固定高。
-    var frameHeight: CGFloat? = 260
-    var showKeyboard: Bool = true
-    var showControls = true
+    @Binding var showKeyboard: Bool
+    @Binding var showControls: Bool
+    let pickFile: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @State private var pad = false
+    @State private var scrolling = false
+    @State private var dragOrigin: CGPoint?
+    @State private var padStarted = Date()
+    @State private var scrolled = 0
+    @AppStorage("remote.pointerSpeed") private var speed = 1.0
+    @AppStorage("remote.showCursor") private var showCursor = true
+    private var mouseMode: Bool { canControl && !androidHost && !zoomMode && !annotationMode && pad }
     private var canControl: Bool { state.remoteState.grantedInput == true }
     @State private var annotationMode = false
     @State private var keyboardText = ""
@@ -260,37 +268,129 @@ struct RemoteFrameView: View {
     @State private var zoomMode = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 2) {
             frameArea
-            if showControls && state.remoteFrameImage != nil {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        if canControl || state.remoteState.grantedAnnotation == true {
-                            Picker("操作模式", selection: modeSelection) {
-                                if canControl { Text("操作").tag(0) }
-                                if state.remoteState.grantedAnnotation == true { Text("标注").tag(1) }
-                                Text("缩放").tag(2)
-                            }.pickerStyle(.segmented).fixedSize()
+            if showControls {
+                if showKeyboard && canControl && state.remoteFrameImage != nil { keyboardSection }
+                controlStrip
+            } else {
+                Button { showControls = true } label: {
+                    Label("显示工具", systemImage: "chevron.up").font(.caption).frame(maxWidth: .infinity, minHeight: 32)
+                }
+            }
+        }
+        .onAppear {
+            if !canControl { zoomMode = true }
+            #if os(iOS)
+            pad = canControl && !androidHost
+            #endif
+        }
+        .onChange(of: phase) { _, value in if value != .active { releasePointerIfNeeded() } }
+        .onChange(of: canControl) { _, allowed in
+            releasePointerIfNeeded()
+            if !allowed { showKeyboard = false; zoomMode = true }
+        }
+        .onChange(of: state.remoteFrameImage == nil) { _, empty in if empty { releasePointerIfNeeded() } }
+        .onDisappear { releasePointerIfNeeded() }
+    }
+
+    private var controlStrip: some View {
+        HStack(spacing: 6) {
+            Menu {
+                if canControl {
+                    Button("直接触控") { modeSelection.wrappedValue = 0 }
+                    if !androidHost {
+                        Button("鼠标指针") { modeSelection.wrappedValue = 3 }
+                        Button("滚动页面") { modeSelection.wrappedValue = 4 }
+                        Picker("指针速度", selection: $speed) {
+                            Text("慢").tag(0.6)
+                            Text("标准").tag(1.0)
+                            Text("快").tag(1.7)
                         }
-                        if zoomMode {
-                            keyButton("缩小") { applyZoom(zoom / 1.25) }
-                            keyButton("放大") { applyZoom(zoom * 1.25) }
-                            if zoom > 1.01 { keyButton("复位") { resetZoom() } }
-                        } else if canControl && !annotationMode && !androidHost {
-                            keyButton("右键") { sendRightClick() }
-                            keyButton("上滚") { sendWheel(deltaY: 3) }
-                            keyButton("下滚") { sendWheel(deltaY: -3) }
+                        Toggle("显示指针", isOn: $showCursor)
+                    }
+                }
+                if state.remoteState.grantedAnnotation == true {
+                    Button("标注") { modeSelection.wrappedValue = 1 }
+                }
+                Button("缩放和平移") { modeSelection.wrappedValue = 2 }
+                #if os(iOS)
+                Button("横竖屏切换") { rotateScene() }
+                #endif
+                if state.remoteState.grantedClipboard == true {
+                    Button("发送剪贴板") { Task { await state.sendRemoteClipboard() } }
+                }
+                if state.remoteState.grantedFile == true {
+                    Button("发送文件", action: pickFile)
+                }
+            } label: {
+                Label(zoomMode ? "缩放" : annotationMode ? "标注" : scrolling ? "滚动" : mouseMode ? "指针" : "触控",
+                      systemImage: "slider.horizontal.3")
+                    .fixedSize()
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if zoomMode {
+                        keyButton("−") { applyZoom(zoom / 1.25) }
+                        keyButton("适应") { resetZoom() }
+                        keyButton("＋") { applyZoom(zoom * 1.25) }
+                    } else if canControl && !annotationMode && !androidHost {
+                        if mouseMode && !scrolling {
+                            keyButton("左键") { click(1) }
+                            keyButton("右键") { click(2) }
+                            keyButton(dragPointerDown ? "松开" : "拖拽") {
+                                if dragPointerDown { releasePointerIfNeeded() }
+                                else {
+                                    dragPointerDown = true
+                                    state.enqueueRemoteInput(event: pointerEvent("pointerDown", x: lastPointerPoint.x, y: lastPointerPoint.y, button: 1))
+                                }
+                            }
+                            keyButton("双击") { click(1); click(1) }
+                        } else if !scrolling {
+                            keyButton("右键") { click(2) }
                         }
+                        keyButton("上滚") { sendWheel(deltaY: 3) }
+                        keyButton("下滚") { sendWheel(deltaY: -3) }
+                    } else if androidHost && canControl && !annotationMode {
+                        keyButton("返回") { sendSpecialKey("Escape") }
+                        keyButton("主页") { sendSpecialKey("Home") }
+                        keyButton("最近任务") { sendSpecialKey("Recent") }
                     }
                 }
             }
-            if showKeyboard && canControl && state.remoteFrameImage != nil {
-                keyboardSection
+            .disabled(state.remoteFrameImage == nil)
+            if canControl {
+                Button { releasePointerIfNeeded(); showKeyboard.toggle() } label: {
+                    Image(systemName: showKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                        .frame(width: 40, height: 44)
+                }.accessibilityLabel("键盘").disabled(state.remoteFrameImage == nil)
             }
+            Button {
+                releasePointerIfNeeded()
+                showKeyboard = false
+                showControls = false
+            } label: {
+                Image(systemName: "chevron.down").frame(width: 36, height: 44)
+            }.accessibilityLabel("隐藏工具")
         }
-        .onAppear { if !canControl { zoomMode = true } }
-        .onDisappear { releasePointerIfNeeded() }
+        .font(.subheadline)
+        .tint(.white)
+        .padding(.horizontal, 8)
+        .frame(height: 48)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
     }
+
+    #if os(iOS)
+    private func rotateScene() {
+        releasePointerIfNeeded()
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        let landscape = scene.interfaceOrientation.isLandscape
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .portrait : .landscape)) { _ in
+            Task { @MainActor in state.showNotice("当前窗口无法旋转，请检查方向锁定") }
+        }
+    }
+    #endif
 
     private var androidHost: Bool {
         state.peers.first(where: { $0.deviceId == state.remoteState.peerId })?.platform?.lowercased() == "android"
@@ -304,17 +404,20 @@ struct RemoteFrameView: View {
 
     private var modeSelection: Binding<Int> {
         Binding(
-            get: { zoomMode ? 2 : (annotationMode ? 1 : 0) },
+            get: { zoomMode ? 2 : annotationMode ? 1 : scrolling ? 4 : pad ? 3 : 0 },
             set: { value in
                 // 按下未抬就切走操作模式：先补 Up，
                 // 否则对方鼠标卡按下、下一拖也丢 Down。
-                if value != 0 { releasePointerIfNeeded() }
+                releasePointerIfNeeded()
+                pad = value == 3 || value == 4
+                scrolling = value == 4
                 zoomMode = value == 2
                 annotationMode = value == 1
             })
     }
 
     private func releasePointerIfNeeded() {
+        dragOrigin = nil
         guard dragPointerDown else { return }
         dragPointerDown = false
         state.enqueueRemoteInput(event: pointerEvent(
@@ -335,7 +438,7 @@ struct RemoteFrameView: View {
     @ViewBuilder
     private var keyboardSection: some View {
         HStack(spacing: 8) {
-            TextField("输入文字发送到对方", text: $keyboardText)
+            TextField("发送到远端输入框", text: $keyboardText)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { sendKeyboardText() }
             Button("发送") { sendKeyboardText() }
@@ -344,6 +447,13 @@ struct RemoteFrameView: View {
         // 特殊键一行横滚：窄屏/竖屏也不挤成竖排。
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                if !androidHost {
+                    keyButton("复制") { shortcut(67) }
+                    keyButton("粘贴") { shortcut(86) }
+                    keyButton("全选") { shortcut(65) }
+                    keyButton("撤销") { shortcut(90) }
+                    keyButton("切换窗口") { shortcut(0x01000001, cycle: true) }
+                }
                 ForEach(androidHost ? ["Escape"] :
                         ["Return", "Tab", "Escape", "Backspace", "Up", "Down", "Left", "Right"],
                         id: \.self) { key in
@@ -405,7 +515,26 @@ struct RemoteFrameView: View {
                     }
                 }
             }
+            .overlay(alignment: .topLeading) {
+                if mouseMode && showCursor && state.remoteFrameImage != nil {
+                    let offset = viewport.clamped(pan)
+                    Image(systemName: "cursorarrow")
+                        .font(.system(size: 21, weight: .bold))
+                        .foregroundStyle(dragPointerDown ? Color.orange : Color.white)
+                        .shadow(color: .black, radius: 1)
+                        .offset(x: viewport.bounds.width / 2 + offset.width + CGFloat(lastPointerPoint.x - 0.5) * viewport.fitted.width * zoom - 2,
+                                y: viewport.bounds.height / 2 + offset.height + CGFloat(lastPointerPoint.y - 0.5) * viewport.fitted.height * zoom - 2)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
+            #if os(macOS)
+            .onContinuousHover { phase in
+                guard canControl, !zoomMode, !annotationMode, !pad, !dragPointerDown,
+                      case .active(let point) = phase, let p = viewport.normalized(point, pan: pan) else { return }
+                movePointer(Double(p.x), Double(p.y))
+            }
+            #endif
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
@@ -443,9 +572,7 @@ struct RemoteFrameView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
-        .frame(
-            minHeight: frameHeight ?? 80,
-            maxHeight: frameHeight ?? .infinity)
+        .frame(minHeight: 1, maxHeight: .infinity)
     }
 
     /// button 用 Qt::MouseButton 数字（1 左 / 2 右 /
@@ -466,6 +593,10 @@ struct RemoteFrameView: View {
     private func handleDrag(
         _ value: DragGesture.Value, in viewport: RemoteViewport, ended: Bool
     ) {
+        if mouseMode {
+            handlePad(value, in: viewport, ended: ended)
+            return
+        }
         guard canControl || annotationMode,
               let origin = viewport.normalized(value.startLocation, pan: pan),
               let location = viewport.normalized(value.location, pan: pan, continuing: dragPointerDown) else {
@@ -520,13 +651,43 @@ struct RemoteFrameView: View {
             "pointerMove", x: current.x, y: current.y, button: 1))
     }
 
-    private func sendRightClick() {
-        // 同步入队 AppState 串行链：Down 必在 Up 前
-        // 发出，不再每事件独立 Task 乱序。
-        state.enqueueRemoteInput(event: pointerEvent(
-            "pointerDown", x: lastPointerPoint.x, y: lastPointerPoint.y, button: 2))
-        state.enqueueRemoteInput(event: pointerEvent(
-            "pointerUp", x: lastPointerPoint.x, y: lastPointerPoint.y, button: 2))
+    private func movePointer(_ x: Double, _ y: Double) {
+        lastPointerPoint = (min(1, max(0, x)), min(1, max(0, y)))
+        state.enqueueRemoteInput(event: pointerEvent("pointerMove", x: lastPointerPoint.x, y: lastPointerPoint.y, button: dragPointerDown ? 1 : 0))
+    }
+
+    private func handlePad(_ value: DragGesture.Value, in viewport: RemoteViewport, ended: Bool) {
+        guard viewport.fitted.width > 0, viewport.fitted.height > 0 else { return }
+        if dragOrigin == nil {
+            dragOrigin = CGPoint(x: lastPointerPoint.x, y: lastPointerPoint.y)
+            padStarted = value.time
+            scrolled = 0
+        }
+        guard let start = dragOrigin else { return }
+        let delta = value.translation
+        if scrolling {
+            let step = Int(delta.height / 18)
+            if step != scrolled {
+                sendWheel(deltaY: min(8, max(-8, step - scrolled)))
+                scrolled = step
+            }
+        } else if hypot(delta.width, delta.height) > 4 {
+            if ended || value.time.timeIntervalSince(lastDragSent) >= 0.016 {
+                lastDragSent = value.time
+                movePointer(Double(start.x) + Double(delta.width / (viewport.fitted.width * zoom)) * speed,
+                            Double(start.y) + Double(delta.height / (viewport.fitted.height * zoom)) * speed)
+            }
+        } else if ended && !dragPointerDown && lastDragSent < padStarted {
+            click(value.time.timeIntervalSince(padStarted) > 0.45 ? 2 : 1)
+        }
+        if ended { dragOrigin = nil; state.enqueueRemoteInputFlush() }
+    }
+
+    private func click(_ button: Int) {
+        releasePointerIfNeeded()
+        for kind in ["pointerDown", "pointerUp"] {
+            state.enqueueRemoteInput(event: pointerEvent(kind, x: lastPointerPoint.x, y: lastPointerPoint.y, button: button))
+        }
         state.enqueueRemoteInputFlush()
     }
 
@@ -535,6 +696,7 @@ struct RemoteFrameView: View {
     /// "Return" 解析成 0、无映射被丢弃。码值对照
     /// Qt input_inject 的 qtKeyToVk 表。
     private static let specialKeyCodes: [String: Int] = [
+        "Home": 0x01000010, "Recent": 0x01000001,
         "Escape": 0x01000000,
         "Tab": 0x01000001,
         "Backspace": 0x01000003,
@@ -544,6 +706,19 @@ struct RemoteFrameView: View {
         "Right": 0x01000014,
         "Down": 0x01000015,
     ]
+
+    private func shortcut(_ key: Int, cycle: Bool = false) {
+        let platform = state.peers.first { $0.deviceId == state.remoteState.peerId }?.platform?.lowercased()
+        let mac = platform == "macos" || platform == "darwin"
+        let modifier = mac ? 0x01000022 : cycle ? 0x01000023 : 0x01000021
+        for code in [modifier, key] {
+            state.enqueueRemoteInput(event: ["kind": .string("keyDown"), "key": .number(Double(code))])
+        }
+        for code in [key, modifier] {
+            state.enqueueRemoteInput(event: ["kind": .string("keyUp"), "key": .number(Double(code))])
+        }
+        state.enqueueRemoteInputFlush()
+    }
 
     private func sendSpecialKey(_ key: String) {
         guard let code = Self.specialKeyCodes[key] else { return }
@@ -828,7 +1003,7 @@ struct RemoteSessionView: View {
             sessionBackground.ignoresSafeArea()
             GeometryReader { geometry in
                 VStack(spacing: geometry.size.height < 440 ? 4 : 10) {
-                        header
+                        if !isControlling || (toolbarExpanded && !keyboardShown) { header }
                         if isControlling {
                             controllingBody
                         } else if isHost {
@@ -872,59 +1047,9 @@ struct RemoteSessionView: View {
 
     // MARK: - 主控（画面 + 可收起工具栏）
 
-    @ViewBuilder
     private var controllingBody: some View {
-        RemoteFrameView(
-            frameHeight: nil, showKeyboard: keyboardShown, showControls: toolbarExpanded)
-        if toolbarExpanded {
-            toolbar
-        } else {
-            HStack(spacing: 10) {
-                Button {
-                    toolbarExpanded = true
-                } label: {
-                    Label("工具栏", systemImage: "chevron.up")
-                }
-                .buttonStyle(.bordered)
-                Spacer()
-            }
-            .font(.caption)
-        }
-    }
-
-    @ViewBuilder
-    private var toolbar: some View {
-        // 工具栏一行横滚：竖屏窄宽不挤压、不竖排。
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                if state.remoteState.grantedInput == true {
-                    Button { keyboardShown.toggle() } label: {
-                        Label("键盘", systemImage: keyboardShown ? "keyboard.fill" : "keyboard")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(state.remoteFrameImage == nil)
-                }
-                if state.remoteState.grantedClipboard == true || state.remoteState.grantedFile == true {
-                    Menu {
-                        if state.remoteState.grantedClipboard == true {
-                            Button("发送剪贴板文本") { Task { await state.sendRemoteClipboard() } }
-                        }
-                        if peerId != nil && state.remoteState.grantedFile == true {
-                            Button("选择文件") { showingFileImporter = true }
-                        }
-                    } label: { Label("发送", systemImage: "square.and.arrow.up") }
-                }
-                Button {
-                    toolbarExpanded = false
-                    keyboardShown = false
-                } label: {
-                    Label("隐藏工具", systemImage: "chevron.down")
-                }
-                .buttonStyle(.bordered)
-            }
-            .font(.caption)
-            .padding(.vertical, 2)
-        }
+        RemoteFrameView(showKeyboard: $keyboardShown, showControls: $toolbarExpanded,
+                        pickFile: { showingFileImporter = true })
     }
 
     private var disconnectButton: some View {
