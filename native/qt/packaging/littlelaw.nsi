@@ -41,10 +41,10 @@ Unicode True
 ; 传入(CMake install 阶段按 project VERSION 传);默认值与
 ; native/qt/CMakeLists.txt 的 project VERSION 同步维护。
 !ifndef APP_VERSION
-  !define APP_VERSION   "3.1.6"
+  !define APP_VERSION   "3.1.7"
 !endif
 !ifndef APP_VERSION_4
-  !define APP_VERSION_4 "3.1.6.0"
+  !define APP_VERSION_4 "3.1.7.0"
 !endif
 !define APP_PUBLISHER   "LittleLaw"
 !define APP_EXE         "littlelaw-qt.exe"

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 # 正式版定版 3.1.0(四端统一;发版只改这一处,经 LL_APP_VERSION
 # 注入 main/about 与 packaging 脚本读取)。
-project(littlelaw-qt VERSION 3.1.6 LANGUAGES CXX)
+project(littlelaw-qt VERSION 3.1.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
