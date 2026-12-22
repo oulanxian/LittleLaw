@@ -379,6 +379,7 @@ int main(int argc, char *argv[]) {
       ++step;
       if (step >= names.size()) {
         window.saveDemoInvite(QDir(dir).filePath(QStringLiteral("07-invite.png")));
+        window.saveDemoSharing(QDir(dir).filePath(QStringLiteral("08-sharing.png")));
         QApplication::quit();
         return;
       }

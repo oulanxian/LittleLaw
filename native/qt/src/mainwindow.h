@@ -44,6 +44,7 @@ public:
   // 开发自测:等价于协助页点某设备「申请协助」。
   bool selftestRemoteRequest(const QString &deviceName);
   void saveDemoInvite(const QString &path);
+  void saveDemoSharing(const QString &path);
   // 开发自测:自动同意配对请求 / 发现到指定名字设备即发起配对。
   void setAutoAcceptPair(bool on) { autoAcceptPair_ = on; }
   void setSelftestPairName(const QString &name) { selftestPairName_ = name; }
@@ -81,6 +82,7 @@ private:
   // 请求控制,我在邀请弹窗确认后被控;内核无 host 主动邀请
   // 方法,不假装有)。
   void remoteRequest(Device d, bool viewOnly = false);
+  void sendRemoteRequest(Device d, const QJsonObject &params);
   void remoteInviteControl(const Device &d);
   void remoteRespond(bool accept, const QString &requestKey, bool input = false,
                      bool clipboard = false, bool file = false);

@@ -738,17 +738,16 @@ class EngineRepository(context: Context) {
                 }
                 "remoteRejected" -> {
                     _remoteAlert.value = null
-                    val reason = event.optString("message")
-                        .ifEmpty { event.optString("reason") }
-                    appendRemoteLog(
-                        "对方拒绝了协助请求" +
-                            if (reason.isEmpty()) "" else ":$reason",
-                    )
-                    showNotice(when (event.optString("reason")) {
+                    val message = when (event.optString("reason")) {
                         "busy" -> "对方正在协助中，请稍后再试"
-                        "timeout" -> "申请已过期，对方未及时确认"
+                        "timeout" -> "连接申请已过期"
+                        "unattended_disabled" -> "对方尚未为这台设备授权密钥访问"
+                        "password_incorrect", "password_required" -> "密钥不正确，请检查后重试"
+                        "rate_limited" -> "请求过于频繁，请稍后再试"
                         else -> "对方拒绝了协助请求"
-                    })
+                    }
+                    appendRemoteLog(message)
+                    showNotice(message)
                     relevant = true
                 }
                 "remoteEnded", "remoteRequestExpired" -> {
@@ -1592,18 +1591,14 @@ class EngineRepository(context: Context) {
                     webrtc.handleCallOutcome(outcome)
                     val routed = outcome.optBoolean("transportRouted", true)
                     val queued = outcome.optInt("queuedSignals")
-                    appendRemoteLog(
-                        if (routed) "申请已发出，等待对方确认"
-                        else "中转未连接,请求控制信令已排队($queued 条),连上后自动发出",
-                    )
+                    val status = when {
+                        !routed -> "中转未连接，申请已排队（" + queued + "）"
+                        accessKey.isNotEmpty() -> "正在验证预授权密钥"
+                        else -> "申请已发出，等待对方确认"
+                    }
+                    appendRemoteLog(status)
                     refreshInternal()
-                    showNotice(
-                        if (routed) {
-                            "已向 ${peer.displayName} 申请$action，等待对方确认"
-                        } else {
-                            "中转未连接，申请暂时排队"
-                        },
-                    )
+                    if (!routed) showNotice(status)
                 },
                 onFailure = {
                     appendRemoteLog("请求控制失败:${it.message};信令未发出")

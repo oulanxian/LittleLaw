@@ -574,18 +574,15 @@ void MainWindow::pollEvents() {
                  type == QStringLiteral("rejected")) {
         remoteState_ = RemoteState::Idle;
         screenCapture_->stop();
-        const QString reason = e.value("message").toString().isEmpty()
-                                   ? e.value("reason").toString()
-                                   : e.value("message").toString();
-        remoteLog(QStringLiteral("对方拒绝了协助请求%1")
-                      .arg(reason.isEmpty()
-                               ? QString()
-                               : QStringLiteral(":%1").arg(reason)));
-        note = e.value("reason").toString() == QStringLiteral("timeout")
-                   ? QStringLiteral("对方未及时确认，申请已过期")
-               : e.value("reason").toString() == QStringLiteral("busy")
-                   ? QStringLiteral("对方正在协助中，请稍后再试")
-                   : QStringLiteral("对方拒绝了协助请求");
+        const QString reason = e.value("reason").toString();
+        note = reason == "timeout" ? QStringLiteral("连接申请已过期")
+             : reason == "busy" ? QStringLiteral("对方正在协助中，请稍后再试")
+             : reason == "unattended_disabled" ? QStringLiteral("对方尚未为这台设备授权密钥访问")
+             : reason == "password_incorrect" || reason == "password_required"
+               ? QStringLiteral("密钥不正确，请检查后重试")
+             : reason == "rate_limited" ? QStringLiteral("请求过于频繁，请稍后再试")
+             : QStringLiteral("对方拒绝了协助请求");
+        remoteLog(note);
       } else if (type == QStringLiteral("remoteEnded") ||
                  type == QStringLiteral("ended") ||
                  type == QStringLiteral("remoteRequestExpired")) {
@@ -3820,6 +3817,14 @@ void MainWindow::remoteRequest(Device d, bool viewOnly) {
     params.insert("password", key.text());
     key.clear();
   }
+  sendRemoteRequest(d, params);
+}
+
+void MainWindow::sendRemoteRequest(Device d, const QJsonObject &params) {
+  if (!realMode() || remoteState_ != RemoteState::Idle) return;
+  const bool viewOnly = !params.value("permissions").toObject().value("input").toBool();
+  const bool trusted = params.value("mode").toString() == QStringLiteral("unattended");
+  setProperty("verifyingAccessKey", trusted);
   assistTargetId_ = d.deviceId;
   remotePeerId_ = d.deviceId;
   remotePeerName_ = d.name;
@@ -3843,13 +3848,14 @@ void MainWindow::remoteRequest(Device d, bool viewOnly) {
   remoteState_ = RemoteState::Requesting;
   remoteRole_ = QStringLiteral("controller");
   const bool routed = outcome.value("transportRouted").toBool(true);
-  remoteLog(routed ? QStringLiteral("申请已发出，等待对方确认")
-                   : QStringLiteral("中转未连接，申请暂时排队"));
+  remoteLog(!routed ? QStringLiteral("中转未连接，申请暂时排队")
+                    : trusted ? QStringLiteral("正在验证预授权密钥") : QStringLiteral("申请已发出，等待对方确认"));
   refreshAll();
   showPage(4);
   showRemoteWindow();
-  hint(routed ? QStringLiteral("已向 %1 申请%2，等待对方确认").arg(d.name, action)
-              : QStringLiteral("中转未连接，申请暂时排队"));
+  hint(!routed ? QStringLiteral("中转未连接，申请暂时排队")
+               : trusted ? QStringLiteral("正在验证预授权密钥")
+               : QStringLiteral("已向 %1 申请%2，等待对方确认").arg(d.name, action));
 }
 
 void MainWindow::remoteInviteControl(const Device &d) {
@@ -4024,8 +4030,10 @@ bool MainWindow::selftestRemoteRequest(const QString &deviceName) {
   showPage(4);
   for (const Device &d : devices_) {
     if (d.name == deviceName) {
-      remoteRequest(d);
-      return true; // 已真调用;成败看状态日志/提示
+      // Command-line smoke tests have no operator to dismiss a modal picker.
+      sendRemoteRequest(d, {{"peerId", d.deviceId}, {"reason", QStringLiteral("申请查看屏幕")},
+                            {"permissions", remotePermissions(false, false, false)}});
+      return remoteState_ == RemoteState::Requesting;
     }
   }
   hint(QStringLiteral("自测远控:找不到设备 %1").arg(deviceName));

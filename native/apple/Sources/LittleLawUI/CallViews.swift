@@ -1443,17 +1443,17 @@ struct RemoteSessionView: View {
     private var waitingStatus: some View {
         VStack(spacing: 12) {
             ProgressView()
-            Text("已发出协助邀请，等待对方在设备上点「允许」")
+            Text(state.verifyingAccessKey ? "正在验证预授权密钥" : "已发出协助邀请，等待对方允许")
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
             if state.remoteState.queuedSignals > 0
                 || !state.remoteState.transportRouted {
-                Text("邀请信令排队中（中转未连接），对方现在收不到；连上后自动发出。60 秒无人授权将自动撤回并提示")
+                Text("中转未连接，正在等待网络恢复。")
                     .font(.footnote)
                     .foregroundStyle(.orange)
                     .multilineTextAlignment(.center)
             } else {
-                Text("对方设备会全局弹窗提示；60 秒无人授权将自动撤回并提示原因")
+                Text(state.verifyingAccessKey ? "仅在对方已为此设备预授权时直接连接。" : "对方可以在确认时调整权限。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1507,7 +1507,7 @@ struct RemoteSessionView: View {
                 ? "被控中 · 对方正在查看你的屏幕"
                 : "被控中 · 画面未共享"
         }
-        if isWaiting { return "等待对方授权…" }
+        if isWaiting { return "等待连接授权…" }
         return "未连接"
     }
 

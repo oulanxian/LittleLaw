@@ -715,7 +715,7 @@ internal fun RemoteScreen(
             }
             remote?.state == "requesting" -> {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    Text("等待对方确认共享屏幕，可先收起窗口")
+                    Text("正在等待连接授权，可先收起窗口")
                 }
             }
             else -> {

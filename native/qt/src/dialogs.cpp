@@ -1177,6 +1177,22 @@ void MainWindow::saveDemoInvite(const QString &path) {
   preview->close();
 }
 
+void MainWindow::saveDemoSharing(const QString &path) {
+  if (!demoMode_ || remoteWindow_ || remoteState_ != RemoteState::Idle) return;
+  remoteState_ = RemoteState::Active;
+  remotePeerName_ = QStringLiteral("iPhone · 演示");
+  remoteRole_ = QStringLiteral("host");
+  grantedInput_ = true;
+  showRemoteWindow();
+  remoteState_ = RemoteState::Idle;
+  if (remoteWindow_) {
+    remoteWindow_->grab().save(path);
+    remoteWindow_->close();
+  }
+  grantedInput_ = false;
+  remoteRole_.clear();
+}
+
 void MainWindow::showRemoteInvite(const QJsonObject &event) {
   const QString peerId = event.value("peerId").toString();
   const auto key = event.value("requestKey").toString();
@@ -1245,6 +1261,7 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
   }
   const QString reason = event.value("reason").toString();
   if (!reason.isEmpty() && !reason.startsWith(QStringLiteral("请求控制")) &&
+      reason != QStringLiteral("申请共享屏幕") &&
       reason != QStringLiteral("申请操作你的设备") &&
       reason != QStringLiteral("申请仅查看你的屏幕")) {
     auto *why = muted(reason.left(120), 12);
@@ -1624,8 +1641,10 @@ void MainWindow::showRemoteWindow() {
                     : !control ? QStringLiteral("仅查看")
                     : pause->isChecked() ? QStringLiteral("操作已暂停") : QStringLiteral("可操作"));
       if (!active) {
-        canvas->setNote(QStringLiteral("等待对方确认共享屏幕"));
-        info->setText(QStringLiteral("对方确认前无法查看画面或操作设备"));
+        const bool trusted = property("verifyingAccessKey").toBool();
+        canvas->setNote(trusted ? QStringLiteral("正在验证预授权密钥") : QStringLiteral("等待对方确认共享屏幕"));
+        info->setText(trusted ? QStringLiteral("仅在对方已为此设备预授权时直接连接")
+                              : QStringLiteral("对方确认前无法查看画面或操作设备"));
         return;
       }
       if (!webrtcRemoteFrame_.isNull()) {
@@ -1675,7 +1694,8 @@ void MainWindow::showRemoteWindow() {
                                       grantedClipboard_ ? QStringLiteral("允许剪贴板") : QStringLiteral("禁止剪贴板"),
                                       grantedFile_ ? QStringLiteral("允许文件") : QStringLiteral("禁止文件")}
                                    .join(QStringLiteral("  ·  ")));
-      info->setText(screenCapture_->status() + QStringLiteral("  ") + webrtc_->remoteStatus());
+      info->setText(demoMode_ ? QStringLiteral("演示 · 未共享实际画面")
+                              : screenCapture_->status() + QStringLiteral("  ") + webrtc_->remoteStatus());
       anchor();
     };
     update();

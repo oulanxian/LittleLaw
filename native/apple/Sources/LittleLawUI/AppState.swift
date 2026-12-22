@@ -326,6 +326,7 @@ public final class AppState: ObservableObject {
     @Published public var remoteSessionPresented = false
     /// 远控会话开始时刻（界面计时；idle 时 nil）。
     @Published public private(set) var remoteSessionSince: Date?
+    @Published private(set) var verifyingAccessKey = false
     /// 远控画质/帧率选择（工具栏；本机被控时作用于
     /// 采集与 H264 硬编档位）。
     @Published public private(set) var remoteMediaWidth = 1280
@@ -2255,6 +2256,7 @@ public final class AppState: ObservableObject {
         remoteInputLogged = false
         appendRemoteLog("向 \(peer.displayName) 发起协助申请（\(linkText(peerId: peer.deviceId))）")
         do {
+            verifyingAccessKey = !unattendedPassword.isEmpty
             let screenOnly = viewOnly || peer.viewOnlyHost
             let permissions = RemotePermissions(input: !screenOnly,
                 clipboard: !peer.viewOnlyHost && clipboard, file: !peer.viewOnlyHost && file)
@@ -2264,15 +2266,10 @@ public final class AppState: ObservableObject {
                 reason: "申请共享屏幕")
             let routed = outcome["transportRouted"]?.boolValue ?? true
             let queued = outcome["queuedSignals"]?.intValue ?? 0
-            appendRemoteLog(routed
-                ? "申请已发出，等待对方授权"
-                : "中转未连接，申请信令已排队（\(queued) 条），连上后自动发出")
+            appendRemoteLog(!routed ? "中转未连接，申请已排队（\(queued) 条）"
+                : verifyingAccessKey ? "正在验证预授权密钥" : "申请已发出，等待对方授权")
             remoteSessionPresented = true
             await refresh()
-            showNotice(routed
-                ? "已向 \(peer.displayName) 发出协助申请，等待对方授权"
-                : "协助申请已排队：中转未连接，连上后自动发出（对方现在收不到邀请）",
-                seconds: routed ? 4 : 7)
         } catch {
             appendRemoteLog(failureText("协助申请", error) + "；信令未发出")
             await refresh()
@@ -3208,8 +3205,18 @@ public final class AppState: ObservableObject {
             appendRemoteLog("对方已接受协助，会话进行中")
             await refresh()
         case "remoteRejected":
-            appendRemoteLog("对方拒绝了协助请求")
+            let message: String
+            switch event.payload["reason"]?.stringValue {
+            case "unattended_disabled": message = "对方尚未为这台设备授权密钥访问"
+            case "password_incorrect", "password_required": message = "密钥不正确，请检查后重试"
+            case "rate_limited": message = "请求过于频繁，请稍后再试"
+            case "busy": message = "对方正在协助中，请稍后再试"
+            case "timeout": message = "连接申请已过期"
+            default: message = "对方拒绝了协助请求"
+            }
+            appendRemoteLog(message)
             await refresh()
+            showNotice(message)
         case "remoteEnded", "remoteRequestExpired":
             let message = event.payload["message"]?.stringValue ?? ""
             appendRemoteLog("协助会话已结束\(message.isEmpty ? "" : "：\(message)")")
