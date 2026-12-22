@@ -37,6 +37,66 @@ import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SupportAgent
+import androidx.compose.material.icons.outlined.SpaceDashboard
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Smartphone
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Pin
+import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.MarkChatUnread
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.GroupAdd
+import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.QrCode2
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Api
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.AudioFile
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.VpnKey
+import androidx.compose.material.icons.outlined.Monitor
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Mouse
+import androidx.compose.material.icons.outlined.ScreenShare
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.SignalCellularAlt
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.Laptop
+import androidx.compose.material.icons.outlined.Tablet
+import androidx.compose.material.icons.outlined.Watch
+import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -100,6 +160,7 @@ fun EmptyState(text: String, actionLabel: String? = null, onAction: (() -> Unit)
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        IconTile(Icons.Outlined.Info, size = 48, seed = text)
         Text(text, style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (actionLabel != null && onAction != null) {
@@ -110,13 +171,16 @@ fun EmptyState(text: String, actionLabel: String? = null, onAction: (() -> Unit)
 
 @Composable
 private fun SectionTitle(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 24.dp, bottom = 10.dp),
-    )
+    Row(
+        modifier = Modifier.padding(top = 24.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(width = 4.dp, height = 16.dp)
+            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp)))
+        Spacer(Modifier.width(8.dp))
+        Text(text, style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold)
+    }
 }
 
 @Composable
@@ -209,6 +273,7 @@ fun WorkbenchScreen(
 ) {
     val ambience = LocalSkinAmbience.current
     PageColumn {
+        PageHeader(Icons.Outlined.SpaceDashboard, "工作台", "设备、消息与协助总览")
         // 个人卡:玻璃面 + 皮肤氛围色薄染(只染氛围,不染控件)。
         Box(
             modifier = Modifier.fillMaxWidth()
@@ -222,6 +287,11 @@ fun WorkbenchScreen(
                 modifier = Modifier.fillMaxWidth().padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Avatar(
+                    (state as? EngineState.Ready)?.self?.deviceName ?: "我",
+                    size = 52,
+                )
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     when (state) {
                         is EngineState.Ready -> {
@@ -332,12 +402,12 @@ fun WorkbenchScreen(
         SectionTitle("快捷动作")
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            QuickAction(Icons.Outlined.QrCodeScanner, "扫码配对") { onScanPair(false) }
-            QuickAction(Icons.Outlined.UploadFile, "发文件", onOpenFiles)
-            QuickAction(Icons.Outlined.ContentPaste, "剪贴板", onOpenDevices)
-            QuickAction(Icons.Outlined.SupportAgent, "远程协助", onOpenAssist)
+            QuickAction(Icons.Outlined.QrCodeScanner, "扫码配对", Modifier.weight(1f)) { onScanPair(false) }
+            QuickAction(Icons.Outlined.UploadFile, "发文件", Modifier.weight(1f), onOpenFiles)
+            QuickAction(Icons.Outlined.ContentPaste, "剪贴板", Modifier.weight(1f), onOpenDevices)
+            QuickAction(Icons.Outlined.SupportAgent, "远程协助", Modifier.weight(1f), onOpenAssist)
         }
 
         SectionTitle("我的设备")
@@ -375,29 +445,43 @@ fun WorkbenchScreen(
 }
 
 @Composable
-private fun QuickAction(icon: ImageVector, label: String, onClick: () -> Unit) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.clickable(onClick = onClick).padding(8.dp),
-    ) {
-        Icon(icon, contentDescription = label, modifier = Modifier.size(24.dp))
-        Spacer(Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall)
-    }
+private fun QuickAction(icon: ImageVector, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    ActionTile(icon, label, modifier, onClick)
 }
 
 @Composable
 private fun ListRow(title: String, subtitle: String, onClick: (() -> Unit)? = null) {
-    Column(
-        modifier = Modifier.fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(vertical = 10.dp),
-    ) {
-        Text(title, style = MaterialTheme.typography.bodyLarge)
-        Text(subtitle, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val icon = when {
+        "配对" in title -> Icons.Outlined.PersonAdd
+        "未读" in title || "消息" in title -> Icons.Outlined.ChatBubbleOutline
+        "剪贴板" in title -> Icons.Outlined.ContentPaste
+        "协助" in title -> Icons.Outlined.SupportAgent
+        "通话" in title -> Icons.Outlined.Videocam
+        "连接" in title || "链路" in title -> Icons.Outlined.Link
+        "平台" in title || "型号" in title -> Icons.Outlined.Devices
+        "地址" in title -> Icons.Outlined.Lan
+        "最近在线" in title || "配对时间" in title -> Icons.Outlined.Schedule
+        "安全码" in title -> Icons.Outlined.Pin
+        "指纹" in title -> Icons.Outlined.Fingerprint
+        "加密" in title -> Icons.Outlined.Lock
+        "发现" in title -> Icons.Outlined.Wifi
+        "权限" in title -> Icons.Outlined.VpnKey
+        "无障碍" in title -> Icons.Outlined.Settings
+        "临时" in title -> Icons.Outlined.Schedule
+        "历史" in title || "记录" in title -> Icons.Outlined.History
+        "备份" in title -> Icons.Outlined.Backup
+        "通知" in title -> Icons.Outlined.Notifications
+        "皮肤" in title -> Icons.Outlined.Palette
+        "API" in title -> Icons.Outlined.Api
+        "关于" in title -> Icons.Outlined.Info
+        "保险库" in title -> Icons.Outlined.Lock
+        "传输" in title || "中继" in title || "在线" in title -> Icons.Outlined.Hub
+        "端口" in title -> Icons.Outlined.Lan
+        "占用" in title || "目录" in title -> Icons.Outlined.FolderOpen
+        "设备" in title -> Icons.Outlined.Devices
+        else -> Icons.Outlined.Description
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    CardRow(icon, title, subtitle, onClick)
 }
 
 @Composable
@@ -406,13 +490,24 @@ private fun ConversationRow(
     state: EngineState.Ready,
     onClick: () -> Unit,
 ) {
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Avatar(item.name, online = if (item.isGroup) null else
+            state.peers.firstOrNull { it.deviceId == item.peerId }?.online)
+        Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(item.name, style = MaterialTheme.typography.bodyLarge)
+            Text(item.name, style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium)
             Text(
                 item.preview.ifEmpty { "还没有消息" },
                 style = MaterialTheme.typography.bodySmall,
@@ -448,7 +543,7 @@ private fun ConversationRow(
             }
         }
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    }
 }
 
 // ---------------------------------------------------------------- 设备
@@ -461,22 +556,14 @@ fun DevicesScreen(
     onScanPair: (Boolean) -> Unit,
 ) {
     PageColumn {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("设备", style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold)
+        PageHeader(Icons.Outlined.Devices, "设备", "已配对与局域网发现") {
             OutlinedButton(onClick = { repository.rescanDiscovery() }) {
-                Text("重新发现")
+                IconLabel(Icons.Outlined.Refresh, "重新发现")
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = { onScanPair(false) }) { Text("扫码配对") }
-            OutlinedButton(onClick = { onScanPair(true) }) {
-                Text("我的二维码")
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ActionTile(Icons.Outlined.QrCodeScanner, "扫码配对", Modifier.weight(1f)) { onScanPair(false) }
+            ActionTile(Icons.Outlined.QrCode2, "我的二维码", Modifier.weight(1f)) { onScanPair(true) }
         }
         Text(
             "发消息、传文件、剪贴板、远程协助都在设备面板内完成",
@@ -582,26 +669,35 @@ fun DevicesScreen(
 
 @Composable
 private fun PeerRow(peer: PeerInfo, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(peer.displayName, style = MaterialTheme.typography.bodyLarge)
-            val sub = listOf(
-                peer.deviceModel.ifEmpty { peer.platform },
-                if (peer.online) "" else "最近在线 ${formatRelativeMs(peer.lastSeenMs)}",
-            ).filter { it.isNotEmpty() }.joinToString(" · ")
-            Text(
-                sub.ifEmpty { "已配对" },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        Row(Modifier.fillMaxWidth().padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Avatar(peer.displayName, online = peer.online)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(peer.displayName, style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium)
+                val sub = listOf(
+                    peer.deviceModel.ifEmpty { peer.platform },
+                    if (peer.online) "在线" else "最近在线 ${formatRelativeMs(peer.lastSeenMs)}",
+                ).filter { it.isNotEmpty() }.joinToString(" · ")
+                Text(sub.ifEmpty { "已配对" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            RouteBadge(peer)
+            Icon(Icons.Outlined.ChevronRight, contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp))
         }
-        RouteBadge(peer)
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
 }
 
 /** 设备协作面板:发消息/传文件/剪贴板/协助/连接详情/解除配对。 */
@@ -624,9 +720,9 @@ fun DeviceDetailScreen(
 
     PageColumn {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("‹ 返回", modifier = Modifier.clickable(onClick = onBack)
-                .padding(end = 12.dp),
-                color = MaterialTheme.colorScheme.primary)
+            Icon(Icons.Outlined.ArrowBack, contentDescription = "返回",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp))
             Text(current.displayName, style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f))
@@ -736,21 +832,16 @@ fun MessagesScreen(
     var searchError by remember { mutableStateOf<String?>(null) }
     var showCreateGroup by remember { mutableStateOf(false) }
     PageColumn {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("消息", style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold)
+        PageHeader(Icons.Outlined.ChatBubbleOutline, "消息", "端到端加密会话") {
             OutlinedButton(onClick = { showCreateGroup = true }) {
-                Text("建群")
+                IconLabel(Icons.Outlined.GroupAdd, "建群")
             }
         }
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
             label = { Text("搜索消息") },
+            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
         )
@@ -969,9 +1060,9 @@ fun ChatScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("‹ 返回", modifier = Modifier.clickable(onClick = onBack)
-                .padding(end = 12.dp),
-                color = MaterialTheme.colorScheme.primary)
+            Icon(Icons.Outlined.ArrowBack, contentDescription = "返回",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp))
             Text(conversation.name, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold)
             if (!conversation.isGroup) {
@@ -1485,8 +1576,7 @@ fun FilesScreen(
         return
     }
     PageColumn {
-        Text("文件", style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold)
+        PageHeader(Icons.Outlined.FolderOpen, "文件", "传输任务与文件往来")
         when (state) {
             is EngineState.Ready -> {
                 val active = state.fileMessages.filter { it.fileState != 3 }
@@ -1591,14 +1681,32 @@ private fun FileRow(
     onClick: () -> Unit,
 ) {
     val received = message.senderId != state.self.deviceId
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (message.isMedia()) {
             MediaThumbnail(message, Modifier.size(52.dp))
+        } else {
+            IconTile(
+                when {
+                    message.fileName.endsWith(".zip", true) ||
+                        message.fileName.endsWith(".tar", true) -> Icons.Outlined.Archive
+                    message.fileName.endsWith(".mp3", true) ||
+                        message.fileName.endsWith(".wav", true) -> Icons.Outlined.AudioFile
+                    else -> Icons.Outlined.Description
+                },
+                size = 48, seed = message.fileName,
+            )
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -1626,7 +1734,7 @@ private fun FileRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    }
 }
 
 @Composable
@@ -1640,9 +1748,9 @@ private fun FileDetailScreen(
     val context = LocalContext.current
     PageColumn {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("‹ 返回", modifier = Modifier.clickable(onClick = onBack)
-                .padding(end = 12.dp),
-                color = MaterialTheme.colorScheme.primary)
+            Icon(Icons.Outlined.ArrowBack, contentDescription = "返回",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp))
             Text(
                 message.fileName.ifEmpty { "文件" },
                 style = MaterialTheme.typography.titleLarge,
@@ -1808,10 +1916,8 @@ fun AssistScreen(
     val log = ready?.remoteLog.orEmpty()
     val gateLog = RemoteSessionController.gate.operationLog
     PageColumn {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("‹ 返回") }
-            Text("远程协助", style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold)
+        PageHeader(Icons.Outlined.SupportAgent, "远程协助", "请求控制或邀请对方帮我") {
+            TextButton(onClick = onBack) { IconLabel(Icons.Outlined.ArrowBack, "返回") }
         }
         Spacer(Modifier.height(12.dp))
         when {
@@ -2152,8 +2258,7 @@ fun SettingsScreen(
     var applying by remember { mutableStateOf(false) }
 
     PageColumn {
-        Text("设置", style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold)
+        PageHeader(Icons.Outlined.Settings, "设置", "身份、网络与备份")
 
         SectionTitle("身份")
         when (state) {
@@ -2560,16 +2665,33 @@ private fun SettingsSwitchRow(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            IconTile(when {
+                "剪贴板" in title -> Icons.Outlined.ContentPaste
+                "文件" in title -> Icons.Outlined.FolderOpen
+                "屏幕" in title -> Icons.Outlined.ScreenShare
+                "操作" in title -> Icons.Outlined.Mouse
+                "通知" in title || "提醒" in title -> Icons.Outlined.Notifications
+                "保活" in title -> Icons.Outlined.Hub
+                "发现" in title -> Icons.Outlined.Wifi
+                else -> Icons.Outlined.Settings
+            }, seed = title)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
 }

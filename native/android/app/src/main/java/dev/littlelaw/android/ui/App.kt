@@ -15,6 +15,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material.icons.outlined.SpaceDashboard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -67,7 +68,7 @@ enum class Destination(val label: String, val icon: ImageVector?, val inBottomBa
     DEVICES("设备", Icons.Outlined.Devices, true),
     MESSAGES("消息", Icons.Outlined.ChatBubbleOutline, true),
     FILES("文件", Icons.Outlined.FolderOpen, true),
-    ASSIST("协助", null, false),
+    ASSIST("协助", Icons.Outlined.SupportAgent, true),
     SETTINGS("设置", Icons.Outlined.Settings, true),
 }
 

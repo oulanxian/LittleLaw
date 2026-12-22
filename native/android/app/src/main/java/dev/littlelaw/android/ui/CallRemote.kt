@@ -35,6 +35,23 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PanTool
+import androidx.compose.material.icons.outlined.ZoomIn
+import androidx.compose.material.icons.outlined.ZoomOut
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.SwipeVertical
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Mouse
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.CropFree
+import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.Monitor
+import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.FitScreen
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -587,22 +604,37 @@ internal fun RemoteScreen(
         when {
             // ---- 主控:画面 + 工具栏 ----
             remote?.state == "active" && isController && peerId.isNotEmpty() -> {
-                Box(Modifier.weight(1f)) { RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom,
-                    { zoom = it }, Modifier.fillMaxSize(), cursorDp) }
+                Box(Modifier.weight(1f)) {
+                RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom,
+                    { zoom = it }, Modifier.fillMaxSize(), cursorDp)
+                // 悬浮工具层:叠在画面上,不挤压/不改变画面尺寸(ToDesk 式)。
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                 if (!expanded) {
-                    TextButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
-                        Text("显示工具  ⌃")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        ToolBtn(Icons.Outlined.Build, "工具", true) { expanded = true }
                     }
                 } else {
                     if (typing && enabled) {
-                        RemoteKeyboard(androidHost, mac, compactKeyboard, { typing = false }) { repository.remoteSendInput(peerId, it) }
+                        Column(Modifier.fillMaxWidth()
+                            .background(Color(0xE61C1F26), RoundedCornerShape(16.dp))
+                            .padding(10.dp)) {
+                            RemoteKeyboard(androidHost, mac, compactKeyboard, { typing = false }) { repository.remoteSendInput(peerId, it) }
+                        }
                     }
-                    if (!compactKeyboard || !enabled) Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
-                        RoundedCornerShape(16.dp)), verticalAlignment = Alignment.CenterVertically) {
+                    if (!compactKeyboard || !enabled) Row(Modifier.fillMaxWidth()
+                        .background(Color(0xE61C1F26), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
                         Box {
-                            TextButton(onClick = { tools = true }) {
-                                Text(if (!remote.permInput) "画面" else mode.title + " ▾")
-                            }
+                            ToolBtn(
+                                if (!remote.permInput) Icons.Outlined.Monitor else mode.icon,
+                                if (!remote.permInput) "屏幕" else mode.title,
+                                true,
+                            ) { tools = true }
                             DropdownMenu(expanded = tools, onDismissRequest = { tools = false }) {
                                 if (remote.permInput) {
                                     TouchMode.entries.filter { !androidHost || it == TouchMode.Direct || it == TouchMode.Zoom }.forEach { item ->
@@ -659,31 +691,34 @@ internal fun RemoteScreen(
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
                             when {
                                 !remote.permInput || mode == TouchMode.Zoom -> {
-                                    TextButton(onClick = { zoom = (zoom / 1.25f).coerceAtLeast(1f) }) { Text("缩小") }
-                                    TextButton(onClick = { zoom = 1f }) { Text("适应") }
-                                    TextButton(onClick = { zoom = (zoom * 1.25f).coerceAtMost(5f) }) { Text("放大") }
+                                    ToolBtn(Icons.Outlined.ZoomOut, "缩小") { zoom = (zoom / 1.25f).coerceAtLeast(1f) }
+                                    ToolBtn(Icons.Outlined.FitScreen, "适应") { zoom = 1f }
+                                    ToolBtn(Icons.Outlined.ZoomIn, "放大") { zoom = (zoom * 1.25f).coerceAtMost(5f) }
                                 }
-                                paused -> TextButton(onClick = { paused = false }) { Text("恢复操作") }
+                                paused -> ToolBtn(Icons.Outlined.PlayArrow, "恢复") { paused = false }
                                 enabled && androidHost -> listOf("返回" to 0, "主页" to 16, "最近任务" to 1).forEach { (name, code) ->
                                     TextButton(onClick = { mouse.keys(0x01000000 + code) }) { Text(name) }
                                 }
                                 enabled && mode == TouchMode.Pad -> {
-                                    TextButton(onClick = { mouse.click(1) }) { Text("左键") }
-                                    TextButton(onClick = { mouse.click(2) }) { Text("右键") }
-                                    TextButton(onClick = { mouse.toggleDrag() }) { Text(if (mouse.held) "松开" else "拖拽") }
-                                    TextButton(onClick = { repeat(2) { mouse.click(1) } }) { Text("双击") }
+                                    ToolBtn(Icons.Outlined.Mouse, "左键") { mouse.click(1) }
+                                    ToolBtn(Icons.Outlined.Mouse, "右键") { mouse.click(2) }
+                                    ToolBtn(Icons.Outlined.PanTool, if (mouse.held) "松开" else "拖拽", mouse.held) { mouse.toggleDrag() }
+                                    ToolBtn(Icons.Outlined.TouchApp, "双击") { repeat(2) { mouse.click(1) } }
                                 }
                                 enabled -> {
-                                    TextButton(onClick = { mouse.wheel(3) }) { Text("上滚") }
-                                    TextButton(onClick = { mouse.wheel(-3) }) { Text("下滚") }
+                                    ToolBtn(Icons.Outlined.KeyboardArrowUp, "上滚") { mouse.wheel(3) }
+                                    ToolBtn(Icons.Outlined.KeyboardArrowDown, "下滚") { mouse.wheel(-3) }
                                 }
                             }
                         }
-                        if (remote.permInput) TextButton(enabled = enabled, onClick = {
-                            mouse.release(); typing = !typing
-                        }) { Text(if (typing) "关闭" else "键盘") }
-                        TextButton(onClick = { expanded = false; typing = false }) { Text("隐藏") }
+                        if (remote.permInput) ToolBtn(Icons.Outlined.Keyboard,
+                            if (typing) "关闭" else "键盘", typing) {
+                            if (enabled) { mouse.release(); typing = !typing }
+                        }
+                        ToolBtn(Icons.Outlined.KeyboardArrowDown, "隐藏") { expanded = false; typing = false }
                     }
+                }
+                }
                 }
             }
             // ---- 被控:状态 + 权限 + 共享/断开 ----
@@ -946,11 +981,28 @@ private fun RemoteCanvas(
     }
 }
 
-private enum class TouchMode(val title: String, val hint: String) {
-    Direct("触控", "触控 · 直接点击或拖动"),
-    Pad("指针", "指针 · 滑动移动，双指滚动或右键"),
-    Scroll("滚动", "滚动 · 上下滑动页面"),
-    Zoom("画面", "画面 · 双指缩放，拖动平移"),
+private enum class TouchMode(val title: String, val hint: String, val icon: ImageVector) {
+    Direct("触控", "触控 · 直接点击或拖动", Icons.Outlined.TouchApp),
+    Pad("指针", "指针 · 滑动移动，双指滚动或右键", Icons.Outlined.Mouse),
+    Scroll("滚动", "滚动 · 上下滑动页面", Icons.Outlined.SwipeVertical),
+    Zoom("画面", "画面 · 双指缩放，拖动平移", Icons.Outlined.CropFree),
+}
+
+/** 悬浮工具栏图标按钮:图标+小字,选中蓝底。 */
+@Composable
+private fun ToolBtn(icon: ImageVector, label: String, active: Boolean = false, onClick: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.clickable(onClick = onClick)
+            .background(if (active) Color(0xFF2F6FED) else Color.Transparent,
+                RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        androidx.compose.material3.Icon(icon, contentDescription = label,
+            tint = Color.White, modifier = Modifier.size(22.dp))
+        Text(label, color = Color.White,
+            style = MaterialTheme.typography.labelSmall)
+    }
 }
 
 private class RemoteMouse(val send: (JSONObject) -> Unit) {
