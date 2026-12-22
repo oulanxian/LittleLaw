@@ -347,24 +347,7 @@ struct RemoteFrameView: View {
                     Button("标注") { modeSelection.wrappedValue = 1 }
                 }
                 Button("缩放和平移") { modeSelection.wrappedValue = 2 }
-                Menu("画质 \(qualityHeight)p") {
-                    ForEach([480, 720, 1080, 1440], id: \.self) { height in
-                        Button("\(height)p") { requestQuality(width: height * 16 / 9, height: height, fps: qualityFps) }
-                    }
-                }
-                Menu("帧率 \(qualityFps)fps") {
-                    ForEach([15,30,60], id: \.self) { fps in
-                        Button("\(fps)fps") { requestQuality(width: qualityHeight*16/9, height: qualityHeight, fps: fps) }
-                    }
-                }
-                Menu("显示器") {
-                    ForEach(0..<4, id: \.self) { index in
-                        Button("显示器 \(index+1)") {
-                            state.enqueueRemoteInput(event: ["kind": .string("displaySelect"), "index": .number(Double(index))])
-                            state.enqueueRemoteInputFlush()
-                        }
-                    }
-                }
+                qualityMenuItems
                 #if os(iOS)
                 Button("横竖屏切换") { rotateScene() }
                 #endif
@@ -562,7 +545,7 @@ struct RemoteFrameView: View {
                 if mouseMode && showCursor && state.remoteFrameImage != nil {
                     let offset = viewport.clamped(pan)
                     Image(systemName: "cursorarrow")
-                        .font(.system(size: cursorSize, weight: .semibold))
+                        .font(.system(size: CGFloat(cursorSize), weight: .semibold))
                         .foregroundStyle(dragPointerDown ? Color.orange : Color.white)
                         .shadow(color: .black, radius: 1)
                         .offset(x: viewport.bounds.width / 2 + offset.width + CGFloat(lastPointerPoint.x - 0.5) * viewport.fitted.width * zoom - 2,
@@ -752,6 +735,32 @@ struct RemoteFrameView: View {
     }
 
     #endif
+
+    @ViewBuilder private var qualityMenuItems: some View {
+        Picker("画质", selection: $qualityHeight) {
+            Text("480p").tag(480)
+            Text("720p").tag(720)
+            Text("1080p").tag(1080)
+            Text("1440p").tag(1440)
+        }
+        .onChange(of: qualityHeight) { _, height in
+            requestQuality(width: height * 16 / 9, height: height, fps: qualityFps)
+        }
+        Picker("帧率", selection: $qualityFps) {
+            Text("15fps").tag(15)
+            Text("30fps").tag(30)
+            Text("60fps").tag(60)
+        }
+        .onChange(of: qualityFps) { _, fps in
+            requestQuality(width: qualityHeight * 16 / 9, height: qualityHeight, fps: fps)
+        }
+        ForEach(0..<4, id: \.self) { index in
+            Button("显示器 \(index + 1)") {
+                state.enqueueRemoteInput(event: ["kind": .string("displaySelect"), "index": .number(Double(index))])
+                state.enqueueRemoteInputFlush()
+            }
+        }
+    }
 
     private func requestQuality(width: Int, height: Int, fps: Int) {
         qualityHeight = height; qualityFps = fps
