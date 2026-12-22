@@ -320,7 +320,7 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
                        bool demoMode, QWidget *parent)
     : QMainWindow(parent), engine_(engine), engineError_(engineError),
       demoMode_(demoMode) {
-  setWindowTitle(QStringLiteral("LittleLaw"));
+  setWindowTitle(QStringLiteral("LittleLaw " LL_APP_VERSION));
   resize(1320, 840);
   screenCapture_ = new ScreenCapture(engine_, this);
   callMedia_ = new CallMedia(engine_, this);

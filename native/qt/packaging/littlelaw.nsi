@@ -41,10 +41,10 @@ Unicode True
 ; 传入(CMake install 阶段按 project VERSION 传);默认值与
 ; native/qt/CMakeLists.txt 的 project VERSION 同步维护。
 !ifndef APP_VERSION
-  !define APP_VERSION   "3.1.3"
+  !define APP_VERSION   "3.1.6"
 !endif
 !ifndef APP_VERSION_4
-  !define APP_VERSION_4 "3.1.3.0"
+  !define APP_VERSION_4 "3.1.6.0"
 !endif
 !define APP_PUBLISHER   "LittleLaw"
 !define APP_EXE         "littlelaw-qt.exe"
@@ -135,9 +135,36 @@ Function .onInit
   done:
 FunctionEnd
 
+
+; 清除旧 Flutter 版(2.6.x,Inno per-user 装在
+; %LOCALAPPDATA%\Programs\LittleLaw,exe 名 littlelaw.exe,与新版
+; 同名同图标快捷方式并存会让人打开旧版)。数据目录不动。
+Function RemoveLegacyFlutter
+  IfFileExists "$LOCALAPPDATA\Programs\LittleLaw\flutter_windows.dll" 0 legacy_done
+  DetailPrint "检测到旧版 LittleLaw(Flutter),正在移除..."
+  nsExec::ExecToLog 'taskkill /IM littlelaw.exe /F'
+  Sleep 500
+  IfFileExists "$LOCALAPPDATA\Programs\LittleLaw\unins000.exe" 0 +2
+    ExecWait '"$LOCALAPPDATA\Programs\LittleLaw\unins000.exe" /SILENT /SUPPRESSMSGBOXES /NORESTART'
+  IfFileExists "$LOCALAPPDATA\Programs\LittleLaw\LittleLaw.Uninstall.exe" 0 +2
+    ExecWait '"$LOCALAPPDATA\Programs\LittleLaw\LittleLaw.Uninstall.exe" /S'
+  RMDir /r "$LOCALAPPDATA\Programs\LittleLaw"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{B3E0A62C-61C5-4E6A-9A2F-7D9E44D8C101}_is1"
+  SetShellVarContext current
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+  SetShellVarContext all
+  legacy_done:
+  Delete "$INSTDIR\flutter_windows.dll"
+  Delete "$INSTDIR\littlelaw.exe"
+  RMDir /r "$INSTDIR\data"
+FunctionEnd
+
 Section "安装 ${APP_NAME}" SecMain
   SectionIn RO
   SetShellVarContext all
+  Call RemoveLegacyFlutter
   SetOutPath "$INSTDIR"
 
   ; staging 全部内容平铺进安装目录(exe/dll/platforms 子目录)。
