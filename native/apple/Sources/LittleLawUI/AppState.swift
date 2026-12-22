@@ -656,6 +656,9 @@ public final class AppState: ObservableObject {
             lastError = nil
             await refresh()
             await configureRemote(engine: engine)
+            #if os(macOS)
+            await trustedAccess(action: "load")
+            #endif
             startEventLoop(engine: engine)
             if isForeground {
                 startTickLoop(engine: engine)
@@ -1023,6 +1026,53 @@ public final class AppState: ObservableObject {
     }
 
     #if os(macOS)
+    @Published private(set) var trustedDevice: String?
+    @Published private(set) var trustedScope = ""
+    @Published private(set) var trustedLoadFailed = false
+    @Published private(set) var savingAccess = false
+
+    func trustedAccess(action: String, peerID: String = "", password: String = "",
+                       input: Bool = false, clipboard: Bool = false, file: Bool = false) async {
+        guard let engine, !savingAccess else { return }
+        savingAccess = true
+        defer { savingAccess = false }
+        var params: [String: JSONValue] = ["action": .string(action)]
+        if action == "set" {
+            checkMacPermissions()
+            guard screenAllowed, !input || inputAllowed else {
+                showNotice("请先检查屏幕录制和辅助功能权限")
+                return
+            }
+            await configureRemote(engine: engine)
+            params["peerId"] = .string(peerID)
+            params["password"] = .string(password)
+            params["permissions"] = .object(["view": .bool(true), "input": .bool(input),
+                "clipboard": .bool(clipboard), "file": .bool(file)])
+        }
+        do {
+            let result = try await engine.call(method: "remote.trustedAccess", params: params)
+            trustedDevice = result["peerId"]?.stringValue
+            let permissions = result["permissions"] ?? .null
+            trustedScope = ["屏幕", permissions["input"]?.boolValue == true ? "键鼠" : "",
+                permissions["clipboard"]?.boolValue == true ? "剪贴板" : "",
+                permissions["file"]?.boolValue == true ? "文件" : ""]
+                .filter { !$0.isEmpty }.joined(separator: "、")
+            trustedLoadFailed = false
+            if action == "clear" {
+                await refresh()
+                showNotice("已撤销本机密钥访问")
+            } else if action == "set" {
+                showNotice("已保存本机密钥访问权限")
+            }
+        } catch {
+            if action == "load" {
+                trustedDevice = nil
+                trustedLoadFailed = true
+            }
+            showNotice(action == "clear" ? "撤销未保存，请重试" : "预授权不可用，请检查设备配对和密钥")
+        }
+    }
+
     private var sharingPanel: NSPanel?
 
     private func updateSharingPanel(active: Bool) {

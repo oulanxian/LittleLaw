@@ -98,6 +98,10 @@ struct AssistView: View {
                     }
                 }
             }
+            #if os(macOS)
+            TrustedDesktopSection(peer: state.peers.first { $0.deviceId == selectedID })
+                .id(selectedID)
+            #endif
             if !state.remoteSessionLive { publicSection }
             if !state.remoteLog.isEmpty || !state.publicAudit.isEmpty {
                 Section {
@@ -741,3 +745,65 @@ public struct SettingsView: View {
         }
     }
 }
+
+#if os(macOS)
+private struct TrustedDesktopSection: View {
+    @EnvironmentObject private var state: AppState
+    let peer: Peer?
+    @State private var expanded = false
+    @State private var key = ""
+    @State private var confirmation = ""
+    @State private var input = false
+    @State private var clipboard = false
+    @State private var files = false
+
+    private var valid: Bool {
+        key == confirmation && key.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12
+            && key.utf8.count <= 256 && state.screenAllowed && (!input || state.inputAllowed)
+    }
+
+    var body: some View {
+        Section("本机密钥访问") {
+            if let id = state.trustedDevice {
+                Text("\(state.peerName(id)) · \(id.suffix(6))  /  \(state.trustedScope)")
+            } else if state.trustedLoadFailed {
+                Text("预授权加载失败，请撤销旧配置或重新设置。")
+            } else {
+                Text("已关闭 · 每次连接需在本机确认").foregroundStyle(.secondary)
+            }
+            if state.trustedDevice != nil || state.trustedLoadFailed {
+                Button("撤销密钥并结束密钥会话", role: .destructive) {
+                    Task { await state.trustedAccess(action: "clear") }
+                }
+            }
+            if let peer, state.remoteState.state == "idle" {
+                DisclosureGroup("授权 \(peer.displayName) · \(peer.deviceId.suffix(6))", isExpanded: $expanded) {
+                    Text("此设备持有密钥即可直接查看本机屏幕。保存后会替换旧授权，重启应用后仍有效。请使用独立的随机密钥。")
+                        .font(.callout)
+                    MacPermissionPanel()
+                    SecureField("新密钥，至少 12 个字符", text: $key)
+                    SecureField("再次输入密钥", text: $confirmation)
+                    Toggle("操作鼠标和键盘", isOn: $input).disabled(!state.inputAllowed)
+                    Toggle("共享剪贴板", isOn: $clipboard)
+                    Toggle("传输文件", isOn: $files)
+                    Button("授权此设备") {
+                        let password = key
+                        key = ""
+                        confirmation = ""
+                        expanded = false
+                        Task {
+                            await state.trustedAccess(action: "set", peerID: peer.deviceId,
+                                password: password, input: input, clipboard: clipboard, file: files)
+                        }
+                    }
+                    .disabled(!valid)
+                }
+                .onChange(of: expanded) { _, open in
+                    if !open { key = ""; confirmation = "" }
+                }
+            }
+        }
+        .disabled(state.savingAccess || !state.engineReady)
+    }
+}
+#endif

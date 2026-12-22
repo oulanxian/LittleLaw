@@ -822,8 +822,7 @@ extension LittleLawEngine {
     /// reason?}）。outcome 带 transportRouted/queuedSignals：
     /// 中转未连时信令排队，调用方必须如实标注，不得假装已发出。
     /// unattendedPassword 非空时走 mode=unattended（对方预先
-    /// 设了无人值守密码才通过；本机被控侧设密码的 facade
-    /// 入口内核尚未提供，见协助页标注）。
+    /// 为此设备设置密钥才通过，验证失败不自动改为交互申请）。
     @discardableResult
     public func remoteRequest(peerId: String,
                               permissions: RemotePermissions,

@@ -177,6 +177,11 @@ private:
   QStringList remoteLog_;
   // 公网临时协助(remote.publicInfo 的 public 对象;空=未开启)
   QJsonObject publicRemote_;
+  QJsonObject trustedAccess_;
+  bool trustedLoadFailed_ = false;
+  void loadTrustedAccess();
+  void configureTrustedAccess(Device device);
+  void revokeTrustedAccess();
   QString publicCode_; // 本次签发的一次性验证码(仅内存展示)
   QSystemTrayIcon *tray_ = nullptr;
   bool assistPermsExpanded_ = false;

@@ -355,6 +355,7 @@ MainWindow::MainWindow(Engine *engine, const QString &engineError,
   setMinimumSize(1060, 660);
 
   loadData();
+  loadTrustedAccess();
 
   bg_ = new WashBackground;
   auto *root = hbox(bg_, 0, 0);
@@ -3296,6 +3297,42 @@ QWidget *MainWindow::buildAssist() {
   target->setVisible(remoteState_ == RemoteState::Idle && inviteAwaitingPeerId_.isEmpty());
   dl->addWidget(target);
 
+  if (realMode() && !demoMode_) {
+    auto *access = card();
+    auto *row = hbox(access, 16, 12);
+    auto *summary = new QVBoxLayout;
+    const QString peer = trustedAccess_.value("peerId").toString();
+    const bool enabled = trustedAccess_.value("enabled").toBool();
+    summary->addWidget(label(enabled ? QStringLiteral("本机密钥访问 · 已开启")
+                                     : QStringLiteral("本机密钥访问 · 已关闭"), 15, QFont::DemiBold));
+    QString text = QStringLiteral("只允许指定的已配对设备用密钥连接本机，无需逐次确认。");
+    if (trustedLoadFailed_) text = QStringLiteral("预授权加载失败，请撤销旧配置或重新设置。");
+    if (enabled) {
+      auto p = trustedAccess_.value("permissions").toObject();
+      QStringList scope{QStringLiteral("屏幕")};
+      if (p.value("input").toBool()) scope << QStringLiteral("键鼠");
+      if (p.value("clipboard").toBool()) scope << QStringLiteral("剪贴板");
+      if (p.value("file").toBool()) scope << QStringLiteral("文件");
+      text = QStringLiteral("%1 · %2   /   %3").arg(peerName(peer), peer.right(6), scope.join("、"));
+    }
+    auto *note = muted(text, 12);
+    note->setTextFormat(Qt::PlainText);
+    note->setWordWrap(true);
+    summary->addWidget(note);
+    row->addLayout(summary, 1);
+    if (enabled || trustedLoadFailed_) {
+      auto *revoke = ghostBtn(QStringLiteral("撤销"));
+      connect(revoke, &QPushButton::clicked, this, &MainWindow::revokeTrustedAccess);
+      row->addWidget(revoke);
+    }
+    if (selected >= 0 && remoteState_ == RemoteState::Idle) {
+      auto *set = ghostBtn(enabled ? QStringLiteral("重新设置") : QStringLiteral("设置密钥"));
+      connect(set, &QPushButton::clicked, this, [this, d = devices_[selected]] { configureTrustedAccess(d); });
+      row->addWidget(set);
+    }
+    dl->addWidget(access);
+  }
+
   // 页面随设备状态重建，展开状态由主窗口保留。
   const auto fold = [](QWidget *panel, const QString &title, bool *expanded) {
     auto *outer = vbox(panel, 12, 12);
@@ -3667,6 +3704,81 @@ const char *kRemoteFacadeMissing =
     "remote 信令调用失败,信令未发出";
 } // namespace
 
+void MainWindow::loadTrustedAccess() {
+  trustedAccess_ = {};
+  trustedLoadFailed_ = false;
+  if (demoMode_ || !engine_->isOpen()) return;
+  QString err;
+  trustedAccess_ = engine_->call(QStringLiteral("remote.trustedAccess"), {{"action", "load"}}, &err);
+  trustedLoadFailed_ = !err.isEmpty();
+}
+
+void MainWindow::revokeTrustedAccess() {
+  QString err;
+  const auto result = engine_->call(QStringLiteral("remote.trustedAccess"), {{"action", "clear"}}, &err);
+  if (!err.isEmpty()) {
+    hint(QStringLiteral("撤销未保存，请重试 · %1").arg(err));
+    return;
+  }
+  trustedAccess_ = result;
+  trustedLoadFailed_ = false;
+  syncCallRemoteState();
+  refreshAll();
+  hint(QStringLiteral("已撤销本机密钥访问"));
+}
+
+void MainWindow::configureTrustedAccess(Device d) {
+  QDialog form(this);
+  form.setWindowTitle(QStringLiteral("允许通过密钥访问本机"));
+  form.setFixedWidth(414);
+  auto *layout = new QVBoxLayout(&form);
+  layout->setContentsMargins(22, 20, 22, 20);
+  layout->setSpacing(14);
+  auto *device = label(d.name + QStringLiteral(" · ") + d.deviceId.right(6), 17, QFont::DemiBold);
+  device->setTextFormat(Qt::PlainText);
+  device->setWordWrap(true);
+  layout->addWidget(device);
+  auto *note = muted(QStringLiteral("此设备持有密钥即可直接查看本机屏幕。保存后会替换旧授权，重启应用后仍有效。请使用独立的随机密钥。"));
+  note->setWordWrap(true);
+  layout->addWidget(note);
+  QLineEdit key, confirm;
+  for (auto *edit : {&key, &confirm}) {
+    edit->setEchoMode(QLineEdit::Password);
+    layout->addWidget(edit);
+  }
+  key.setPlaceholderText(QStringLiteral("新密钥，至少 12 个字符"));
+  confirm.setPlaceholderText(QStringLiteral("再次输入密钥"));
+  QCheckBox input(QStringLiteral("允许操作鼠标和键盘")), clip(QStringLiteral("共享剪贴板")),
+            files(QStringLiteral("传输文件"));
+  for (auto *box : {&input, &clip, &files}) layout->addWidget(box);
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  auto *enable = buttons->button(QDialogButtonBox::Ok);
+  enable->setText(QStringLiteral("授权此设备"));
+  enable->setEnabled(false);
+  buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+  for (auto *edit : {&key, &confirm})
+    connect(edit, &QLineEdit::textChanged, &form, [&] {
+      enable->setEnabled(key.text().trimmed().toUcs4().size() >= 12 &&
+          key.text().toUtf8().size() <= 256 && key.text() == confirm.text());
+    });
+  layout->addWidget(buttons);
+  connect(buttons, &QDialogButtonBox::accepted, &form, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, &form, &QDialog::reject);
+  if (!form.exec() || !realMode() || remoteState_ != RemoteState::Idle) return;
+  QString err;
+  const auto result = engine_->call(QStringLiteral("remote.trustedAccess"),
+      {{"action", "set"}, {"peerId", d.deviceId}, {"password", key.text()},
+       {"permissions", remotePermissions(input.isChecked(), clip.isChecked(), files.isChecked())}}, &err);
+  if (!err.isEmpty()) {
+    hint(QStringLiteral("密钥未保存 · %1").arg(err));
+    return;
+  }
+  trustedAccess_ = result;
+  trustedLoadFailed_ = false;
+  refreshAll();
+  hint(QStringLiteral("已允许 %1 通过密钥连接").arg(d.name));
+}
+
 void MainWindow::remoteRequest(Device d, bool viewOnly) {
   if (!realMode()) {
     hint(QStringLiteral("内核未连接,无法请求控制"));
@@ -3959,6 +4071,7 @@ bool MainWindow::applyRendezvousUrl(const QString &rawUrl, QString *error) {
   QString err;
   const bool ok = engine_->reopenWithRendezvous(url, &err);
   engine_->refreshInfo();
+  loadTrustedAccess();
   refreshAll();
   showPage(5);
   if (!ok) {
@@ -4279,6 +4392,7 @@ QWidget *MainWindow::buildSettings() {
       packed = engine_->backupEncrypt(passphrase, zip, &err);
     QString reopenErr;
     const bool reopened = engine_->reopen(&reopenErr);
+    loadTrustedAccess();
     if (packed.isEmpty()) {
       QMessageBox::warning(
           this, QStringLiteral("立即备份"),
@@ -4360,6 +4474,7 @@ QWidget *MainWindow::buildSettings() {
     const bool applied = backup::applyRestore(dataDir, files, &err);
     QString reopenErr;
     const bool reopened = engine_->reopen(&reopenErr);
+    loadTrustedAccess();
     refreshAll();
     showPage(5);
     if (!applied) {
