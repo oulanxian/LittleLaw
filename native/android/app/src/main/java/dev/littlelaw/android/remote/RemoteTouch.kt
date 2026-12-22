@@ -12,6 +12,17 @@ internal data class RemoteBounds(val left: Float, val top: Float, val width: Flo
         (from.first + dx / width).coerceIn(0f, 1f) to
             (from.second + dy / height).coerceIn(0f, 1f)
 
+    /** Drawing and touches must use the same transformed video, including its bars. */
+    fun transformed(zoom: Float, dx: Float, dy: Float): RemoteBounds {
+        val z = zoom.coerceIn(1f, 5f)
+        val halfW = left + width / 2
+        val halfH = top + height / 2
+        val limitX = (width * z / 2 - halfW).coerceAtLeast(0f)
+        val limitY = (height * z / 2 - halfH).coerceAtLeast(0f)
+        return RemoteBounds(halfW - width * z / 2 + dx.coerceIn(-limitX, limitX),
+            halfH - height * z / 2 + dy.coerceIn(-limitY, limitY), width * z, height * z)
+    }
+
     companion object {
         fun fit(w: Int, h: Int, frameW: Int, frameH: Int): RemoteBounds? {
             if (minOf(w, h, frameW, frameH) <= 0) return null

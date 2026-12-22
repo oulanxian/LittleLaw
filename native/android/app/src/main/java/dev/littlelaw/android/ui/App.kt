@@ -507,19 +507,21 @@ fun LittleLawApp(repository: EngineRepository) {
                         usePlatformDefaultWidth = false,
                     ),
             ) {
-                Box(
+                Column(
                     Modifier.fillMaxSize().background(
                         androidx.compose.material3.MaterialTheme
                             .colorScheme.background,
                     ),
                 ) {
-                    RemoteScreen(
-                        ready = ready,
-                        repository = repository,
-                        onClose = { showRemoteScreen = false },
-                        onNotice = showNotice,
-                    )
-                    SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
+                    SnackbarHost(snackbar)
+                    Box(Modifier.weight(1f)) {
+                        RemoteScreen(
+                            ready = ready,
+                            repository = repository,
+                            onClose = { showRemoteScreen = false },
+                            onNotice = showNotice,
+                        )
+                    }
                 }
             }
         }

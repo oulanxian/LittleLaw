@@ -1,6 +1,13 @@
 package dev.littlelaw.android.ui
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalConfiguration
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.graphics.SurfaceTexture
@@ -459,10 +466,22 @@ internal fun RemoteScreen(
         remote?.state == "requesting"
     val sessionKey = remote?.sessionId
     var paused by remember(sessionKey) { mutableStateOf(false) }
-    var mode by remember(sessionKey) { mutableStateOf(TouchMode.Direct) }
+    val androidHost = peer?.platform.equals("android", ignoreCase = true)
+    val mac = peer?.platform.equals("macos", ignoreCase = true)
+    val activity = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+        .filterIsInstance<Activity>().firstOrNull()
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var expanded by remember(sessionKey) { mutableStateOf(true) }
+    var mode by remember(sessionKey, androidHost) { mutableStateOf(if (androidHost) TouchMode.Direct else TouchMode.Pad) }
+    val mouse = remember(sessionKey, peerId) { RemoteMouse { repository.remoteSendInput(peerId, it) } }
+    var speed by remember { mutableStateOf(1f) }
+    var zoom by remember(sessionKey) { mutableStateOf(1f) }
+    DisposableEffect(activity) {
+        val original = activity?.requestedOrientation
+        onDispose { if (original != null) activity.requestedOrientation = original }
+    }
     var tools by remember(sessionKey) { mutableStateOf(false) }
     var typing by remember(sessionKey) { mutableStateOf(false) }
-    val androidHost = peer?.platform.equals("android", ignoreCase = true)
     val videoSize by repository.webrtc.remoteVideoSize.collectAsState()
     val videoBitmap by repository.webrtc.remoteBitmap.collectAsState()
     val hasFrame = videoBitmap != null || videoSize?.let { it.first > 0 && it.second > 0 } == true
@@ -519,11 +538,17 @@ internal fun RemoteScreen(
         ) { _, message -> onNotice(message) }
     }
 
+    val controlling = active && isController
+    val enabled = controlling && remote?.permInput == true && !paused && hasFrame
+    DisposableEffect(mouse, enabled, mode, expanded, landscape) {
+        onDispose { mouse.release() }
+    }
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp),
+        modifier = Modifier.fillMaxSize().safeDrawingPadding()
+            .padding(horizontal = if (controlling) 4.dp else 12.dp, vertical = 3.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
+        if (!controlling || (expanded && !typing)) Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -553,62 +578,82 @@ internal fun RemoteScreen(
         when {
             // ---- 主控:画面 + 工具栏 ----
             remote?.state == "active" && isController && peerId.isNotEmpty() -> {
-                RemoteCanvas(
-                    peerId = peerId,
-                    repository = repository,
-                    inputEnabled = remote.permInput && !paused && hasFrame,
-                    mode = mode,
-                    androidHost = androidHost,
-                    modifier = Modifier.weight(1f),
-                )
-                if (remote.permInput || remote.permClipboard || remote.permFile) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (remote.permInput) {
-                            Box {
-                                var selecting by remember { mutableStateOf(false) }
-                                OutlinedButton(onClick = { selecting = true }, enabled = !paused && hasFrame) {
-                                    Text(mode.title + " ▾")
-                                }
-                                DropdownMenu(expanded = selecting, onDismissRequest = { selecting = false }) {
-                                    TouchMode.entries.filter { !androidHost || it == TouchMode.Direct }.forEach { item ->
-                                        DropdownMenuItem(text = { Text(item.title) },
-                                            onClick = { mode = item; selecting = false })
-                                    }
-                                }
-                            }
-                            TextButton(onClick = { typing = true }, enabled = !paused && hasFrame) { Text("键盘") }
-                            TextButton(onClick = { paused = !paused }, enabled = hasFrame || paused) {
-                                Text(if (paused) "恢复" else "暂停")
-                            }
-                        }
-                        Spacer(Modifier.weight(1f))
-                        if (remote.permClipboard || remote.permFile) {
-                            Box {
-                                TextButton(onClick = { tools = true }) { Text("发送 ▾") }
-                                DropdownMenu(expanded = tools, onDismissRequest = { tools = false }) {
-                                    if (remote.permClipboard) DropdownMenuItem(text = { Text("发送剪贴板文本") }, onClick = {
-                                        tools = false
-                                        val text = clipboard.getText()?.text.orEmpty()
-                                        if (text.isEmpty()) onNotice("剪贴板没有文本")
-                                        else repository.remoteSendInput(peerId, JSONObject()
-                                            .put("kind", "clipboard").put("text", text)
-                                            .put("dataBase64", android.util.Base64.encodeToString(
-                                                text.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)))
-                                    })
-                                    if (remote.permFile) DropdownMenuItem(text = { Text("选择文件") }, onClick = {
-                                        tools = false
-                                        pendingFiles = peerId to remote.sessionId
-                                        filePicker.launch(arrayOf("*/*"))
-                                    })
-                                }
-                            }
-                        }
+                RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom, Modifier.weight(1f))
+                if (!expanded) {
+                    TextButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
+                        Text("显示工具  ⌃")
                     }
-                }
-                if (typing && remote.permInput && !paused && hasFrame) {
-                    RemoteKeyboard(androidHost, { typing = false }) { event ->
-                        repository.remoteSendInput(peerId, event)
+                } else {
+                    if (typing && enabled) {
+                        RemoteKeyboard(androidHost, mac, { typing = false }) { repository.remoteSendInput(peerId, it) }
+                    }
+                    Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
+                        RoundedCornerShape(16.dp)), verticalAlignment = Alignment.CenterVertically) {
+                        Box {
+                            TextButton(onClick = { tools = true }) {
+                                Text(if (!remote.permInput) "画面" else mode.title + " ▾")
+                            }
+                            DropdownMenu(expanded = tools, onDismissRequest = { tools = false }) {
+                                if (remote.permInput) {
+                                    TouchMode.entries.filter { !androidHost || it == TouchMode.Direct || it == TouchMode.Zoom }.forEach { item ->
+                                        DropdownMenuItem(text = { Text(item.hint) }, onClick = {
+                                            mode = item; paused = false; tools = false
+                                        })
+                                    }
+                                    if (!androidHost) DropdownMenuItem(text = { Text("指针速度  " + speed + "×") },
+                                        onClick = { speed = when (speed) { 1f -> 1.6f; 1.6f -> 0.6f; else -> 1f } })
+                                    DropdownMenuItem(text = { Text(if (paused) "恢复操作" else "暂停操作") },
+                                        onClick = { paused = !paused; tools = false; typing = false })
+                                }
+                                if (activity != null) DropdownMenuItem(text = { Text(if (landscape) "切换竖屏" else "切换横屏") },
+                                    onClick = {
+                                        tools = false
+                                        activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                    })
+                                if (remote.permClipboard) DropdownMenuItem(text = { Text("发送剪贴板文本") }, onClick = {
+                                    tools = false
+                                    val text = clipboard.getText()?.text.orEmpty()
+                                    if (text.isEmpty()) onNotice("剪贴板没有文本")
+                                    else repository.remoteSendInput(peerId, JSONObject()
+                                        .put("kind", "clipboard").put("text", text)
+                                        .put("dataBase64", android.util.Base64.encodeToString(
+                                            text.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)))
+                                })
+                                if (remote.permFile) DropdownMenuItem(text = { Text("选择文件") }, onClick = {
+                                    tools = false
+                                    pendingFiles = peerId to remote.sessionId
+                                    filePicker.launch(arrayOf("*/*"))
+                                })
+                            }
+                        }
+                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+                            when {
+                                !remote.permInput || mode == TouchMode.Zoom -> {
+                                    TextButton(onClick = { zoom = (zoom / 1.25f).coerceAtLeast(1f) }) { Text("缩小") }
+                                    TextButton(onClick = { zoom = 1f }) { Text("适应") }
+                                    TextButton(onClick = { zoom = (zoom * 1.25f).coerceAtMost(5f) }) { Text("放大") }
+                                }
+                                paused -> TextButton(onClick = { paused = false }) { Text("恢复操作") }
+                                enabled && androidHost -> listOf("返回" to 0, "主页" to 16, "最近任务" to 1).forEach { (name, code) ->
+                                    TextButton(onClick = { mouse.keys(0x01000000 + code) }) { Text(name) }
+                                }
+                                enabled && mode == TouchMode.Pad -> {
+                                    TextButton(onClick = { mouse.click(1) }) { Text("左键") }
+                                    TextButton(onClick = { mouse.click(2) }) { Text("右键") }
+                                    TextButton(onClick = { mouse.toggleDrag() }) { Text(if (mouse.held) "松开" else "拖拽") }
+                                    TextButton(onClick = { repeat(2) { mouse.click(1) } }) { Text("双击") }
+                                }
+                                enabled -> {
+                                    TextButton(onClick = { mouse.wheel(3) }) { Text("上滚") }
+                                    TextButton(onClick = { mouse.wheel(-3) }) { Text("下滚") }
+                                }
+                            }
+                        }
+                        if (remote.permInput) TextButton(enabled = enabled, onClick = {
+                            mouse.release(); typing = !typing
+                        }) { Text(if (typing) "关闭" else "键盘") }
+                        TextButton(onClick = { expanded = false; typing = false }) { Text("隐藏") }
                     }
                 }
             }
@@ -687,6 +732,9 @@ private fun RemoteCanvas(
     inputEnabled: Boolean,
     mode: TouchMode,
     androidHost: Boolean,
+    mouse: RemoteMouse,
+    speed: Float,
+    zoom: Float,
     modifier: Modifier = Modifier,
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -696,10 +744,12 @@ private fun RemoteCanvas(
 
     val width = webrtcBitmap?.width ?: webrtcSize?.first ?: 0
     val height = webrtcBitmap?.height ?: webrtcSize?.second ?: 0
-    val bounds = remember(boxSize, width, height) {
+    val fit = remember(boxSize, width, height) {
         RemoteBounds.fit(boxSize.width, boxSize.height, width, height)
     }
-    var cursor by remember(peerId) { mutableStateOf(0.5f to 0.5f) }
+    var pan by remember(fit, zoom) { mutableStateOf(Offset.Zero) }
+    val bounds = fit?.transformed(zoom, pan.x, pan.y)
+    var cursor by mouse.position
     fun send(kind: String, x: Float, y: Float, button: Int = 1) {
         if (!inputEnabled) return
         repository.remoteSendInput(
@@ -717,51 +767,58 @@ private fun RemoteCanvas(
         Box(
             modifier = Modifier.fillMaxWidth().weight(1f)
                 .background(Color.Black, RoundedCornerShape(12.dp))
+                .clipToBounds()
                 .onSizeChanged { boxSize = it }
                 // 每帧 bitmap 都会替换。只在尺寸或授权改变时重建手势监听。
-                .pointerInput(peerId, inputEnabled, mode, bounds) {
-                    val video = bounds ?: return@pointerInput
-                    if (!inputEnabled) return@pointerInput
+                .pointerInput(peerId, inputEnabled, mode, fit, speed, zoom) {
+                    val base = fit ?: return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        val start = video.point(down.position.x, down.position.y)
-                            ?: return@awaitEachGesture
+                        val video = base.transformed(zoom, pan.x, pan.y)
+                        if (mode == TouchMode.Zoom || !inputEnabled) {
+                            if (zoom <= 1f) return@awaitEachGesture
+                            down.consume()
+                            while (true) {
+                                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                val d = c.position - c.previousPosition
+                                val next = base.transformed(zoom, pan.x + d.x, pan.y + d.y)
+                                pan = Offset(next.left + next.width / 2 - boxSize.width / 2f,
+                                    next.top + next.height / 2 - boxSize.height / 2f)
+                                c.consume()
+                            }
+                            return@awaitEachGesture
+                        }
                         down.consume()
                         if (mode != TouchMode.Direct) {
-                            val wheel = WheelSteps(24.dp.toPx())
+                            val wheel = WheelSteps(22.dp.toPx())
                             var moved = false
-                            var previous = down.position
+                            var twoFinger = false
                             while (true) {
-                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                                if (change.isConsumed) break
-                                change.consume()
-                                if (!moved && (change.position - down.position).getDistance() >
-                                    viewConfiguration.touchSlop) moved = true
-                                if (moved) {
-                                    val delta = change.position - previous
-                                    previous = change.position
-                                    if (mode == TouchMode.Pad) {
-                                        cursor = video.move(cursor, delta.x, delta.y)
-                                        send("pointerMove", cursor.first, cursor.second)
-                                    } else {
-                                        val steps = wheel.consume(delta.y)
-                                        if (steps != 0) repository.remoteSendInput(peerId, JSONObject()
-                                            .put("kind", "wheel").put("deltaY", steps)
-                                            .put("x", start.first.toDouble()).put("y", start.second.toDouble()))
-                                    }
+                                val event = awaitPointerEvent()
+                                val c = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (c.isConsumed) break
+                                if (event.changes.count { it.pressed } >= 2) twoFinger = true
+                                val delta = c.position - c.previousPosition
+                                event.changes.forEach { it.consume() }
+                                if ((c.position - down.position).getDistance() > viewConfiguration.touchSlop) moved = true
+                                if (moved && (twoFinger || mode == TouchMode.Scroll)) {
+                                    val steps = wheel.consume(delta.y)
+                                    if (steps != 0) mouse.wheel(steps)
+                                } else if (moved) {
+                                    cursor = video.move(cursor, delta.x * speed, delta.y * speed)
+                                    send("pointerMove", cursor.first, cursor.second, if (mouse.held) 1 else 0)
                                 }
-                                if (!change.pressed) {
-                                    if (!moved && mode == TouchMode.Pad) {
-                                        val button = if (change.uptimeMillis - down.uptimeMillis >=
-                                            viewConfiguration.longPressTimeoutMillis) 2 else 1
-                                        send("pointerDown", cursor.first, cursor.second, button)
-                                        send("pointerUp", cursor.first, cursor.second, button)
-                                    }
+                                if (!c.pressed) {
+                                    if (!moved && mode == TouchMode.Pad && !mouse.held)
+                                        mouse.click(if (twoFinger || c.uptimeMillis - down.uptimeMillis >=
+                                            viewConfiguration.longPressTimeoutMillis) 2 else 1)
                                     break
                                 }
                             }
                             return@awaitEachGesture
                         }
+                        val start = video.point(down.position.x, down.position.y) ?: return@awaitEachGesture
                         var last = start
                         var dragging = false
                         try {
@@ -803,18 +860,22 @@ private fun RemoteCanvas(
         ) {
             // H264 硬解渲染面在最底;I420 Bitmap 次之。
             // 无 JPEG 帧:WebRTC 无画面时只显示状态诊断。
+            val transform = Modifier.graphicsLayer {
+                scaleX = zoom; scaleY = zoom
+                translationX = pan.x; translationY = pan.y
+            }
             WebRtcSurface(
                 videoSize = webrtcSize,
                 attach = { repository.webrtc.attachRemoteSurface(it) },
                 detach = { repository.webrtc.detachRemoteSurface(it) },
-                modifier = Modifier.fillMaxSize(),
+                modifier = if (width > 0 && height > 0) Modifier.aspectRatio(width.toFloat() / height).then(transform) else Modifier.fillMaxSize(),
             )
             val current = webrtcBitmap
             if (current != null) {
                 Image(
                     bitmap = current.asImageBitmap(),
                     contentDescription = "对方屏幕画面",
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().then(transform),
                     contentScale = ContentScale.Fit,
                 )
             } else if (webrtcSize == null) {
@@ -831,52 +892,69 @@ private fun RemoteCanvas(
                         bounds.top + cursor.second * bounds.height)
                     drawCircle(Color.Black, 8.dp.toPx(), center)
                     drawCircle(Color.White, 6.dp.toPx(), center)
-                    drawCircle(Color(0xff107363), 4.dp.toPx(), center)
+                    drawCircle(if (mouse.held) Color(0xffff8426) else Color(0xff107363), 4.dp.toPx(), center)
                 }
             }
         }
-        if (inputEnabled && bounds != null) Text(
-            if (androidHost) "点按或滑动屏幕" else mode.hint,
-            maxLines = 1, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 private enum class TouchMode(val title: String, val hint: String) {
-    Direct("触控", "点按左键 · 长按右键 · 拖动对象"),
-    Pad("触控板", "滑动移动指针 · 轻点左键 · 长按右键"),
-    Scroll("滚动", "上下滑动滚屏，轻点不会点击对方屏幕"),
+    Direct("触控", "触控 · 直接点击或拖动"),
+    Pad("指针", "指针 · 滑动移动，双指滚动或右键"),
+    Scroll("滚动", "滚动 · 上下滑动页面"),
+    Zoom("画面", "画面 · 缩放后拖动平移"),
+}
+
+private class RemoteMouse(val send: (JSONObject) -> Unit) {
+    val position = mutableStateOf(0.5f to 0.5f)
+    var held by mutableStateOf(false)
+        private set
+    private fun event(kind: String) = JSONObject().put("kind", kind)
+        .put("x", position.value.first.toDouble()).put("y", position.value.second.toDouble())
+    fun release() {
+        if (held) send(event("pointerUp").put("button", 1))
+        held = false
+    }
+    fun toggleDrag() {
+        if (held) release() else {
+            send(event("pointerDown").put("button", 1))
+            held = true
+        }
+    }
+    fun click(button: Int) {
+        release()
+        send(event("pointerDown").put("button", button))
+        send(event("pointerUp").put("button", button))
+    }
+    fun wheel(steps: Int) = send(event("wheel").put("deltaYMilli", steps * 1000))
+    fun keys(vararg codes: Int) {
+        codes.forEach { send(JSONObject().put("kind", "keyDown").put("key", it)) }
+        codes.reversed().forEach { send(JSONObject().put("kind", "keyUp").put("key", it)) }
+    }
 }
 
 @Composable
-private fun RemoteKeyboard(androidHost: Boolean, close: () -> Unit, send: (JSONObject) -> Unit) {
+private fun RemoteKeyboard(androidHost: Boolean, mac: Boolean, close: () -> Unit, send: (JSONObject) -> Unit) {
     var draft by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = close,
-        title = { Text("远程键盘") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                OutlinedTextField(value = draft, onValueChange = { draft = it },
-                    label = { Text("发送到对方输入框") }, maxLines = 3)
-                val keys = if (androidHost) listOf("返回" to 0) else listOf(
-                    "回车" to 4, "退格" to 3, "Tab" to 1, "Esc" to 0,
-                    "←" to 18, "↑" to 19, "↓" to 21, "→" to 20)
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    keys.forEach { (label, key) ->
-                        TextButton(onClick = {
-                            for (kind in listOf("keyDown", "keyUp"))
-                                send(JSONObject().put("kind", kind).put("key", 0x01000000 + key))
-                        }) { Text(label) }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(enabled = draft.isNotEmpty(), onClick = {
-                send(JSONObject().put("kind", "textInput").put("text", draft))
-                close()
-            }) { Text("发送") }
-        },
-        dismissButton = { TextButton(onClick = close) { Text("关闭") } },
-    )
+    val keyboard = RemoteMouse(send)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(value = draft, onValueChange = { draft = it }, modifier = Modifier.weight(1f),
+            placeholder = { Text("发送到远端输入框") }, singleLine = true)
+        TextButton(enabled = draft.isNotEmpty(), onClick = {
+            send(JSONObject().put("kind", "textInput").put("text", draft))
+            close()
+        }) { Text("发送") }
+    }
+    if (!androidHost) Row(Modifier.horizontalScroll(rememberScrollState())) {
+        val primary = if (mac) 0x01000022 else 0x01000021
+        listOf("复制" to 67, "粘贴" to 86, "全选" to 65, "撤销" to 90).forEach { (label, code) ->
+            TextButton(onClick = { keyboard.keys(primary, code) }) { Text(label) }
+        }
+        TextButton(onClick = { keyboard.keys(if (mac) primary else 0x01000023, 0x01000001) }) { Text("切换窗口") }
+        listOf("回车" to 4, "退格" to 3, "Tab" to 1, "Esc" to 0, "←" to 18,
+            "↑" to 19, "↓" to 21, "→" to 20).forEach { (label, key) ->
+            TextButton(onClick = { keyboard.keys(0x01000000 + key) }) { Text(label) }
+        }
+    }
 }

@@ -22,6 +22,17 @@ class RemoteTouchTest {
         assertEquals(0f to 1f, b.move(0.5f to 0.5f, -300f, 300f))
     }
 
+    @Test fun viewportPanKeepsLetterboxAndCoordinatesAligned() {
+        val fit = RemoteBounds.fit(320, 640, 1920, 1080)!!
+        val b = fit.transformed(2f, 999f, 999f)
+        assertEquals(0f to 0.5f, b.point(0f, 320f))
+        assertEquals(0.5f to 0.5f, b.point(320f, 320f))
+        assertNull(b.point(20f, 40f))
+        assertEquals(fit, fit.transformed(0.1f, 100f, 200f))
+        val rotated = RemoteBounds.fit(640, 320, 1080, 1920)!!.transformed(2f, -999f, -999f)
+        assertEquals(0.5f to 1f, rotated.point(320f, 320f))
+    }
+
     @Test fun scrollAccumulatesMotionAndChangesDirection() {
         val wheel = WheelSteps(20f)
         assertEquals(0, wheel.consume(15f))
