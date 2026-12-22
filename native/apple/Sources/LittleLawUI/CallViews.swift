@@ -245,6 +245,9 @@ struct RemoteFrameView: View {
     @State private var scrolled = 0
     @AppStorage("remote.pointerSpeed") private var speed = 1.0
     @AppStorage("remote.showCursor") private var showCursor = true
+    @AppStorage("remote.cursorSize") private var cursorSize = 14.0
+    @AppStorage("remote.qualityHeight") private var qualityHeight = 1080
+    @AppStorage("remote.qualityFps") private var qualityFps = 30
     private var mouseMode: Bool { canControl && !androidHost && !zoomMode && !annotationMode && pad }
     private var canControl: Bool { state.remoteState.grantedInput == true }
     @State private var annotationMode = false
@@ -279,19 +282,30 @@ struct RemoteFrameView: View {
     @State private var zoomMode = false
 
     var body: some View {
-        VStack(spacing: 2) {
-            if state.remoteFrameImage != nil, let note = state.remoteFrameNote {
-                Text(note).font(.caption).foregroundStyle(.orange).lineLimit(1)
-            }
+        // 悬浮层工具栏:叠在画面上,不挤占/缩放远控画面;
+        // 收起后只剩右下小药丸,画面全屏可见。
+        ZStack(alignment: .bottom) {
             frameArea
-            if showControls {
-                if showKeyboard && canControl && state.remoteFrameImage != nil { keyboardSection }
-                if !compactKeyboard { controlStrip }
-            } else {
-                Button { showControls = true } label: {
-                    Label("显示工具", systemImage: "chevron.up").font(.caption).frame(maxWidth: .infinity, minHeight: 32)
+            VStack(spacing: 6) {
+                if state.remoteFrameImage != nil, let note = state.remoteFrameNote {
+                    Text(note).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(.black.opacity(0.55), in: Capsule())
+                }
+                if showControls {
+                    if showKeyboard && canControl && state.remoteFrameImage != nil { keyboardSection }
+                    if !compactKeyboard { controlStrip }
+                } else {
+                    HStack { Spacer()
+                        Button { showControls = true } label: {
+                            Label("工具", systemImage: "chevron.up").font(.caption)
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(.black.opacity(0.55), in: Capsule())
+                        }.tint(.white)
+                    }
                 }
             }
+            .padding(8)
         }
         .onAppear {
             if !canControl { zoomMode = true }
@@ -322,12 +336,35 @@ struct RemoteFrameView: View {
                             Text("快").tag(1.7)
                         }
                         Toggle("显示指针", isOn: $showCursor)
+                        Picker("指针大小", selection: $cursorSize) {
+                            Text("小").tag(14.0)
+                            Text("中").tag(18.0)
+                            Text("大").tag(24.0)
+                        }
                     }
                 }
                 if state.remoteState.grantedAnnotation == true {
                     Button("标注") { modeSelection.wrappedValue = 1 }
                 }
                 Button("缩放和平移") { modeSelection.wrappedValue = 2 }
+                Menu("画质 \(qualityHeight)p") {
+                    ForEach([480, 720, 1080, 1440], id: \.self) { height in
+                        Button("\(height)p") { requestQuality(width: height * 16 / 9, height: height, fps: qualityFps) }
+                    }
+                }
+                Menu("帧率 \(qualityFps)fps") {
+                    ForEach([15,30,60], id: \.self) { fps in
+                        Button("\(fps)fps") { requestQuality(width: qualityHeight*16/9, height: qualityHeight, fps: fps) }
+                    }
+                }
+                Menu("显示器") {
+                    ForEach(0..<4, id: \.self) { index in
+                        Button("显示器 \(index+1)") {
+                            state.enqueueRemoteInput(event: ["kind": .string("displaySelect"), "index": .number(Double(index))])
+                            state.enqueueRemoteInputFlush()
+                        }
+                    }
+                }
                 #if os(iOS)
                 Button("横竖屏切换") { rotateScene() }
                 #endif
@@ -472,6 +509,9 @@ struct RemoteFrameView: View {
                         keyButton("全选") { shortcut(65) }
                         keyButton("撤销") { shortcut(90) }
                         keyButton("切换窗口") { shortcut(0x01000001, cycle: true) }
+                        keyButton("Win") { sendSpecialKey("Meta") }
+                        keyButton("Alt+Tab") { comboKey(0x01000023, 0x01000001) }
+                        keyButton("任务管理器") { comboKey(0x01000021, 0x01000020, 0x01000007) }
                     }
                     ForEach(androidHost ? ["Escape"] :
                             ["Return", "Tab", "Escape", "Backspace", "Up", "Down", "Left", "Right"],
@@ -522,7 +562,7 @@ struct RemoteFrameView: View {
                 if mouseMode && showCursor && state.remoteFrameImage != nil {
                     let offset = viewport.clamped(pan)
                     Image(systemName: "cursorarrow")
-                        .font(.system(size: 21, weight: .bold))
+                        .font(.system(size: cursorSize, weight: .semibold))
                         .foregroundStyle(dragPointerDown ? Color.orange : Color.white)
                         .shadow(color: .black, radius: 1)
                         .offset(x: viewport.bounds.width / 2 + offset.width + CGFloat(lastPointerPoint.x - 0.5) * viewport.fitted.width * zoom - 2,
@@ -712,6 +752,23 @@ struct RemoteFrameView: View {
     }
 
     #endif
+
+    private func requestQuality(width: Int, height: Int, fps: Int) {
+        qualityHeight = height; qualityFps = fps
+        state.enqueueRemoteInput(event: [
+            "kind": .string("mediaQuality"),
+            "width": .number(Double(width)),
+            "height": .number(Double(height)),
+            "fps": .number(Double(fps)),
+        ])
+        state.enqueueRemoteInputFlush()
+    }
+
+    private func comboKey(_ keys: Int...) {
+        for key in keys { state.enqueueRemoteInput(event: ["kind": .string("keyDown"), "key": .number(Double(key))]) }
+        for key in keys.reversed() { state.enqueueRemoteInput(event: ["kind": .string("keyUp"), "key": .number(Double(key))]) }
+        state.enqueueRemoteInputFlush()
+    }
 
     private func click(_ button: Int) {
         releasePointerIfNeeded()

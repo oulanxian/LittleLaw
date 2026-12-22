@@ -7,7 +7,10 @@
 #include <QString>
 #include <QtGlobal>
 
+#include "media.h"
 #include "webrtc_sessions.h"
+#include <QGuiApplication>
+#include <QScreen>
 
 namespace {
 
@@ -98,11 +101,32 @@ WORD qtKeyToVk(int key, const QString &text) {
   return 0;
 }
 
+int g_displayIndex = 0;
 void sendMouse(DWORD flags, double x, double y, DWORD data = 0) {
+  // 归一化坐标是「所选显示器内」坐标,不是整个虚拟桌面:
+  // 先落到该屏物理像素,再换算虚拟桌面 0..65535。
+  // 旧版直接映射虚拟桌面,多屏时指针必偏移/缩放错。
+  const QList<QScreen *> screens = QGuiApplication::screens();
+  QScreen *screen = screens.value(g_displayIndex, QGuiApplication::primaryScreen());
+  double vx = qBound(0.0, x, 1.0), vy = qBound(0.0, y, 1.0);
+  if (screen) {
+    const QRect g = screen->geometry();
+    const double dpr = screen->devicePixelRatio();
+    const int px = qRound((g.x() + vx * g.width()) * dpr);
+    const int py = qRound((g.y() + vy * g.height()) * dpr);
+    const int vl = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vt = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw > 1 && vh > 1) {
+      vx = qBound(0.0, double(px - vl) / (vw - 1), 1.0);
+      vy = qBound(0.0, double(py - vt) / (vh - 1), 1.0);
+    }
+  }
   INPUT input{};
   input.type = INPUT_MOUSE;
-  input.mi.dx = static_cast<LONG>(qBound(0.0, x, 1.0) * 65535.0);
-  input.mi.dy = static_cast<LONG>(qBound(0.0, y, 1.0) * 65535.0);
+  input.mi.dx = static_cast<LONG>(vx * 65535.0);
+  input.mi.dy = static_cast<LONG>(vy * 65535.0);
   input.mi.mouseData = data;
   input.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE |
                      MOUSEEVENTF_VIRTUALDESK;
@@ -114,6 +138,12 @@ void sendMouse(DWORD flags, double x, double y, DWORD data = 0) {
 static QString injectPlatformEvent(const QJsonObject &event) {
   static PointerState state;
   const QString kind = event.value(QStringLiteral("kind")).toString();
+  if (kind == QStringLiteral("displaySelect")) {
+    g_displayIndex = qBound(0, event.value(QStringLiteral("index")).toInt(0), 7);
+    return {};
+  }
+  if (kind == QStringLiteral("mediaQuality"))
+    return {};
   const double x = event.value(QStringLiteral("x")).toDouble(state.x);
   const double y = event.value(QStringLiteral("y")).toDouble(state.y);
   if (kind == QStringLiteral("pointerDown") ||

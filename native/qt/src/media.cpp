@@ -54,7 +54,7 @@ void ScreenCapture::noteFailure(const QString &reason) {
 void ScreenCapture::setConfig(int maxWidth, int maxHeight, int fps) {
   maxWidth_ = qMax(160, maxWidth);
   maxHeight_ = qMax(120, maxHeight);
-  timer_.setInterval(1000 / qBound(1, fps, 15));
+  timer_.setInterval(1000 / qBound(1, fps, 60));
 }
 
 void ScreenCapture::start() {
@@ -79,12 +79,14 @@ void ScreenCapture::stop() {
 }
 
 void ScreenCapture::grabOnce() {
-  QScreen *screen = QGuiApplication::primaryScreen();
+  const QList<QScreen *> screens = QGuiApplication::screens();
+  QScreen *screen = screens.value(displayIndex_, QGuiApplication::primaryScreen());
   if (!screen) {
     noteFailure(QStringLiteral("截屏不可用:未找到显示器"));
     return;
   }
-  // grabWindow(0)=主显示器整屏(多屏只共享主屏,状态里注明)。
+  // grabWindow(0)=所选显示器整屏;主控可 displaySelect 切换,
+  // 注入端按同一显示器矩形映射坐标(见 input_inject)。
   // Wayland 合成器通常拒绝,空图如实报错;Windows 锁屏/UAC
   // 安全桌面时返回全黑图,靠下方全黑检测提示,不发假成功。
   const QPixmap pixmap = screen->grabWindow(0);

@@ -27,6 +27,8 @@ public:
   // WebRTC 会话总控:截屏帧喂 I420 编码上行。
   void setWebRtc(WebRtcSessions *webrtc) { webrtc_ = webrtc; }
   void setConfig(int maxWidth, int maxHeight, int fps);
+  void setDisplayIndex(int index) { displayIndex_ = index < 0 ? 0 : index; }
+  int displayIndex() const { return displayIndex_; }
   void start();
   void stop();
   bool isCapturing() const { return timer_.isActive(); }
@@ -44,8 +46,9 @@ private:
   Engine *engine_;
   WebRtcSessions *webrtc_ = nullptr;
   QTimer timer_;
-  int maxWidth_ = 1280;
-  int maxHeight_ = 720;
+  int maxWidth_ = 1920;
+  int maxHeight_ = 1080;
+  int displayIndex_ = 0;
   qint64 sent_ = 0;
   qint64 failed_ = 0;
   qint64 consecutiveFailures_ = 0;

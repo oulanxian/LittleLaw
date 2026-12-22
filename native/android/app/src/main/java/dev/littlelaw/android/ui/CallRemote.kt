@@ -480,6 +480,9 @@ internal fun RemoteScreen(
     var mode by remember(sessionKey, androidHost) { mutableStateOf(if (androidHost) TouchMode.Direct else TouchMode.Pad) }
     val mouse = remember(sessionKey, peerId) { RemoteMouse { repository.remoteSendInput(peerId, it) } }
     var speed by remember { mutableStateOf(1f) }
+    var cursorDp by remember { mutableStateOf(14f) }
+    var qualityHeight by remember { mutableStateOf(1080) }
+    var qualityFps by remember { mutableStateOf(30) }
     var zoom by remember(sessionKey) { mutableStateOf(1f) }
     DisposableEffect(activity) {
         val original = activity?.requestedOrientation
@@ -584,8 +587,8 @@ internal fun RemoteScreen(
         when {
             // ---- 主控:画面 + 工具栏 ----
             remote?.state == "active" && isController && peerId.isNotEmpty() -> {
-                RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom,
-                    { zoom = it }, Modifier.weight(1f))
+                Box(Modifier.weight(1f)) { RemoteCanvas(peerId, repository, enabled, mode, androidHost, mouse, speed, zoom,
+                    { zoom = it }, Modifier.fillMaxSize(), cursorDp) }
                 if (!expanded) {
                     TextButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
                         Text("显示工具  ⌃")
@@ -609,8 +612,27 @@ internal fun RemoteScreen(
                                     }
                                     if (!androidHost) DropdownMenuItem(text = { Text("指针速度  " + speed + "×") },
                                         onClick = { speed = when (speed) { 1f -> 1.6f; 1.6f -> 0.6f; else -> 1f } })
+                                    DropdownMenuItem(text = { Text("指针大小  " + cursorDp.toInt()) },
+                                        onClick = { cursorDp = when (cursorDp) { 14f -> 18f; 18f -> 24f; else -> 14f } })
                                     DropdownMenuItem(text = { Text(if (paused) "恢复操作" else "暂停操作") },
                                         onClick = { paused = !paused; tools = false; typing = false })
+                                }
+                                listOf(480 to 854, 720 to 1280, 1080 to 1920, 1440 to 2560).forEach { (h, w) ->
+                                    DropdownMenuItem(text = { Text("画质 " + h + "p" + if (qualityHeight == h) " ✓" else "") },
+                                        onClick = { qualityHeight = h; tools = false
+                                            repository.remoteSendInput(peerId, JSONObject().put("kind", "mediaQuality")
+                                                .put("width", w).put("height", h).put("fps", qualityFps)) })
+                                }
+                                listOf(15, 30, 60).forEach { fps ->
+                                    DropdownMenuItem(text = { Text("帧率 " + fps + "fps" + if (qualityFps == fps) " ✓" else "") },
+                                        onClick = { qualityFps = fps; tools = false
+                                            repository.remoteSendInput(peerId, JSONObject().put("kind", "mediaQuality")
+                                                .put("width", qualityHeight * 16 / 9).put("height", qualityHeight).put("fps", fps)) })
+                                }
+                                (0 until 4).forEach { index ->
+                                    DropdownMenuItem(text = { Text("显示器 " + (index + 1)) },
+                                        onClick = { tools = false
+                                            repository.remoteSendInput(peerId, JSONObject().put("kind", "displaySelect").put("index", index)) })
                                 }
                                 if (activity != null) DropdownMenuItem(text = { Text(if (landscape) "切换竖屏" else "切换横屏") },
                                     onClick = {
@@ -744,6 +766,7 @@ private fun RemoteCanvas(
     zoom: Float,
     onZoom: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    cursorDp: Float = 14f,
 ) {
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     val webrtcBitmap by repository.webrtc.remoteBitmap.collectAsState()
@@ -903,9 +926,20 @@ private fun RemoteCanvas(
                 Canvas(Modifier.fillMaxSize()) {
                     val center = Offset(bounds.left + cursor.first * bounds.width,
                         bounds.top + cursor.second * bounds.height)
-                    drawCircle(Color.Black, 8.dp.toPx(), center)
-                    drawCircle(Color.White, 6.dp.toPx(), center)
-                    drawCircle(if (mouse.held) Color(0xffff8426) else Color(0xff107363), 4.dp.toPx(), center)
+                    // 小箭头指针:尖端即真实落点,不用大圆点遮画面。
+                    val s = cursorDp.dp.toPx()
+                    val arrow = androidx.compose.ui.graphics.Path().apply {
+                        moveTo(center.x, center.y)
+                        lineTo(center.x, center.y + s)
+                        lineTo(center.x + s * 0.32f, center.y + s * 0.72f)
+                        lineTo(center.x + s * 0.52f, center.y + s * 1.05f)
+                        lineTo(center.x + s * 0.72f, center.y + s * 0.92f)
+                        lineTo(center.x + s * 0.52f, center.y + s * 0.62f)
+                        lineTo(center.x + s * 0.85f, center.y + s * 0.62f)
+                        close()
+                    }
+                    drawPath(arrow, if (mouse.held) Color(0xffff8426) else Color.White)
+                    drawPath(arrow, Color.Black, style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
                 }
             }
         }
@@ -966,6 +1000,9 @@ private fun RemoteKeyboard(androidHost: Boolean, mac: Boolean, compact: Boolean,
             TextButton(onClick = { keyboard.keys(primary, code) }) { Text(label) }
         }
         TextButton(onClick = { keyboard.keys(if (mac) primary else 0x01000023, 0x01000001) }) { Text("切换窗口") }
+        TextButton(onClick = { keyboard.keys(0x01000022) }) { Text("Win") }
+        TextButton(onClick = { keyboard.keys(0x01000023, 0x01000001) }) { Text("Alt+Tab") }
+        TextButton(onClick = { keyboard.keys(0x01000021, 0x01000020, 0x01000007) }) { Text("任务管理器") }
         listOf("回车" to 4, "退格" to 3, "Tab" to 1, "Esc" to 0, "←" to 18,
             "↑" to 19, "↓" to 21, "→" to 20).forEach { (label, key) ->
             TextButton(onClick = { keyboard.keys(0x01000000 + key) }) { Text(label) }
