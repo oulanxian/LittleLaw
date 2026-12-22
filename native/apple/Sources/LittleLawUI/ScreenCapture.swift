@@ -266,7 +266,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         guard CGPreflightScreenCaptureAccess() else {
             emitStatus(ScreenCaptureStatus(
                 phase: .blocked, message: "请先允许屏幕录制",
-                guidance: "打开系统设置，允许 LittleLaw 录制屏幕后重试。",
+                guidance: "打开系统设置允许 LittleLaw 录制屏幕；已开启仍提示时，重启 LittleLaw 后重试（macOS 录屏授权需重启应用才生效）。",
                 canRetry: true))
             return
         }

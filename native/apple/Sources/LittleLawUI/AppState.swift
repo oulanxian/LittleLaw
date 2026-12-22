@@ -267,22 +267,48 @@ public final class AppState: ObservableObject {
     #if os(macOS)
     @Published private(set) var screenAllowed = CGPreflightScreenCaptureAccess()
     @Published private(set) var inputAllowed = AXIsProcessTrusted()
+    /// 已引导用户去系统设置开屏幕录制。macOS 的 TCC
+    /// 录屏授权对已运行进程不热更新：设置里已开启、
+    /// CGPreflightScreenCaptureAccess 仍返回旧值，直到
+    /// 应用重启才生效（辅助功能则实时更新）。面板据此
+    /// 显示「需重启」指引，而不是让用户对着已开启的
+    /// 开关反复点「去开启」。
+    @Published private(set) var screenPermissionSettingsOpened = false
     private var heldButton: CGMouseButton?
     private var lastPoint = CGPoint.zero
 
     func checkMacPermissions() {
-        screenAllowed = CGPreflightScreenCaptureAccess()
-        inputAllowed = AXIsProcessTrusted()
+        let screen = CGPreflightScreenCaptureAccess()
+        let input = AXIsProcessTrusted()
+        if screenAllowed != screen { screenAllowed = screen }
+        if inputAllowed != input { inputAllowed = input }
+        if screen { screenPermissionSettingsOpened = false }
     }
 
     func openMacPermission(input: Bool) {
-        if !input && !CGPreflightScreenCaptureAccess() && CGRequestScreenCaptureAccess() {
+        if !input {
+            // 首次触发系统弹窗；已拒绝过则立即返回 false。
+            // 无论返回值如何，只要预检仍未通过就打开设置
+            // 页——旧逻辑在 CGRequest 返回 true 时直接
+            // return，用户点了「去开启」却什么都不发生。
+            _ = CGRequestScreenCaptureAccess()
             checkMacPermissions()
-            return
+            if screenAllowed { return }
+            screenPermissionSettingsOpened = true
         }
         let pane = input ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// 重启应用使新开的屏幕录制授权对本进程生效。
+    func relaunchMacApp() {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(
+            at: Bundle.main.bundleURL, configuration: configuration) { _, _ in
+            DispatchQueue.main.async { NSApp.terminate(nil) }
         }
     }
     #endif
@@ -2292,7 +2318,9 @@ public final class AppState: ObservableObject {
             #if os(macOS)
             checkMacPermissions()
             if accept && !screenAllowed {
-                showNotice("请先开启屏幕录制权限")
+                showNotice(screenPermissionSettingsOpened
+                    ? "屏幕录制已在系统设置开启时，需重启 LittleLaw 后生效，请在协助页点「立即重启」"
+                    : "请先开启屏幕录制权限")
                 return
             }
             grant.input = grant.input && inputAllowed

@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 import UserNotifications
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 #if os(macOS)
@@ -15,11 +17,35 @@ struct MacPermissionPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             permission("屏幕录制", note: "共享主显示器", input: false, ready: state.screenAllowed)
+            if !state.screenAllowed && state.screenPermissionSettingsOpened {
+                // 录屏授权对已运行进程不热更新：设置里
+                // 已开启、这里仍显示未开启时，重启应用
+                // 后才生效（辅助功能开启后会实时更新）。
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("已在系统设置开启仍显示未开启：macOS 要求重启应用后录屏授权才生效。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("立即重启 LittleLaw") { state.relaunchMacApp() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
             permission("辅助功能", note: "仅在允许对方操作时需要", input: true, ready: state.inputAllowed)
         }
         .onAppear { state.checkMacPermissions() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { state.checkMacPermissions() }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification)) { _ in
+            state.checkMacPermissions()
+        }
+        // 面板可见期间每秒轮询：用户在系统设置里开关
+        // 权限后不必切回应用才更新，邀请弹窗打开期间
+        // 同意按钮也能随授权状态实时解禁。
+        .task {
+            while !Task.isCancelled {
+                state.checkMacPermissions()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
     }
 
@@ -35,6 +61,8 @@ struct MacPermissionPanel: View {
             if ready {
                 Text("已开启").foregroundStyle(.secondary)
             } else {
+                Button("重新检测") { state.checkMacPermissions() }
+                    .buttonStyle(.bordered)
                 Button("去开启") { state.openMacPermission(input: input) }
                     .buttonStyle(.bordered)
             }
