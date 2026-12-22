@@ -1265,6 +1265,14 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
   permLay->addWidget(inputBox);
   permLay->addWidget(clipBox);
   permLay->addWidget(fileBox);
+  auto *asRequested = dlgBtn(QStringLiteral("按申请允许"));
+  QStringList requestedNames{QStringLiteral("屏幕")};
+  if (reqInput) requestedNames << QStringLiteral("操作");
+  if (reqClipboard) requestedNames << QStringLiteral("剪贴板");
+  if (reqFile) requestedNames << QStringLiteral("文件");
+  asRequested->setText(QStringLiteral("按申请允许 · ") + requestedNames.join(QStringLiteral("、")));
+  asRequested->setAutoDefault(false);
+  permLay->addWidget(asRequested);
   lay->addWidget(permCard);
   lay->addWidget(muted(QStringLiteral("仅本次生效。共享期间可随时断开。"), 12));
   lay->addStretch();
@@ -1287,10 +1295,20 @@ void MainWindow::showRemoteInvite(const QJsonObject &event) {
       deadline->setText(routeText + QStringLiteral("   ·   %1 秒后过期").arg(qMax<qint64>(0, (left + 999) / 1000)));
       accept->setEnabled(left > 0);
     }
+    asRequested->setVisible(requestedKnown && (reqInput != inputBox->isChecked() ||
+        reqClipboard != clipBox->isChecked() || reqFile != fileBox->isChecked()));
+    asRequested->setEnabled(accept->isEnabled());
     accept->setText(inputBox->isChecked() ? QStringLiteral("允许操作") : QStringLiteral("共享屏幕"));
   };
   connect(clock, &QTimer::timeout, dialog, tick);
-  connect(inputBox, &QCheckBox::toggled, dialog, tick);
+  for (auto *box : {inputBox, clipBox, fileBox})
+    connect(box, &QCheckBox::toggled, dialog, tick);
+  connect(asRequested, &QPushButton::clicked, dialog, [=] {
+    inputBox->setChecked(reqInput);
+    clipBox->setChecked(reqClipboard);
+    fileBox->setChecked(reqFile);
+    accept->click();
+  });
   tick();
   clock->start(500);
   auto responded = std::make_shared<bool>(false);

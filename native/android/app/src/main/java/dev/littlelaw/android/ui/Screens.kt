@@ -1856,17 +1856,28 @@ fun AssistScreen(
                         Text(when {
                             !selected.online -> "当前离线，建议等对方上线后再申请。"
                             selected.supportsViewOnly -> "此设备仅支持查看应用内画面。"
-                            else -> "对方确认后才能连接，操作权限由对方决定。"
+                            else -> "查看屏幕为必选，按需申请以下权限。"
                         }, style = MaterialTheme.typography.bodySmall)
-                        Button(modifier = Modifier.fillMaxWidth(), onClick = {
-                            repository.remoteRequest(selected, viewOnly = selected.supportsViewOnly)
-                        }) { Text(if (selected.supportsViewOnly) "仅查看屏幕" else "操作对方设备") }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!selected.supportsViewOnly) {
-                                OutlinedButton(modifier = Modifier.weight(1f), onClick = {
-                                    repository.remoteRequest(selected, viewOnly = true)
-                                }) { Text("仅查看") }
+                        var input by remember(selected.deviceId) { mutableStateOf(!selected.supportsViewOnly) }
+                        var clip by remember(selected.deviceId) { mutableStateOf(false) }
+                        var files by remember(selected.deviceId) { mutableStateOf(false) }
+                        var key by remember(selected.deviceId) { mutableStateOf("") }
+                        if (!selected.supportsViewOnly) {
+                            SettingsSwitchRow("操作设备", "鼠标、键盘或触控", input) { input = it }
+                            SettingsSwitchRow("剪贴板", "共享文本", clip) { clip = it }
+                            SettingsSwitchRow("传输文件", "允许本次发送文件", files) { files = it }
+                            if (!selected.platform.equals("android", ignoreCase = true)) {
+                                OutlinedTextField(value = key, onValueChange = { key = it },
+                                    modifier = Modifier.fillMaxWidth(), singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    label = { Text("预授权密钥（留空由对方确认）") })
                             }
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(modifier = Modifier.weight(1f), onClick = {
+                                repository.remoteRequest(selected, !input, clip, files, key)
+                                key = ""
+                            }) { Text(if (key.isEmpty()) "申请连接" else "密钥连接") }
                             OutlinedButton(modifier = Modifier.weight(1f),
                                 onClick = { inviting = selected.deviceId }) { Text("邀请对方帮我") }
                         }

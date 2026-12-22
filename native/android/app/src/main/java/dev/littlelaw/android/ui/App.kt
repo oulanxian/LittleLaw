@@ -411,6 +411,19 @@ fun LittleLawApp(repository: EngineRepository) {
                             enabled = !incoming.requestedKnown ||
                                 incoming.requestedFile,
                         ) { grantFile = it }
+                        if (incoming.requestedKnown && (grantInput != incoming.requestedInput ||
+                                grantClipboard != incoming.requestedClipboard || grantFile != incoming.requestedFile)) {
+                            val requested = listOfNotNull(
+                                "屏幕", "操作".takeIf { incoming.requestedInput },
+                                "剪贴板".takeIf { incoming.requestedClipboard },
+                                "文件".takeIf { incoming.requestedFile },
+                            ).joinToString("、")
+                            TextButton(enabled = left > 0, onClick = {
+                                repository.remoteRespond(incoming.peerId, accept = true,
+                                    requestKey = incoming.requestKey, input = incoming.requestedInput,
+                                    clipboard = incoming.requestedClipboard, file = incoming.requestedFile)
+                            }) { Text("按申请允许 · " + requested) }
+                        }
                         Text("共享前还需系统确认。可在通知栏随时停止。")
                     }
                 },

@@ -13,6 +13,8 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QDialog>
+#include <QCheckBox>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -3256,12 +3258,9 @@ QWidget *MainWindow::buildAssist() {
     tl->addLayout(top);
     auto *ops = new QHBoxLayout;
     ops->setSpacing(10);
-    auto *request = primaryBtn(QStringLiteral("操作对方设备"));
-    auto *view = d.viewOnly() ? primaryBtn(QStringLiteral("仅查看屏幕"))
-                              : ghostBtn(QStringLiteral("仅查看屏幕"));
-    request->setVisible(!d.viewOnly());
+    auto *request = primaryBtn(QStringLiteral("申请连接"));
     auto *invite = ghostBtn(QStringLiteral("邀请对方帮我"));
-    for (auto *action : {request, view, invite}) {
+    for (auto *action : {request, invite}) {
       action->setMinimumHeight(42);
       action->setEnabled(remoteState_ == RemoteState::Idle);
       ops->addWidget(action, 1);
@@ -3275,7 +3274,6 @@ QWidget *MainWindow::buildAssist() {
       remoteRequest(d, viewOnly);
     };
     connect(request, &QPushButton::clicked, this, [ask] { ask(false); });
-    connect(view, &QPushButton::clicked, this, [ask] { ask(true); });
     connect(invite, &QPushButton::clicked, this, [this, d] {
       if (demoMode_) hint(QStringLiteral("已邀请 %1 帮忙（演示）").arg(d.name));
       else remoteInviteControl(d);
@@ -3284,7 +3282,7 @@ QWidget *MainWindow::buildAssist() {
     auto *help = muted(d.viewOnly()
         ? QStringLiteral("此设备仅支持共享应用内画面。邀请对方帮忙时，你仍可在本机确认操作权限。")
         : d.online
-        ? QStringLiteral("对方确认后才能连接。选择“邀请对方帮我”会发送消息，稍后由你确认共享权限。")
+        ? QStringLiteral("申请时可选择权限或使用预授权密钥。选择“邀请对方帮我”会发送消息，稍后由你确认共享权限。")
         : QStringLiteral("设备离线，邀请消息会排队发送。建议等对方上线后再申请协助。"), 12);
     help->setWordWrap(true);
     tl->addWidget(help);
@@ -3678,7 +3676,38 @@ void MainWindow::remoteRequest(const Device &d, bool viewOnly) {
     hint(QStringLiteral("已有协助会话进行中,先断开再请求控制"));
     return;
   }
-  viewOnly = viewOnly || d.viewOnly();
+  QDialog form(this);
+  form.setWindowTitle(QStringLiteral("申请连接 · %1").arg(d.name));
+  form.setMinimumWidth(340);
+  auto *layout = new QVBoxLayout(&form);
+  layout->setSpacing(12);
+  layout->addWidget(label(QStringLiteral("查看屏幕"), 17, QFont::DemiBold));
+  QCheckBox input(QStringLiteral("操作设备")), clip(QStringLiteral("共享剪贴板")),
+            files(QStringLiteral("传输文件"));
+  input.setChecked(!viewOnly && !d.viewOnly());
+  if (!d.viewOnly()) {
+    for (auto *box : {&input, &clip, &files}) layout->addWidget(box);
+  }
+  QLineEdit key;
+  key.setEchoMode(QLineEdit::Password);
+  key.setPlaceholderText(QStringLiteral("预授权密钥（留空由对方确认）"));
+  if (!d.viewOnly() && d.platform.compare("android", Qt::CaseInsensitive) != 0)
+    layout->addWidget(&key);
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("连接"));
+  buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+  connect(buttons, &QDialogButtonBox::accepted, &form, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, &form, &QDialog::reject);
+  layout->addWidget(buttons);
+  if (!form.exec() || !realMode() || remoteState_ != RemoteState::Idle) return;
+  viewOnly = !input.isChecked();
+  QJsonObject params{{"peerId", d.deviceId}, {"reason", QStringLiteral("申请共享屏幕")},
+                     {"permissions", remotePermissions(!viewOnly, clip.isChecked(), files.isChecked())}};
+  if (!key.text().isEmpty()) {
+    params.insert("mode", "unattended");
+    params.insert("password", key.text());
+    key.clear();
+  }
   assistTargetId_ = d.deviceId;
   remotePeerId_ = d.deviceId;
   remotePeerName_ = d.name;
@@ -3686,12 +3715,7 @@ void MainWindow::remoteRequest(const Device &d, bool viewOnly) {
   const QString action = viewOnly ? QStringLiteral("查看屏幕") : QStringLiteral("操作设备");
   remoteLog(QStringLiteral("向 %1 申请%2").arg(d.name, action));
   QString err;
-  const auto outcome = engine_->call(QStringLiteral("remote.request"),
-                QJsonObject{{"peerId", d.deviceId},
-                            {"reason", viewOnly ? QStringLiteral("申请仅查看你的屏幕")
-                                               : QStringLiteral("申请操作你的设备")},
-                            {"permissions", remotePermissions(!viewOnly, !viewOnly, !viewOnly)}},
-                &err);
+  const auto outcome = engine_->call(QStringLiteral("remote.request"), params, &err);
   if (!err.isEmpty()) {
     remoteState_ = RemoteState::Idle;
     remoteLog(QStringLiteral("请求控制失败:%1;%2")

@@ -2154,7 +2154,8 @@ public final class AppState: ObservableObject {
     /// transportRouted=false 表示中转未连、信令排队，
     /// 如实标注，不假装已发出。
     public func remoteRequest(peer: Peer, unattendedPassword: String = "",
-                              viewOnly: Bool = false) async {
+                              viewOnly: Bool = false, clipboard: Bool = false,
+                              file: Bool = false) async {
         guard let engine else {
             showNotice("内核未连接，无法申请协助")
             return
@@ -2172,13 +2173,12 @@ public final class AppState: ObservableObject {
         appendRemoteLog("向 \(peer.displayName) 发起协助申请（\(linkText(peerId: peer.deviceId))）")
         do {
             let screenOnly = viewOnly || peer.viewOnlyHost
-            let permissions = screenOnly
-                ? RemotePermissions(input: false, clipboard: false, file: false)
-                : requestedPermissions
+            let permissions = RemotePermissions(input: !screenOnly,
+                clipboard: !peer.viewOnlyHost && clipboard, file: !peer.viewOnlyHost && file)
             let outcome = try await engine.remoteRequest(
                 peerId: peer.deviceId, permissions: permissions,
                 unattendedPassword: unattendedPassword,
-                reason: screenOnly ? "申请仅查看你的屏幕" : "申请操作你的设备")
+                reason: "申请共享屏幕")
             let routed = outcome["transportRouted"]?.boolValue ?? true
             let queued = outcome["queuedSignals"]?.intValue ?? 0
             appendRemoteLog(routed

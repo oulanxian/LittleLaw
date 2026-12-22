@@ -1347,8 +1347,8 @@ struct MessageBubble: View {
                 Text("对方邀请你协助，连接范围由对方授权决定。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Button {
-                    Task { await state.remoteRequest(peer: peer) }
+                NavigationLink {
+                    AssistView(targetPeer: peer)
                 } label: {
                     Label(peer.viewOnlyHost ? "申请查看" : "申请操作", systemImage: "cursorarrow.click")
                         .frame(maxWidth: .infinity)

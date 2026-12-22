@@ -53,6 +53,9 @@ struct MacPermissionPanel: View {
 struct AssistView: View {
     @EnvironmentObject private var state: AppState
     @State private var unattendedPassword = ""
+    @State private var requestInput = true
+    @State private var requestClipboard = false
+    @State private var requestFiles = false
     @State private var publicTargetId = ""
     @State private var publicTargetCode = ""
     /// 从设备详情进入时带目标设备；从工作台进入时为空、需先选设备。
@@ -115,7 +118,12 @@ struct AssistView: View {
         .navigationTitle("远程协助")
         .onAppear { selectInitialDevice() }
         .onChange(of: state.peers.map(\.deviceId)) { _, _ in selectInitialDevice() }
-        .onChange(of: selectedID) { _, _ in unattendedPassword = "" }
+        .onChange(of: selectedID) { _, _ in
+            unattendedPassword = ""
+            requestInput = true
+            requestClipboard = false
+            requestFiles = false
+        }
         .onChange(of: state.publicRemote.hostState) { _, value in
             if value != "idle" { showTemporary = true }
         }
@@ -162,46 +170,44 @@ struct AssistView: View {
                 if let peer = state.peers.first(where: { $0.deviceId == selectedID }) {
                     LabeledContent("连接", value: state.linkText(peerId: peer.deviceId))
                     modeButtons(peer: peer)
-                    DisclosureGroup("高级连接选项") {
-                        SecureField("已预设的无人值守密码", text: $unattendedPassword)
-                    }
+
                 }
             }
         }
     }
 
-    /// 双模式按钮组（协助页与目标设备共用同一套文案口径）。
+    /// 受控方的共享默认值不影响本次申请。
     @ViewBuilder
     private func modeButtons(peer: Peer) -> some View {
         let busy = !state.engineReady
             || state.remoteState.state != "idle"
             || state.remoteInvitePeer != nil
-        VStack(spacing: 8) {
+        VStack(spacing: 12) {
+            if !peer.viewOnlyHost {
+                Toggle("操作设备", isOn: $requestInput)
+                Toggle("共享剪贴板", isOn: $requestClipboard)
+                Toggle("传输文件", isOn: $requestFiles)
+                if peer.platform?.lowercased() != "android" {
+                    SecureField("预授权密钥（留空由对方确认）", text: $unattendedPassword)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
             Button {
+                let key = unattendedPassword
+                unattendedPassword = ""
                 Task {
-                    await state.remoteRequest(peer: peer, unattendedPassword: unattendedPassword)
+                    await state.remoteRequest(peer: peer, unattendedPassword: key,
+                        viewOnly: !requestInput, clipboard: requestClipboard, file: requestFiles)
                 }
             } label: {
-                modeLabel(
-                    title: peer.viewOnlyHost ? "仅查看屏幕" : "操作对方设备",
-                    subtitle: peer.viewOnlyHost ? "仅共享应用内画面" : "操作范围由对方确认",
-                    systemImage: peer.viewOnlyHost ? "eye" : "cursorarrow.click")
+                modeLabel(title: unattendedPassword.isEmpty ? "申请连接" : "密钥连接",
+                    subtitle: peer.viewOnlyHost ? "仅共享应用内画面" : "查看屏幕及以上所选权限",
+                    systemImage: peer.viewOnlyHost || !requestInput ? "eye" : "cursorarrow.click")
             }
             .buttonStyle(.borderedProminent)
-            HStack(spacing: 10) {
-                if !peer.viewOnlyHost {
-                    Button("仅查看屏幕") {
-                        Task {
-                            await state.remoteRequest(peer: peer,
-                                unattendedPassword: unattendedPassword, viewOnly: true)
-                        }
-                    }
-                }
-                Button("邀请对方帮我") {
-                    Task { await state.remoteInvite(peer: peer) }
-                }
-            }
-            .buttonStyle(.bordered)
+            Button("邀请对方帮我") {
+                Task { await state.remoteInvite(peer: peer) }
+            }.buttonStyle(.bordered)
         }
         .disabled(busy)
     }

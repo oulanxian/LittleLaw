@@ -1549,7 +1549,10 @@ class EngineRepository(context: Context) {
      * 本机是主控。transportRouted=false 表示中转未连、信令
      * 排队,如实标注,不假装已发出。
      */
-    fun remoteRequest(peer: PeerInfo, viewOnly: Boolean = false) {
+    fun remoteRequest(
+        peer: PeerInfo, viewOnly: Boolean = false, clipboard: Boolean = false,
+        file: Boolean = false, accessKey: String = "",
+    ) {
         val onlyScreen = viewOnly || peer.supportsViewOnly
         val action = if (onlyScreen) "查看屏幕" else "操作设备"
         val current = engineOrNotice() ?: return
@@ -1574,9 +1577,15 @@ class EngineRepository(context: Context) {
                     "remote.request",
                     JSONObject()
                         .put("peerId", peer.deviceId)
-                        .put("permissions", if (onlyScreen) permissionsJson(false, false, false)
-                            else requestedPermissionsJson())
-                        .put("reason", if (onlyScreen) "申请仅查看你的屏幕" else "申请操作你的设备"),
+                        .put("permissions", permissionsJson(!onlyScreen,
+                            clipboard && !peer.supportsViewOnly, file && !peer.supportsViewOnly))
+                        .apply {
+                            if (accessKey.isNotEmpty()) {
+                                put("mode", "unattended")
+                                put("password", accessKey)
+                            }
+                        }
+                        .put("reason", "申请共享屏幕"),
                 )
             }.fold(
                 onSuccess = { outcome ->

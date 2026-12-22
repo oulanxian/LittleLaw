@@ -817,6 +817,16 @@ struct RemoteInviteView: View {
                         #endif
                     }
                     Divider()
+                    if !isPublic, let requested = incoming.requested {
+                        let allowed = availableRequest(requested)
+                        if allowed.input != grant.input || allowed.clipboard != grant.clipboard || allowed.file != grant.file {
+                            Button("按申请允许 · " + ["屏幕", allowed.input ? "操作" : "",
+                                allowed.clipboard ? "剪贴板" : "", allowed.file ? "文件" : ""]
+                                .filter { !$0.isEmpty }.joined(separator: "、")) {
+                                respond(accept: true, selected: allowed)
+                            }.disabled(!canShare)
+                        }
+                    }
                     Text(hasOptionalPermissions ? "本次允许对方" : "仅查看屏幕")
                         .font(.subheadline.bold())
                     #if os(macOS)
@@ -866,13 +876,23 @@ struct RemoteInviteView: View {
         }
     }
 
-    private func respond(accept: Bool) {
+    private func availableRequest(_ requested: RemotePermissions) -> RemotePermissions {
+        var result = requested
+        #if os(macOS)
+        result.input = result.input && state.inputAllowed
+        #else
+        result.input = false
+        #endif
+        return result
+    }
+
+    private func respond(accept: Bool, selected: RemotePermissions? = nil) {
         responding = true
         Task {
             if isPublic {
                 await state.publicRespond(accept: accept, permissions: grant)
             } else {
-                await state.remoteRespond(incoming, accept: accept, permissions: grant)
+                await state.remoteRespond(incoming, accept: accept, permissions: selected ?? grant)
             }
             responding = false
         }
