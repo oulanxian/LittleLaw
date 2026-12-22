@@ -636,7 +636,7 @@ fn clear_readonly(path: &Path) -> bool {
     fs::set_permissions(path, perms).is_ok()
 }
 
-fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     let tmp = path.with_extension(match path.extension() {
         Some(ext) => format!("{}.tmp", ext.to_string_lossy()),
         None => "tmp".to_string(),

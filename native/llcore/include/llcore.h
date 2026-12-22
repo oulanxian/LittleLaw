@@ -712,6 +712,11 @@ void llcore_engine_close(llcore_engine_t *handle);
  *     投递。
  *     键鼠注入不在 facade 内:门控通过的输入以 remoteInput
  *     事件交平台注入层)
+ *     remote.trustedAccess{action:"load"|"set"|"clear",
+ *       peerId?,password?,permissions?} desktop UI only. Load once
+ *       at startup. Set pins one paired device and replaces the
+ *       previous grant. Clear ends active unattended sharing.
+ *       Returns {enabled,peerId?,permissions?}, never credentials.
  *     remote.request{peerId,permissions{view,input,clipboard,
  *       file},capability?,mode?:"interactive"|"unattended",
  *       password?,reason?,nowMs?}->{state:"requesting",signals,

@@ -2090,6 +2090,28 @@ impl RemoteHost {
         }
     }
 
+    /// Use the paired owner's scope for exactly one unattended request.
+    /// Interactive responses and the next peer must not inherit its privileges.
+    pub(crate) fn on_trusted_message(
+        &mut self,
+        fingerprint: &str,
+        msg: RemoteMessage,
+        now_ms: i64,
+        capability: Capability,
+        permissions: Permissions,
+        verifier: [u8; 32],
+    ) -> HostOutcome {
+        debug_assert!(matches!(&msg, RemoteMessage::Request(r) if r.mode == RequestMode::Unattended));
+        let previous = (self.config.capability, self.config.allowed_permissions);
+        self.config.capability = capability;
+        self.config.allowed_permissions = permissions;
+        self.restore_unattended(true, Some(verifier));
+        let outcome = self.on_message(fingerprint, msg, now_ms);
+        self.restore_unattended(false, None);
+        (self.config.capability, self.config.allowed_permissions) = previous;
+        outcome
+    }
+
     /// 处理对端消息。`authenticated_fingerprint` 必须来自传输层
     /// 认证(见模块信任模型),不能取消息内自报值。
     pub fn on_message(

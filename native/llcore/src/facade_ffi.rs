@@ -76,6 +76,7 @@ use crate::proto::{
     CallAnswer, CallCandidate, CallEnd, CallOffer, Envelope, FileData, FileDataAck,
     FileFetchRequest, Payload,
 };
+mod trusted;
 use crate::remote::{
     self, Capability, ControllerConfig, ControllerEvent, DisplayInfo, HostConfig, HostEvent,
     InputEvent, Modifiers, MouseButton, Permissions, RemoteController, RemoteHost, RemoteMessage,
@@ -3552,6 +3553,7 @@ enum SignalChannel {
 
 /// 远控 facade 状态:双状态机 + 出站信令队列。
 struct RemoteFacade {
+    trusted: Option<trusted::Grant>,
     host: RemoteHost,
     controller: RemoteController,
     /// 本机平台被控能力上限(respond 时 input=false 再降 ViewOnly)。
@@ -3638,6 +3640,7 @@ impl RemoteFacade {
         let controller =
             RemoteController::new(ControllerConfig::new(&identity.fingerprint, &name))?;
         Ok(RemoteFacade {
+            trusted: None,
             host,
             controller,
             platform_capability: capability,
@@ -4540,7 +4543,16 @@ fn handle_remote_signal(
                 return events;
             }
         }
-        let out = remote.host.on_message(&auth_fp, msg, now);
+        let scope = remote.trusted.as_ref()
+            .filter(|_| matches!(&msg, RemoteMessage::Request(req)
+                if req.mode == remote::RequestMode::Unattended))
+            .filter(|grant| grant.valid(engine, from_peer_id))
+            .map(|grant| grant.scope(remote.platform_capability));
+        let out = match scope {
+            Some((cap, perms, verifier)) => remote.host.on_trusted_message(
+                &auth_fp, msg, now, cap, perms, verifier),
+            None => remote.host.on_message(&auth_fp, msg, now),
+        };
         for e in &out.events {
             // 仅状态机确认进入待授权或已连接时绑定；Busy 等拒绝不改当前对象。
             if matches!(e, HostEvent::RequestReceived(_) | HostEvent::SessionStarted(_)) {
@@ -5008,7 +5020,16 @@ fn public_audit_json(remote: &RemoteFacade) -> Value {
 fn remote_tick(engine: &Engine, now: i64) -> Vec<Value> {
     let mut remote = lock(&engine.remote);
     let mut events = Vec::new();
-    let host_out = remote.host.tick(now);
+    let revoked = remote.host.session_info().is_some_and(|s| s.unattended)
+        && !remote.trusted.as_ref().is_some_and(|grant| {
+            remote.host_peer_id.as_deref().is_some_and(|peer| grant.valid(engine, peer))
+        });
+    let host_out = if revoked {
+        remote.trusted = None;
+        remote.host.end_session(now)
+    } else {
+        remote.host.tick(now)
+    };
     if let Some(peer_id) = remote.host_peer_id.clone() {
         remote.queue_messages(&peer_id, &host_out.send);
     }
@@ -5505,6 +5526,7 @@ fn dispatch_remote(engine: &Engine, name: &str, v: &Value) -> Result<Value> {
                 vec![("remote", remote_state_json(engine, &remote))],
             ))
         }
+        "trustedAccess" => trusted::configure(engine, v, now),
         "configure" => {
             let mut remote = lock(&engine.remote);
             if let Some(c) = opt_str(v, "capability").and_then(parse_capability) {
@@ -9590,6 +9612,58 @@ mod remote_facade_tests {
             ("nowMs", iv(now)),
             ("permissions", obj(vec![("input", bv(true)), ("clipboard", bv(true))])),
         ]).to_json())
+    }
+
+    #[test]
+    fn remote_trusted_access_is_paired_scoped_persistent_and_revocable() {
+        let a = temp_engine("phone", "Alice");
+        let b = temp_engine("desktop", "Bob");
+        let c = temp_engine("other", "Carol");
+        pair_up(&a, &b);
+        pair_up(&c, &b);
+        let key = "test-strong-key-439";
+        let setup = |pw: &str| obj(vec![
+            ("method", sv("remote.trustedAccess")), ("action", sv("set")),
+            ("peerId", sv(&a.identity.device_id)), ("password", sv(pw)),
+            ("permissions", obj(vec![("view", bv(true)), ("input", bv(true))])),
+        ]).to_json();
+        let request = |from: &Engine, pw: &str, now: i64| {
+            let output = call(from, &obj(vec![
+                ("method", sv("remote.request")), ("peerId", sv(&b.identity.device_id)),
+                ("mode", sv("unattended")), ("password", sv(pw)), ("nowMs", iv(now)),
+                ("permissions", obj(vec![("input", bv(true)), ("file", bv(true)), ("clipboard", bv(true))])),
+            ]).to_json());
+            assert!(!output.to_json().contains(pw));
+            deliver(from, &b, &output, now + 1)
+        };
+        let load = r#"{"method":"remote.trustedAccess","action":"load"}"#;
+        assert_eq!(call(&b, load).get("enabled"), Some(&bv(false)));
+        assert!(dispatch(&b, &setup("weak")).is_err());
+        let saved = call(&b, &setup(key));
+        assert!(!saved.to_json().contains(key));
+        assert_eq!(saved.get("enabled"), Some(&bv(true)));
+        lock(&b.remote).trusted = None;
+        assert_eq!(call(&b, load).get("enabled"), Some(&bv(true)));
+        assert!(has_type(&request(&c, key, 1000), "remoteRejected"));
+        assert!(has_type(&request(&a, "wrong-test-key", 4000), "remoteRejected"));
+        assert!(has_type(&request(&a, key, 10000), "remoteAccepted"));
+        let session = lock(&b.remote).host.session_info().unwrap();
+        assert!(session.unattended && session.capability.allows_input());
+        assert!(!session.permissions.contains(Permissions::CLIPBOARD_TO_HOST));
+        assert!(!session.permissions.contains(Permissions::FILE_DROP));
+        assert!(dispatch(&b, &setup(key)).is_err());
+        let clear = call(&b, r#"{"method":"remote.trustedAccess","action":"clear","nowMs":11000}"#);
+        deliver(&b, &a, &clear, 11001);
+        assert!(lock(&b.remote).host.session_info().is_none());
+        assert_eq!(call(&b, load).get("enabled"), Some(&bv(false)));
+        assert!(has_type(&request(&a, key, 14000), "remoteRejected"));
+        call(&b, &setup(key));
+        let mut peer = b.store.get_peer(&a.identity.device_id).unwrap().unwrap();
+        peer.token = "re-paired".into();
+        b.store.upsert_peer(&peer).unwrap();
+        assert!(has_type(&request(&a, key, 18000), "remoteRejected"));
+        assert!(dispatch(&b, load).is_err());
+        assert!(lock(&b.remote).trusted.is_none());
     }
 
     #[test]
