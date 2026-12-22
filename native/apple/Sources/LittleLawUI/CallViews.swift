@@ -1406,3 +1406,40 @@ struct RemoteSessionView: View {
         }
     }
 }
+
+#if os(macOS)
+struct SharingControls: View {
+    @EnvironmentObject private var state: AppState
+    @State private var compact = false
+    let resize: (Bool) -> Void
+
+    var body: some View {
+        let session = state.remoteState
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "display").foregroundStyle(.green)
+                Text(session.grantedInput == true ? "正在被控" : "共享中").bold()
+                Text(state.peerName(session.peerId ?? "")).lineLimit(1)
+                Spacer()
+                Button(compact ? "详情" : "收起") {
+                    compact.toggle()
+                    resize(compact)
+                }
+                Button("断开") { Task { await state.remoteEnd() } }
+                    .buttonStyle(.borderedProminent).tint(.red)
+            }
+            if !compact {
+                Text([session.unattended ? "密钥连接" : "本次授权",
+                      session.grantedInput == true ? "键鼠" : "仅查看",
+                      session.grantedClipboard == true ? "剪贴板" : "",
+                      session.grantedFile == true ? "文件" : ""]
+                    .filter { !$0.isEmpty }.joined(separator: "  ·  "))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(width: 380, height: compact ? 58 : 104)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+#endif

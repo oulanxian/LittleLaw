@@ -49,7 +49,8 @@ public struct RootView: View {
         if state.publicAlert != nil { return .publicInvite }
         if state.pairAlert != nil { return .pair }
         #if os(macOS)
-        if state.remoteSessionPresented, state.remoteSessionLive {
+        if state.remoteSessionPresented, state.remoteSessionLive,
+           !(state.remoteState.role == "host" && state.remoteState.state == "active") {
             return .remoteSession
         }
         #endif

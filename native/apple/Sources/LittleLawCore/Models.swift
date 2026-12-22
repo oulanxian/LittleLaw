@@ -245,6 +245,7 @@ public struct RemoteStateInfo: Equatable, Sendable {
     public var requestKey: String?
     public var pendingReason: String?
     public var requested: RemotePermissions?
+    public var unattended = false
     public var grantedAnnotation: Bool?
     public var queuedSignals: Int
     public var transportRouted: Bool
@@ -296,6 +297,7 @@ public struct RemoteStateInfo: Equatable, Sendable {
         }
         let session = raw[role == "host" ? "hostSession" : "controllerSession"]
         let granted = session?["permissions"] ?? raw["permissions"] ?? raw["grantedPermissions"] ?? .null
+        unattended = session?["unattended"]?.boolValue ?? false
         grantedAnnotation = granted["annotate"]?.boolValue
         grantedInput = granted["input"]?.boolValue ?? session?["capability"]?.stringValue.map {
             $0 == "fullControl" || $0 == "accessibility"

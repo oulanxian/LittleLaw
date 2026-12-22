@@ -3667,7 +3667,7 @@ const char *kRemoteFacadeMissing =
     "remote 信令调用失败,信令未发出";
 } // namespace
 
-void MainWindow::remoteRequest(const Device &d, bool viewOnly) {
+void MainWindow::remoteRequest(Device d, bool viewOnly) {
   if (!realMode()) {
     hint(QStringLiteral("内核未连接,无法请求控制"));
     return;

@@ -80,7 +80,7 @@ private:
   // 邀请控制=分享我的屏幕邀请对方操作(消息信令通知对方发起
   // 请求控制,我在邀请弹窗确认后被控;内核无 host 主动邀请
   // 方法,不假装有)。
-  void remoteRequest(const Device &d, bool viewOnly = false);
+  void remoteRequest(Device d, bool viewOnly = false);
   void remoteInviteControl(const Device &d);
   void remoteRespond(bool accept, const QString &requestKey, bool input = false,
                      bool clipboard = false, bool file = false);

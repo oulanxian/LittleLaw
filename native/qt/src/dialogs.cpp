@@ -775,11 +775,17 @@ public:
     setMinimumSize(320, 180);
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
+    hover_.setSingleShot(true);
+    connect(&hover_, &QTimer::timeout, this, [this] {
+      if (inputEnabled && onInput && pressed_.isEmpty())
+        onInput({{"kind", "pointerMove"}, {"x", last_.x()}, {"y", last_.y()}, {"button", 0}});
+    });
     setStyleSheet(QStringLiteral("background:#101613;border-radius:16px;"));
   }
   std::function<void(const QJsonObject &)> onInput;
   bool inputEnabled = false;
   void releaseInput() {
+    hover_.stop();
     if (!onInput) return;
     for (int button : pressed_)
       onInput({{"kind", "pointerUp"}, {"button", button}, {"x", last_.x()}, {"y", last_.y()}});
@@ -839,7 +845,7 @@ protected:
     const int button = int(e->button());
     const bool up = e->type() == QEvent::MouseButtonRelease;
     if (up && !pressed_.remove(button)) return;
-    if (e->type() == QEvent::MouseMove && pressed_.isEmpty()) return;
+    if (e->type() == QEvent::MouseMove && e->buttons() && pressed_.isEmpty()) return;
     if (normalize(e->position(), &x, &y)) {
       last_ = {x, y};
     } else if (up) {
@@ -848,6 +854,7 @@ protected:
     } else {
       return;
     }
+    hover_.stop();
     if (kind == QStringLiteral("pointerDown")) pressed_.insert(button);
     onInput(QJsonObject{{"kind", kind},
                         {"x", x},
@@ -862,9 +869,18 @@ protected:
   void mouseReleaseEvent(QMouseEvent *e) override {
     sendPointer(QStringLiteral("pointerUp"), e);
   }
+  void mouseDoubleClickEvent(QMouseEvent *e) override { mousePressEvent(e); }
   void mouseMoveEvent(QMouseEvent *e) override {
-    if (e->buttons() != Qt::NoButton)
+    if (!inputEnabled || !onInput || frame_.isNull()) return;
+    if (e->buttons() != Qt::NoButton) {
       sendPointer(QStringLiteral("pointerMove"), e);
+      return;
+    }
+    // Collapse high frequency hover samples without losing the final location.
+    double x, y;
+    if (!normalize(e->position(), &x, &y)) { hover_.stop(); return; }
+    last_ = {x, y};
+    if (!hover_.isActive()) hover_.start(12);
   }
   void wheelEvent(QWheelEvent *e) override {
     double x = 0.5, y = 0.5;
@@ -890,6 +906,7 @@ protected:
   }
 
 private:
+  QTimer hover_;
   QSet<int> pressed_, keys_;
   QPointF last_;
   QPixmap frame_;
@@ -1401,6 +1418,7 @@ void MainWindow::syncCallRemoteState() {
           ? remote.value("hostSession").toObject()
           : remote.value("controllerSession").toObject();
   const QJsonObject perms = session.value("permissions").toObject();
+  setProperty("remoteKeyAccess", session.value("unattended").toBool());
   grantedInput_ = perms.value("input").toBool();
   grantedClipboard_ = perms.value("clipboardToHost").toBool();
   grantedFile_ = perms.value("file").toBool();
@@ -1474,7 +1492,13 @@ void MainWindow::showRemoteWindow() {
     return;
   }
   const bool controller = remoteRole_ == QStringLiteral("controller");
-  auto *dialog = new QDialog(this);
+  auto *dialog = new QDialog(controller ? this : nullptr);
+  if (!controller) {
+    dialog->setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
+    dialog->setAttribute(Qt::WA_ShowWithoutActivating);
+    dialog->setStyleSheet(styleSheet());
+    connect(this, &QObject::destroyed, dialog, &QObject::deleteLater);
+  }
   remoteWindow_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->setWindowFlag(Qt::WindowMaximizeButtonHint, controller);
@@ -1531,6 +1555,21 @@ void MainWindow::showRemoteWindow() {
       button->setAutoDefault(false);
       tools->addWidget(button);
     }
+    auto *navigation = new QWidget;
+    auto *nav = new QHBoxLayout(navigation);
+    nav->setContentsMargins(0, 0, 0, 0);
+    for (auto [title, key] : QList<QPair<QString, int>>{
+        {QStringLiteral("返回"), Qt::Key_Escape}, {QStringLiteral("主页"), Qt::Key_Home},
+        {QStringLiteral("最近任务"), Qt::Key_Tab}}) {
+      auto *button = dlgBtn(title);
+      nav->addWidget(button);
+      connect(button, &QPushButton::clicked, dialog, [this, canvas, key] {
+        if (!canvas->inputEnabled || canvas->frameSize().isEmpty()) return;
+        for (auto kind : {"keyDown", "keyUp"}) remoteSendInput({{"kind", kind}, {"key", key}});
+        canvas->setFocus();
+      });
+    }
+    tools->insertWidget(1, navigation);
     tools->insertStretch(1);
     layout->addWidget(toolbar);
     connect(full, &QPushButton::clicked, dialog, [=] {
@@ -1572,6 +1611,12 @@ void MainWindow::showRemoteWindow() {
       const bool control = active && grantedInput_;
       end->setText(active ? QStringLiteral("断开") : QStringLiteral("取消申请"));
       pause->setVisible(control);
+      const auto target = std::find_if(devices_.cbegin(), devices_.cend(), [this](const Device &d) {
+        return d.deviceId == remotePeerId_;
+      });
+      navigation->setVisible(control && target != devices_.cend() &&
+          target->platform.compare("android", Qt::CaseInsensitive) == 0);
+      navigation->setEnabled(!pause->isChecked() && !webrtcRemoteFrame_.isNull());
       clip->setVisible(active && grantedClipboard_);
       file->setVisible(active && grantedFile_);
       canvas->inputEnabled = control && !pause->isChecked();
@@ -1600,32 +1645,50 @@ void MainWindow::showRemoteWindow() {
     canvas->setFocus();
   } else {
     auto *card = glassCard();
-    auto *details = vbox(card, 18, 10);
-    details->addWidget(label(QStringLiteral("你正在共享屏幕"), 18, QFont::DemiBold));
-    auto *permissions = label(QString(), 14);
+    layout->setContentsMargins(12, 8, 12, 8);
+    layout->setSpacing(6);
+    auto *details = vbox(card, 12, 6);
+    auto *permissions = label(QString(), 13);
     permissions->setWordWrap(true);
     details->addWidget(permissions);
-    auto *tip = muted(QStringLiteral("关闭此窗口会保留连接。点击右上角的「断开」即可停止共享。"));
-    tip->setWordWrap(true);
-    details->addWidget(tip);
-    layout->addWidget(card, 1);
+    details->addWidget(info);
+    layout->addWidget(card);
+    auto *toggle = dlgBtn(QStringLiteral("收起"));
+    toggle->setCheckable(true);
+    head->insertWidget(2, toggle);
+    auto anchor = [dialog] {
+      const QRect area = dialog->screen()->availableGeometry().adjusted(12, 12, -12, -12);
+      dialog->layout()->activate();
+      dialog->setFixedSize(qMin(450, area.width()), dialog->sizeHint().height());
+      dialog->move(area.right() - dialog->width() + 1, area.bottom() - dialog->height() + 1);
+    };
+    connect(toggle, &QPushButton::toggled, dialog, [=](bool compact) {
+      toggle->setText(compact ? QStringLiteral("详情") : QStringLiteral("收起"));
+      card->setVisible(!compact);
+      anchor();
+    });
+    connect(dialog->screen(), &QScreen::availableGeometryChanged, dialog, anchor);
     auto update = [=] {
-      mode->setText(grantedInput_ ? QStringLiteral("对方可操作") : QStringLiteral("对方仅可查看"));
+      const auto prefix = property("remoteKeyAccess").toBool() ? QStringLiteral("密钥 · ") : QString();
+      mode->setText(prefix + (grantedInput_ ? QStringLiteral("正在被控") : QStringLiteral("共享中")));
       permissions->setText(QStringList{grantedInput_ ? QStringLiteral("允许键鼠") : QStringLiteral("禁止键鼠"),
                                       grantedClipboard_ ? QStringLiteral("允许剪贴板") : QStringLiteral("禁止剪贴板"),
                                       grantedFile_ ? QStringLiteral("允许文件") : QStringLiteral("禁止文件")}
                                    .join(QStringLiteral("  ·  ")));
       info->setText(screenCapture_->status() + QStringLiteral("  ") + webrtc_->remoteStatus());
+      anchor();
     };
     update();
     connect(timer, &QTimer::timeout, dialog, update);
     timer->start(500);
   }
-  layout->addWidget(info);
+  if (controller) layout->addWidget(info);
   for (auto *button : dialog->findChildren<QPushButton *>()) button->setAutoDefault(false);
-  connect(dialog, &QDialog::finished, this, [this, dialog, timer] {
+  connect(dialog, &QDialog::finished, this, [this, dialog, timer, controller] {
     timer->stop();
-    if (remoteWindow_ == dialog) remoteWindow_ = nullptr;
+    if (remoteWindow_ != dialog) return;
+    remoteWindow_ = nullptr;
+    if (!controller && remoteState_ == RemoteState::Active) remoteEnd();
   });
   dialog->show();
 }

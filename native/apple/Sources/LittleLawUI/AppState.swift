@@ -678,6 +678,8 @@ public final class AppState: ObservableObject {
         screenCapture?.stop()
         #if os(macOS)
         releaseMacButton()
+        sharingPanel?.orderOut(nil)
+        sharingPanel = nil
         #endif
         webRtc.teardownAll()
         remoteFrameImage = nil
@@ -1020,6 +1022,34 @@ public final class AppState: ObservableObject {
             video: merged.video)
     }
 
+    #if os(macOS)
+    private var sharingPanel: NSPanel?
+
+    private func updateSharingPanel(active: Bool) {
+        guard active else {
+            sharingPanel?.orderOut(nil)
+            sharingPanel = nil
+            return
+        }
+        guard sharingPanel == nil, let area = NSScreen.main?.visibleFrame else { return }
+        let panel = NSPanel(contentRect: NSRect(x: area.maxX - 396, y: area.minY + 16,
+            width: 380, height: 104), styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: SharingControls { [weak panel] compact in
+            panel?.setContentSize(NSSize(width: 380, height: compact ? 58 : 104))
+        }.environmentObject(self))
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        sharingPanel = panel
+        panel.orderFrontRegardless()
+    }
+    #endif
+
     func applyRemoteState(_ new: RemoteStateInfo) {
         let prev = remoteState
         if prev.state != new.state || prev.peerId != new.peerId || prev.role != new.role {
@@ -1069,6 +1099,9 @@ public final class AppState: ObservableObject {
             remoteFrameAtMs = nil
         }
         remoteState = new
+        #if os(macOS)
+        updateSharingPanel(active: new.state == "active" && new.role == "host")
+        #endif
         surfaceRemoteAlertIfNeeded()
         // 远控画面只走 WebRTC H264（被控建 PC 发 offer /
         // 主控等 offer），没有 JPEG 拉帧/上行切换。
